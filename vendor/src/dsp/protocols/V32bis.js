@@ -105,6 +105,8 @@ const { EchoCanceller } = require('../EchoCanceller');
 const { SymbolEqualizer } = require('../SymbolEqualizer');
 
 const SR = 8000, BAUD = 2400, FC = 1800, SPS = SR / BAUD; // 3.333…
+// The S hunt's candidates a block (_huntStartup).
+const HUNT_TRIES = 2;
 const ROLLOFF = 0.25, SPAN = 10;
 
 // ── 128-point constellation — Table of Figure 2-1/V.32bis ───────────────────
@@ -709,7 +711,8 @@ const TRK_FREQ = 3e-4;
 })();
 
 // ── §§5.2–5.3 start-up constants; see V32.js for the clause each one is ─────
-const TRN_SYMBOLS = V32S.TRN_MIN_SYMBOLS;     // §5.2.3's "at least 1280"
+const TRN_SYMBOLS = V32S.TRN_MAX_SYMBOLS;     // §5.2.3's "not exceed 8192"; V32.js says why
+const TRN_RETRAIN_SYMBOLS = V32S.TRN_MIN_SYMBOLS;   // and why a retrain keeps the minimum
 const RATE_MIN_REPEATS = 6;                   // §5.3.1 needs two, after convergence
 const E_TO_DATA_SYMBOLS = 128;                // §6.1 / §6.2
 const RUN_CONFIRM = 12;
@@ -888,7 +891,8 @@ class V32bis extends EventEmitter {
     this.scr.fill(0);                                   // §5.2.3
     if (first) tag = 3;
     let lastRot = V32S.A;
-    for (let n = 0; n < TRN_SYMBOLS; n++) {
+    const trnLen = this.retrains ? TRN_RETRAIN_SYMBOLS : TRN_SYMBOLS;
+    for (let n = 0; n < trnLen; n++) {
       lastRot = V32S.trnRotation(n, () => this._scramble(1));
       push(V32S.ROT[lastRot]);
     }
@@ -1220,7 +1224,7 @@ class V32bis extends EventEmitter {
 
   // ─── RX ────────────────────────────────────────────────────────────────────
   _resetRx() {
-    this.rx = [];
+    this.rx = []; this.rxI = []; this.rxQ = [];
     this.rxBase = 0;
     this.acq = false;
     this.base = 0;
@@ -1268,7 +1272,8 @@ class V32bis extends EventEmitter {
     const nlo = Math.max(this.rxBase, Math.ceil(pos - SPAN / 2 * SPS));
     const nhi = Math.min(end, Math.floor(pos + SPAN / 2 * SPS));
     let ai = 0, aq = 0;
-    for (let n = nlo; n <= nhi; n++) { const b = this._bb(n); const p = rrc((n - pos) / SPS); ai += b[0] * p; aq += b[1] * p; }
+    const I = this.rxI, Q = this.rxQ, b0 = this.rxBase;
+    for (let n = nlo; n <= nhi; n++) { const p = rrc((n - pos) / SPS); ai += I[n - b0] * p; aq += Q[n - b0] * p; }
     return [ai, aq];
   }
 
@@ -1299,7 +1304,13 @@ class V32bis extends EventEmitter {
       this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
       if (this.rxLevel > RX_HI) { this.rxOn = true; this.rxLow = 0; }
       else if (this.rxLevel < RX_LO && this.rxOn) { this.rxLow++; }
-      if (this.rxOn) this.rx.push(s);
+      if (this.rxOn) {
+        // Mixed down once, as it arrives: the matched filter reads each sample for
+        // a dozen symbols and the equaliser's every tap, and recomputing the
+        // carrier for each read was most of this receiver's time.
+        const ph = 2 * Math.PI * FC * (this.rxBase + this.rx.length) / SR;
+        this.rx.push(s); this.rxI.push(s * Math.cos(ph) * 2); this.rxQ.push(-s * Math.sin(ph) * 2);
+      }
       if (this.rxOn && this.rxLow > RX_HANG) {
         // §6.2's "cease transmitting" between R1 and the second conditioning
         // signal, or a hangup once data is up. R1 and R3 arrive in those two
@@ -1332,7 +1343,13 @@ class V32bis extends EventEmitter {
       // fails on its truncated first symbol for ever.
       const edge = Math.ceil(SPAN / 2 * SPS);
       let sIQ = null, best = 0;
+      // At most HUNT_TRIES candidates a block: each is fifty filtered dozens of
+      // symbols, and a line that opens on something not S (the preface's tail, an
+      // answer tone's) failed eleven in one block, 268 ms of it. The rest wait for
+      // the next block; the scan only moves forward, so nothing is lost.
+      let tries = 0;
       while (!sIQ) {
+        if (++tries > HUNT_TRIES) return;
         let onset = -1, e = 0;
         for (let n = this._huntFrom; n < this.rx.length; n++) {
           const b = this._bb(n); const m = Math.hypot(b[0], b[1]);
@@ -1343,11 +1360,22 @@ class V32bis extends EventEmitter {
         if (onset + (CONFIRM + 3) * SPS + edge >= this.rx.length) return;
         // S is constant-modulus, so maximising summed symbol magnitude finds the
         // ISI-free instant exactly as the old preamble search did.
+        // Coarse to fine, as V.34's hunt: an eighth of a symbol across ±2, then a
+        // sixty-fourth across the eighth either side of the best — the exhaustive
+        // sixty-fourth grid's answer at 50 positions rather than 257.
         let bestScore = -1;
         best = onset;
-        for (let bo = Math.max(edge, onset - 2 * SPS); bo <= onset + 2 * SPS; bo += SPS / 64) {
-          let sc = 0;
-          for (let k = 0; k < 12; k++) { const s = this._sym(bo + k * SPS); sc += Math.hypot(s[0], s[1]); }
+        const score = (bo) => { let sc = 0; for (let k = 0; k < 12; k++) { const s = this._sym(bo + k * SPS); sc += Math.hypot(s[0], s[1]); } return sc; };
+        const lo = Math.max(edge, onset - 2 * SPS), hi = onset + 2 * SPS;
+        for (let bo = lo; bo <= hi; bo += SPS / 8) {
+          const sc = score(bo);
+          if (sc > bestScore) { bestScore = sc; best = bo; }
+        }
+        const centre = best;
+        for (let m = -7; m <= 7; m++) {
+          const bo = centre + m * SPS / 64;
+          if (m === 0 || bo < lo || bo > hi) continue;
+          const sc = score(bo);
           if (sc > bestScore) { bestScore = sc; best = bo; }
         }
         sIQ = this._confirmS(best, CONFIRM);
@@ -1639,7 +1667,7 @@ class V32bis extends EventEmitter {
       this._uartConsume();
 
       const drop = Math.floor(this.base + (this.symIdx - SPAN - EQ_L) * SPS) - this.rxBase;
-      if (drop > 512) { this.rx.splice(0, drop); this.rxBase += drop; }
+      if (drop > 512) { this.rx.splice(0, drop); this.rxI.splice(0, drop); this.rxQ.splice(0, drop); this.rxBase += drop; }
     }
   }
 

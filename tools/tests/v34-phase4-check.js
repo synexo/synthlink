@@ -237,5 +237,29 @@ console.log(`MP rate field accepts every configured rate: ${RATES.join(', ')}`);
   }
 }
 
+// §11.4.1.1.3 / §11.4.1.2.3: the rates each direction runs, from both MPs. The
+// case is BinModem's own (training.rs, rates_follow_both_ends_limits), in bit/s:
+// the answer end does not enable 28 800, so call to answer steps down to 26 400;
+// answer to call is the call end's limit of 24 000; and with either end symmetric,
+// both run the fastest within all four limits.
+{
+  const { V34 } = require('../../vendor/src/dsp/protocols/V34');
+  const upTo = (n) => Array.from({ length: n }, (_, i) => 2400 * (i + 1));
+  const call = { callToAnswer: 33600, answerToCall: 24000, rates: upTo(14), asymmetric: true };
+  const answer = { callToAnswer: 28800, answerToCall: 33600, rates: upTo(14).filter((r) => r !== 28800), asymmetric: true };
+  const at = (role, ours, far) => { const m = new V34(role); m._mpOurs = ours; m.peerMP = far; return m._negotiated(); };
+  const c = at('originate', call, answer), a = at('answer', answer, call);
+  ok(c.tx === 26400 && c.rx === 24000, `negotiated at the call end: transmits ${c.tx}, receives ${c.rx} (26400, 24000)`);
+  ok(a.tx === 24000 && a.rx === 26400, `negotiated at the answer end: transmits ${a.tx}, receives ${a.rx} (24000, 26400)`);
+  const sym = { ...answer, asymmetric: false };
+  const s = at('originate', call, sym), t = at('answer', sym, call);
+  ok(s.tx === 24000 && s.rx === 24000 && t.tx === 24000 && t.rx === 24000,
+     `either end symmetric: both directions at the slowest limit, both ends — ${s.tx}/${s.rx}, ${t.tx}/${t.rx}`);
+  // A far MP that rates us below anything 19 200 up offered: the rate it asks.
+  const low = { callToAnswer: 4800, answerToCall: 4800, rates: upTo(14), asymmetric: true };
+  const l = at('originate', { ...call, rates: upTo(14).slice(1) }, low);
+  ok(l.tx === 4800 && l.rx === 4800, `a far end that can take only 4800 gets 4800 — ${l.tx}/${l.rx}`);
+}
+
 console.log(fail ? `\nFAILED (${fail})` : '\nv34-phase4-check OK');
 process.exit(fail ? 1 : 0);

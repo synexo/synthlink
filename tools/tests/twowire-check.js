@@ -132,6 +132,21 @@ const want = (p) => !only || only.includes(p);
        `${P}: both connected, text exact both ways — ${JSON.stringify(r.rx)}`);
   }
 
+  // A far echo as late as an ATA's: a Conexant's, through a Linksys SPA2102 and its
+  // jitter buffer, came back at 104.8 ms. PP repeats every 48 symbols, and a search
+  // that heard PP's echo tied the true lag against one a period away, took the
+  // wrong one in one call of five, and cleared the taps. The far run must sit over
+  // the echo: its taps run from its lag to FAR_TAPS past it.
+  if (want('V34')) {
+    const r = await call('V34', 24, { line: { farDelayMs: 105 } });
+    const at = 105 * 8;
+    const on = (e) => e && e.kept && e.far != null && e.far <= at && at < e.far + 64;
+    ok(on(r.ecA) && on(r.ecB),
+       `V34, far echo at 105 ms: both far runs over it — caller ${r.ecA && r.ecA.far} (${r.ecA && r.ecA.db.toFixed(1)} dB), answerer ${r.ecB && r.ecB.far} (${r.ecB && r.ecB.db.toFixed(1)} dB)`);
+    ok(r.up === 2 && r.rx.A === 'ANSWER HELLO\r\n' && r.rx.B === 'CALLER HELLO\r\n',
+       `V34, far echo at 105 ms: text exact both ways — ${JSON.stringify(r.rx)}`);
+  }
+
   // §4.4/V.22bis: circuit 109 ON above −43 dBm0. With the far end 31 dB down
   // (−41 dBm0) and no echo, and 25 dB down under the default 2-wire echo, a real
   // V.22bis modem still connects; ours missed both at the old hot thresholds.

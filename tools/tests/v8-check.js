@@ -36,7 +36,24 @@ console.log('[the octet]');
   ok(withIt.includes(0x2A) && !without.includes(0x2A), `CM carries it only when asked — ${withIt.toString('hex')} / ${without.toString('hex')}`);
   // After the modulation modes and before PSTN access, Table 2's order.
   const v90 = V8.buildCMBytes({ v34: true, pcm: true, pcmAnalogue: true, lapm: true });
-  ok(v90.indexOf(0x2A) < v90.indexOf(0x0B), `in Table 2's order, before PSTN access — ${v90.toString('hex')}`);
+  ok(v90.indexOf(0x2A) >= 0 && v90.indexOf(0x2A) < v90.indexOf(0x0D), `in Table 2's order, before PSTN access — ${v90.toString('hex')}`);
+}
+
+// A real modem's CM, off the wire: a Conexant V.92 modem calling through a
+// Linksys SPA2102 (tools/sip capture). After LAPM it sends PSTN access (0x0D,
+// tag 1 0 1 1) and V.90 availability (0x27, tag 1 1 1 0 with b5, analogue). Our
+// tag for the latter read 0 1 1 0, so the octet was skipped and our JM declared
+// digital availability under a tag the modem did not know: it ran V.34.
+console.log('\n[a real CM\'s V.90 categories]');
+{
+  const REAL_CM = Buffer.from([0xe0, 0xc1, 0x65, 0x13, 0x94, 0x2a, 0x0d, 0x27]);
+  const m = V8.decodeModes([...REAL_CM.subarray(1)]);
+  ok(m.pcm && m.pcmAnalogue === true && m.pcmDigital === false && m.pstnDigital === false,
+     `0x0D and 0x27 read as analogue access and V.90 analogue availability — ${JSON.stringify({ pcmAnalogue: m.pcmAnalogue, pcmDigital: m.pcmDigital, pstnDigital: m.pstnDigital })}`);
+  const jm = V8.buildJMBytes({ v34: true, pcm: true, lapm: true, pcmDigital: true, pstnDigital: true });
+  ok(jm.includes(0x8D) && jm.includes(0x47), `a digital modem's JM carries 0x8D and 0x47 — ${jm.toString('hex')}`);
+  const back = V8.decodeModes([...jm.subarray(1)]);
+  ok(back.pcmDigital === true && back.pstnDigital === true && back.pcmAnalogue === false, 'and they read back as digital access and V.90 digital availability');
 }
 
 console.log('\n[the parser]');

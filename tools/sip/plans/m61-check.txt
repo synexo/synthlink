@@ -1,0 +1,33 @@
+# m61: why SynthLink fails at 3429 baud and not at 3200.
+#
+# The m60 run said it plainly. At 3200 (--v34-rate 31200) 2 of 2 connected at
+# 31 200 both ways. At 3429, 0 of 12, at every Phase 4 TRN length: each time the
+# Conexant's MP sent to us at 33 600 and would receive us at only 4800. So it is
+# our TRANSMITTER at 3429, as the Conexant hears it. A replay of run 1 (6 of 6 at
+# 3429, 31 200) through today's modem transmits the same samples through Phase 4's
+# TRN once two m58 changes are undone: INFO1a's carrier bit at 3429 (1 then, 0 now)
+# and the pre-emphasis the Conexant asks for (off then, on now). This batch tries
+# each, and both, at 3429.
+#
+# Every call now falls back on its own: a start-up that fails at 3429 retrains at
+# 3200, as a modem does, so the default should connect even where 3429 does not.
+# call.log says which: "start-up failed at 3429 baud" is the fallback taken.
+#
+# Run from the synthlink folder, synthmodem stopped:
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\m61-check.txt
+--proto V34                                       |  | 16 | 1
+--proto V34 --v34-hc3429 1                        |  | 16 | 1
+--proto V34 --v34-emph off                        |  | 16 | 1
+--proto V34 --v34-hc3429 1 --v34-emph off         |  | 16 | 1
+--proto V34                                       |  | 16 | 1
+--proto V34 --v34-hc3429 1                        |  | 16 | 1
+--proto V34 --v34-emph off                        |  | 16 | 1
+--proto V34 --v34-hc3429 1 --v34-emph off         |  | 16 | 1
+--proto V34 --v34-hc3429 1 --v34-emph off --v34-p4-trn 0.15 |  | 16 | 1
+--proto V34                                       |  | 16 | 1
+--proto V34 --v34-hc3429 1                        |  | 16 | 1
+--proto V34 --v34-emph off                        |  | 16 | 1
+--proto V34 --v34-hc3429 1 --v34-emph off         |  | 16 | 1
+--proto V34 --v34-hc3429 1 --v34-emph off --v34-p4-trn 0.15 |  | 16 | 1
+--proto V34 --v34-rate 31200                      |  | 16 | 1
+--proto V90                                       |  | 16 | 1

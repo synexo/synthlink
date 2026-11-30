@@ -75,18 +75,22 @@ function call(cls, secs, noisy, prep) {
   return { log, rx, afterAt, o, a };
 }
 const burst = (db, from, to) => (t) => (t >= from && t < to ? db : null);
+// Start-up takes about 11 s (two answer TRNs and one call TRN of 8192 symbols,
+// §5.2.3's maximum; a retrain's are the minimum); the noise begins a second
+// after both ends are ready.
+const AT = 12;
 
 for (const [cls, prep, db, rateBelow] of [
   ['V32', (m) => m.setTrellis(true), 25, 9600],
   ['V32bis', null, 25, 14400],
 ]) {
-  console.log(`[${cls}: two seconds of noise at ${db} dB, from 5 s]`);
-  const r = call(cls, 16, burst(db, 5, 7), prep);
+  console.log(`[${cls}: two seconds of noise at ${db} dB, from ${AT} s]`);
+  const r = call(cls, AT + 11, burst(db, AT, AT + 2), prep);
   for (const k of ['o', 'a']) {
     const who = k === 'o' ? 'call modem' : 'answer modem';
     const began = r.log[k].find((e) => e.why);
     const done = r.log[k].find((e) => e.retrained);
-    ok(began && began.why === 'unsatisfactory' && began.t > 5 && began.t < 7, `${who} found reception unsatisfactory — ${began ? `${began.why} at ${began.t.toFixed(2)} s` : 'no retrain'}`);
+    ok(began && began.why === 'unsatisfactory' && began.t > AT && began.t < AT + 2, `${who} found reception unsatisfactory — ${began ? `${began.why} at ${began.t.toFixed(2)} s` : 'no retrain'}`);
     ok(done && done.retrained < rateBelow, `${who} retrained below ${rateBelow} — ${done ? `${done.retrained} at ${done.t.toFixed(2)} s` : 'never'}`);
     const other = k === 'o' ? 'A' : 'O';
     const after = r.afterAt[k] == null ? '' : r.rx[k].slice(r.afterAt[k]);
@@ -99,7 +103,7 @@ console.log('[V32: the retrain begins in the noise and loses the far end\'s S]')
 {
   // At 15 dB the retrain's own start-up fails inside the burst; begun again once
   // RETRAIN_PATIENCE has passed, it completes on the clean line after.
-  const r = call('V32', 20, burst(15, 5, 7));
+  const r = call('V32', AT + 15, burst(15, AT, AT + 2));
   for (const k of ['o', 'a']) {
     const who = k === 'o' ? 'call modem' : 'answer modem';
     const whys = r.log[k].filter((e) => e.why).map((e) => e.why);
@@ -112,9 +116,9 @@ console.log('[V32: the retrain begins in the noise and loses the far end\'s S]')
 
 console.log('[a clean call never retrains]');
 for (const cls of ['V32', 'V32bis']) {
-  const r = call(cls, 10, () => null);
+  const r = call(cls, AT + 6, () => null);
   ok(!r.log.o.length && !r.log.a.length && r.rx.o === 'A HELLO\r\n' && r.rx.a === 'O HELLO\r\n',
-     `${cls}: no retrain in 10 s, text exact both ways`);
+     `${cls}: no retrain in ${AT + 6} s, text exact both ways`);
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);

@@ -251,5 +251,25 @@ console.log(`MP fields: drn=14 ⇒ ${14 * 2400} bit/s upstream, 16-state trellis
   }
 }
 
+{
+  // A real CP: a Conexant's, carrying eight constellations — its intervals index
+  // 0..3 and bit 128 adds the codec's four. Its length comes from those fields
+  // (cpCount); a hunt that tried only one to six never closed it, and the modem,
+  // unacknowledged, retrained out of Phase 4.
+  const v = require('./vectors/conexant-cp-8.json');
+  const bits = v.bits.split('').map(Number);
+  ok(P.cpCount(bits, 0) === 8 && P.cpLength(8) === bits.length, `a Conexant's CP: ${P.cpCount(bits, 0)} constellations, ${bits.length} bits`);
+  const cp = P.parseCP(bits, P.cpCount(bits, 0));
+  ok(cp.sync && cp.crcOk && cp.isCP && cp.ack, "a Conexant's CP: sync, CRC, CP and acknowledge");
+  ok(cp.drn === 17 && Math.round((cp.drn + 20) * 8000 / 6) === 49333, `a Conexant's CP: drn ${cp.drn}, 49 333 bit/s`);
+  ok(cp.constellationsDiffer && cp.constellations.length === 4 && cp.codecConstellations.length === 4,
+    "a Conexant's CP: four transmitter constellations, then the codec's four");
+  ok(Math.max(...cp.intervalIndex) < cp.constellations.length, "a Conexant's CP: every interval names a transmitter constellation");
+  for (let n = 1; n <= 6; n++) if (P.parseCP(bits, n).crcOk) ok(false, `a Conexant's CP closes at ${n} constellations`);
+  // "An integer between 0 and 5": an interval index past it is not a CP.
+  const bad = bits.slice(); bad[103] = 0; bad[104] = 1; bad[105] = 1; bad[106] = 0;   // index 6
+  ok(P.cpCount(bad, 0) === 0, 'an interval index of 6 is not a CP');
+}
+
 console.log(fail ? `\nFAILED (${fail})` : '\nv90-phase4-check OK');
 process.exit(fail ? 1 : 0);

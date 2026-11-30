@@ -90,8 +90,10 @@ async function main() {
   // text each end sends afterwards crosses exactly.
   for (const role of ['originate', 'answer']) {
     const tag = `[V32bis, V.42 through a retrain, ${who(role)}]`;
-    const at = role === 'originate' ? 9 : 7;
-    const res = await whole('V32bis', role, { lossDb: 10, noiseDb: 60, bmLevelDb: -13, worse: { at, until: at + 1, noiseDb: 25 }, sendDelay: 5 }, 22, 'both', ['--send-delay', '5']);
+    // Once the link is up: our TRN is 8192 symbols (V32.js), so a start-up we answer
+    // carries two of them and one we place carries one, each 2.9 s over the old 1280.
+    const at = role === 'originate' ? 12 : 13;
+    const res = await whole('V32bis', role, { lossDb: 10, noiseDb: 60, bmLevelDb: -13, worse: { at, until: at + 1, noiseDb: 25 }, sendDelay: 5 }, 28, 'both', ['--send-delay', '5']);
     const info = res.slReady ? res.slReady.info : {};
     const retrained = res.bm.filter((e) => e.ev === 'phase' && e.phase === 'connected').length >= 2;
     ok(info.errorControl === 'LAPM' && retrained && res.slRx.toString('latin1') === TO_SL && res.bmRx.toString('latin1') === TO_BM,
@@ -103,7 +105,7 @@ async function main() {
   // answers its tone, LAPM is suspended through it and carries on.
   for (const role of ['originate', 'answer']) {
     const tag = `[V34, V.42 through a retrain, ${who(role)}]`;
-    const res = await whole('V34', role, { lossDb: 10, noiseDb: 60, bmOutDb: -13, worse: { at: 10, until: 11, noiseDb: 25 }, sendDelay: 5 }, 24, 'both', ['--send-delay', '5']);
+    const res = await whole('V34', role, { lossDb: 10, noiseDb: 60, bmOutDb: -13, worse: { at: 12, until: 13, noiseDb: 25 }, sendDelay: 5 }, 26, 'both', ['--send-delay', '5']);
     const info = res.slReady ? res.slReady.info : {};
     const retrained = res.bm.some((e) => e.ev === 'phase' && e.status === 'Retraining') &&
       res.bm.filter((e) => e.ev === 'phase').slice(-1)[0].status.startsWith('Connected');

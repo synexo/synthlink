@@ -7,9 +7,9 @@ use datapump::v34::frame::Framing;
 use datapump::v34::info::SymbolRate;
 use datapump::v34::trellis::Code;
 fn main() {
-    for (sr, name, rates) in [(SymbolRate::S3429, "3429", vec![19_200u32, 21_600, 24_000, 26_400, 28_800, 31_200, 33_600]),
-                              (SymbolRate::S3200, "3200", vec![19_200, 21_600, 24_000, 26_400, 28_800, 31_200]),
-                              (SymbolRate::S2400, "2400", vec![14_400, 16_800, 19_200, 21_600])] {
+    for (sr, name, rates) in [(SymbolRate::S3429, "3429", (4_800u32..=33_600).step_by(2400).collect::<Vec<_>>()),
+                              (SymbolRate::S3200, "3200", (4_800..=31_200).step_by(2400).collect()),
+                              (SymbolRate::S2400, "2400", (2_400..=21_600).step_by(2400).collect())] {
         for r in rates {
             let framing = Framing::new(sr, r, false, false).unwrap();
             let e = Encoder::new(Params { framing, code: Code::States16, nonlinear: false, precoding: [(0, 0); 3], mode: Mode::Call });

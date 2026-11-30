@@ -1,0 +1,14 @@
+# m58: SynthLink V.34 with INFO1a's carrier bit as d-modem sends it at 3429 baud
+# (low; the Conexant read our "high" as an unknown carrier) and the pre-emphasis
+# the Conexant asks for in INFO1c (index 2) applied to our transmitter. d-modem
+# stays in as the control; V.90 as a regression check.
+#
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\m58-check.txt
+synthmodem                 |  | 25 | 1
+--proto V34                |  | 16 | 3
+--proto V34 --tx-gain -6   |  | 16 | 2
+synthmodem                 |  | 25 | 1
+--proto V34                |  | 16 | 3
+--proto V34 --tx-gain -6   |  | 16 | 2
+--proto V34 --v34-rate 28800 |  | 16 | 1
+--proto V90                |  | 16 | 2

@@ -1,0 +1,22 @@
+# Every protocol SynthLink's answer.js answers with, twice each, against the real
+# modem. tools\sip\test-all.ps1 runs it and prints a pass table.
+#
+# Each line sets the Conexant to the one modulation with AT+MS after AT&F, so nothing
+# carries over from the line before. answer.js offers only the protocol named.
+# V.21, Bell 103, V.22 and V.22bis run with automode 0 (no V.8), which our answer
+# side's V.25 probe chain handles. V.23, V.32 and V.32bis run with automode 1, so the
+# Conexant does V.8: our answer side has no non-V.8 path for them (HANDOFF). With
+# automode 0 all three answered NO CARRIER on every call (run 2026-11-29_22-02-05).
+# V.34 and V.90 use the modem's own defaults. Flood size is per line rate, so every
+# call ends well inside runtests' 120 s flood timeout: 1 kB at 300 bit/s is ~35 s.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V21      | AT&F;ATX0;AT+MS=V21,0   | 1  | 2
+--proto Bell103  | AT&F;ATX0;AT+MS=B103,0  | 1  | 2
+--proto V22      | AT&F;ATX0;AT+MS=V22,0   | 2  | 2
+--proto V22bis   | AT&F;ATX0;AT+MS=V22B,0  | 4  | 2
+--proto V23      | AT&F;ATX0;AT+MS=V23C,1  | 2  | 2
+--proto V32      | AT&F;ATX0;AT+MS=V32,1   | 8  | 2
+--proto V32bis   | AT&F;ATX0;AT+MS=V32B,1  | 8  | 2
+--proto V34      | AT&F;ATX0               | 16 | 2
+--proto V90      | AT&F;ATX0               | 16 | 2

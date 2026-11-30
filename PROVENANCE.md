@@ -26,6 +26,16 @@ sequencer, `Primitives`, and the protocol classes.
   `modn1` b0 = the V.32/V.32bis family. Wiring V.32/V.32bis/V.34/V.90 onto real
   V.8 required only the mappings.
 
+- **`tools/sip/` (DEVELOPMENT ONLY) carries a copy of synthmodem's SIP layer**
+  for testing against real modems through an ATA: `src/sip/SipServer.js`,
+  `SipParser.js`, `SipDialog.js`, `PublicHostResolver.js` and `src/logger.js`,
+  copied into `tools/sip/lib/` with requires repointed. The adjustments are marked
+  in place: a re-INVITE's 200 no longer doubles the To tag and is reported to the
+  call (an ATA's fax-tone detector re-INVITEs on the answer tone); one SDP session
+  id per dialog; the logger reads its level per call; SynthLink's name in Contact
+  and SDP. `lib/Rtp.js` follows `src/rtp/RtpSession.js` cut down (no playout timer,
+  see its header). GPL-2.0-or-later, same author. Nothing shipped loads any of it.
+
 ### synthdoor — https://github.com/synexo/synthdoor
 
 BBS door-game engine. We reuse its **browser render stack** in `public/`:

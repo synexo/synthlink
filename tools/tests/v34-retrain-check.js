@@ -74,14 +74,18 @@ function call(secs, noisy, act) {
     const x = o.generateAudio(160), y = a.generateAudio(160);
     a.receiveAudio(L[0](x)); o.receiveAudio(L[1](y));
   }
-  return { log, rx, afterAt, bps };
+  return { log, rx, afterAt, bps, ends };
 }
 const quiet = () => null;
+// Phase 3's TRN went from 512T to 2 s (V34.js, TRN_S), so both ends are ready at
+// 6.2 s rather than 2.5, and everything after the answer modem's TRN — the
+// call modem's Phase 3, the answer modem's Phase 4, data — is LATER on.
+const LATER = 3.7;
 const after = (r, k, text) => r.afterAt[k] !== null && r.rx[k].slice(r.afterAt[k]).includes(text);
 
 console.log('\n[a clean call]');
 {
-  const r = call(10, quiet);
+  const r = call(10 + LATER, quiet);
   ok(r.log.o.length === 0 && r.log.a.length === 0, `no retrain on a clean line — ${JSON.stringify(r.log)}`);
   ok(r.rx.o === 'A HELLO\r\n' && r.rx.a === 'O HELLO\r\n', 'text exact both ways');
 }
@@ -90,9 +94,17 @@ for (const who of ['o', 'a']) {
   const name = who === 'o' ? 'call' : 'answer';
   console.log(`\n[the ${name} modem asks]`);
   let asked = false;
-  const r = call(18, quiet, (t, ends) => { if (!asked && t >= 6) { asked = true; ends[who].retrain(); } });
+  const r = call(18 + LATER, quiet, (t, ends) => { if (!asked && t >= 6 + LATER) { asked = true; ends[who].retrain(); } });
   const other = who === 'o' ? 'a' : 'o';
   ok(r.log[who][0] === 'asked' && r.log[other][0] === 'far end', `it began, the far end answered its tone — ${JSON.stringify(r.log)}`);
+  // The far end begins its retrain inside a receive block, on the tone. The
+  // canceller then trains afresh on the retrain's Phase 3. It did not: the
+  // retrain's Phase 3 went untagged, and a span held over from the start-up began
+  // and ended a training at once on no samples — so a retrain left no canceller
+  // at all (a Conexant's retrain came back unreadable).
+  const ec = r.ends[other]._ec;
+  ok(r.ends[other]._ecState === 'held' && ec.trainedDb !== null && ec.postHeard > 0,
+     `the far end's canceller trained again on the retrain's Phase 3 — ${ec.postHeard > 0 ? 'it heard' : 'NOTHING heard'} (${r.ends[other]._ecState})`);
   ok(after(r, 'o', 'A AFTER\r\n') && after(r, 'a', 'O AFTER\r\n'), `text exact both ways after — ${JSON.stringify(r.rx)}`);
   ok(r.rx.o.startsWith('A HELLO\r\n') && r.rx.a.startsWith('O HELLO\r\n') &&
      r.rx.o === 'A HELLO\r\nA AFTER\r\n' && r.rx.a === 'O HELLO\r\nO AFTER\r\n',
@@ -102,7 +114,7 @@ for (const who of ['o', 'a']) {
 console.log('\n[a noise burst]');
 {
   // A second at 25 dB, a few seconds into data mode.
-  const r = call(20, (t) => (t >= 7 && t < 8 ? 25 : null));
+  const r = call(20 + LATER, (t) => (t >= 7 + LATER && t < 8 + LATER ? 25 : null));
   const all = [...r.log.o, ...r.log.a];
   ok(all.includes('unsatisfactory'), `a receiver found the rate unheld and asked — ${JSON.stringify(r.log)}`);
   ok(r.log.o.length >= 1 && r.log.a.length >= 1, 'both ends retrained');
@@ -110,11 +122,13 @@ console.log('\n[a noise burst]');
 }
 
 console.log('\n[a start-up bound expires (§11.2.2, §11.3.2, §11.4.2)]');
-for (const [from, to, what] of [[0.9, 1.8, 'no INFO1a (§11.2.2.1.6)'], [1.6, 3.0, 'no J (§11.3.2.1.1)'], [2.1, 3.5, 'no Phase 4 S (§11.4.2.1.1)']]) {
+for (const [from, to, what, swamp] of [[1.38, 1.6, 'no INFO1a (§11.2.2.1.6)', -20], [1.6, 3.0 + LATER, 'no J (§11.3.2.1.1)'], [2.1 + LATER, 3.5 + LATER, 'no Phase 4 S (§11.4.2.1.1)']]) {
   // The line swamped for over a second: a bound expires, and its action is now a
   // retrain, which the far end answers in start-up too. Both reach data and carry
-  // text after.
-  const r = call(25, (t) => (t >= from && t < to ? 5 : null));
+  // text after. INFO1a's swamp is narrow and deep: the INFO receiver reads a 600
+  // bit/s sequence through 5 dB, and even −5, so only INFO1a's own 100 ms (1.42 s on
+  // this lockstep call) buried 20 dB under the noise loses it and nothing before.
+  const r = call(25 + LATER, (t) => (t >= from && t < to ? (swamp ?? 5) : null));
   const all = [...r.log.o, ...r.log.a];
   ok(all.includes(what.replace(/ \(.*/, '')), `${what}: the bound expired and was answered with a retrain — ${JSON.stringify(r.log)}`);
   // A retrain in start-up comes back to the link's first `ready`, not a `retrained`.
@@ -126,12 +140,46 @@ for (const who of ['o', 'a']) {
   const name = who === 'o' ? 'call' : 'answer';
   console.log(`\n[the ${name} modem renegotiates (§11.6)]`);
   let asked = false;
-  const r = call(12, quiet, (t, ends) => { if (!asked && t >= 6) { asked = true; ends[who].renegotiate(24000); } });
+  const r = call(12 + LATER, quiet, (t, ends) => { if (!asked && t >= 6 + LATER) { asked = true; ends[who].renegotiate(24000); } });
   const other = who === 'o' ? 'a' : 'o';
   ok(r.log[who][0] === 'renegotiate' && r.log[other][0] === 'far end renegotiates', `it began, the far end found its S inside data and followed — ${JSON.stringify(r.log)}`);
   ok(r.bps.o.slice(-1)[0] === 24000 && r.bps.a.slice(-1)[0] === 24000, `both at 24 000 — ${JSON.stringify(r.bps)}`);
   ok(r.rx.o === 'A HELLO\r\nA AFTER\r\n' && r.rx.a === 'O HELLO\r\nO AFTER\r\n',
      `text exact both ways after, nothing else — ${JSON.stringify(r.rx)}`);
+}
+
+// A start-up that trains to Phase 4 at a symbol rate and fails there steps down a
+// symbol rate on its retrain (§11.5, as a modem does). The far end here cannot hear
+// this end's Phase 4 at 3429 only, as a real Conexant read us there: the call
+// modem's TRN, MP and E at 3429 never reach the answer modem, which retrains on its
+// MP bound, and both come up at 3200 with text exact both ways. Either end may be
+// the one whose signal is lost; each case blanks one direction.
+console.log('\n[a failed start-up steps down a symbol rate]');
+for (const deaf of ['answer', 'originate']) {
+  const o = new V34('originate'), a = new V34('answer');
+  const ends = { o, a }, rx = { o: '', a: '' }, ready = { o: null, a: null };
+  for (const k of ['o', 'a']) {
+    ends[k].setV8Complete(true);
+    ends[k].on('ready', (e) => { ready[k] = e.bps; ends[k].write(Buffer.from(`${k.toUpperCase()} HELLO\r\n`)); });
+    ends[k].on('data', (b) => { rx[k] += b.toString('latin1'); });
+  }
+  const L = [lineDirection({ noiseDb: 60, seed: 1 }), lineDirection({ noiseDb: 60, seed: 2 })];
+  // Which end's Phase 4 is lost: the one the deaf end listens to.
+  const talker = deaf === 'answer' ? o : a;
+  // What the talker is sending now, as its status line reads it: Phase 4.
+  const lost = () => { const d = talker.describe(); return talker.negotiatedSymbolRate === 3429 && !!d && d.phase === 4; };
+  for (let b = 0; b < 40 * 50; b++) {
+    const x = o.generateAudio(160), y = a.generateAudio(160);
+    const silent = lost();
+    a.receiveAudio(deaf === 'answer' && silent ? new Float32Array(160) : L[0](x));
+    o.receiveAudio(deaf === 'originate' && silent ? new Float32Array(160) : L[1](y));
+    if (ready.o && ready.a && rx.o && rx.a) break;
+  }
+  const fell = (m) => (m.symbolRateFallbacks || []).join(',');
+  ok(ready.o && ready.a && o.negotiatedSymbolRate === 3200 && a.negotiatedSymbolRate === 3200 &&
+     rx.o === 'A HELLO\r\n' && rx.a === 'O HELLO\r\n',
+     `the ${deaf === 'answer' ? 'answer' : 'call'} modem cannot hear Phase 4 at 3429: both came up at 3200 ` +
+     `(${o.negotiatedSymbolRate}/${a.negotiatedSymbolRate} baud, ${ready.o}/${ready.a} bps; stepped down from ${fell(o) || '-'} / ${fell(a) || '-'}), text exact — ${JSON.stringify(rx)}`);
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);

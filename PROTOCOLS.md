@@ -553,8 +553,9 @@ jumps the carrier phase.
 - **An echo canceller** (§0), on every call. NT and MT are
   measured but not used: the canceller places its far run by searching, not from
   the round trip. Tested against BinModem; not yet against hardware.
-- **TRN at its minimum, 1280T.** §5.2.3 allows up to 8192T; the minimum is a legal
-  choice, not an omission.
+- **TRN at §5.2.3's maximum, 8192T, for the start-up; 1280T in a retrain.** At the
+  minimum, a real Conexant offered only 4800 in its R2, and slmodemd, which it
+  trains with at 14 400 through the same ATA, sends about 8000 (DEVLOG).
 
 ---
 
@@ -653,11 +654,12 @@ script. Only the per-symbol bit→point path and the rate signal differ.
   §5. §8's change of rate without a retrain is not implemented.
 - **An echo canceller, for a 2-wire line** (as V.32). Tested against BinModem; not
   yet against hardware.
-- **TRN at its minimum, 1280T** (§5.2.3 allows 8192T).
+- **TRN at §5.2.3's maximum, 8192T, for the start-up; 1280T in a retrain** (as V.32:
+  at the minimum a real Conexant offered only 4800 and 7200).
 
 ---
 
-## 7. V.34 — 19200–33600 bps, shell-mapped trellis-coded QAM
+## 7. V.34 — 2400–33600 bps, shell-mapped trellis-coded QAM
 
 Source: `V34.js` + `V34Mapper.js` + `V34Phase4.js` (Table 20 MP; bit-framing
 shared with V.90 via `BitFrame.js`). Tests: `tools/tests/v34test.js` and
@@ -911,8 +913,9 @@ what `dsptest2` and `v34test` do, so all four stay covered.
 `V34Phase3.js`. S (128T) and S̄ (16T) as §10.1.3.7's alternations of point 0 and
 its rotations; MD (§10.1.3.5, length 0 — the clause makes it optional and its
 length an INFO1 field, so a modem without one declares none); PP as equation
-(10-1)'s 288 symbols; TRN (§10.1.3.8) as scrambled ones on the 4-point set at the
-§11.3 minimum of 512T; then J (Table 18's 4-point pattern) and one J′ (Table 19),
+(10-1)'s 288 symbols; TRN (§10.1.3.8) as scrambled ones on the 4-point set for 2000 ms
+(§11.3's floor is 512T; a real Conexant would not train on that, and sends 2 s
+itself; §11.3.2.1.1's 2800 ms for J is the ceiling), Phase 4's TRN at 512T; then J (Table 18's 4-point pattern) and one J′ (Table 19),
 both differentially encoded per §10.1.3.3 from TRN's final symbol. Each segment is
 scaled to the data burst's mean symbol energy, which §10.1.3's NOTE requires.
 
@@ -1052,10 +1055,16 @@ not read from the tables, by `V34Mapper.framingFor`:
 - K = b − 12 − 8q, with q the least that brings K under 32;
 - M = ⌈2^(K/8)⌉.
 
-Each result is held against a row TRANSCRIBED from the printed Table 10 (`T10_MIN`),
-so a wrong rule fails at load. The rows: 2400 → 14 400–21 600; 3200 → 19 200–31 200;
-3429 → 19 200–33 600 (b > 12 only). Our encoder is point-for-point identical to
-BinModem's at all 17, both scramblers (`v34-encoder-vector-check`, 34 cases).
+The ladder is every rate V.34 has at the three symbol rates run here: 2400 →
+2400–21 600; 3200 → 4800–31 200; 3429 → 4800–33 600, 34 rates in all. A frame of 12
+bits or fewer (2400/2400, 4800/3200, 4800/3429) has no shell mapper: K = 0, q = 0,
+one ring, and §9.3.2's parse, where 12, 11 and 9 bits carry I3 in the first 4, 3
+and 1 of the 4D symbols and 8 in none (BinModem's frame.rs and data.rs agree).
+Where a row was TRANSCRIBED from the printed Table 10 (`T10_MIN`, 14 400 up at 2400
+baud and 19 200 up otherwise), the rule is held against it, so a wrong rule fails
+at load. Below those, the check is BinModem: our encoder is point-for-point
+identical to its at all 34 rates, both scramblers (`v34-encoder-vector-check`, 68
+cases), and every rate connects against it, both roles.
 
 | Rate | S (baud) | b | K | M | q | L | SWP | switching |
 |---|---|---|---|---|---|---|---|---|
@@ -1092,11 +1101,22 @@ data lattice, so a RECEIVER needs it for the rate it receives.
 - In lattice units the noise is σ² = ε·meanE(rate). The MP offers the fastest
   rate with σ per dimension at most a quarter of the half-step (z ≥ 4, σ² ≤ 2/16),
   latched at the first MP.
-- The agreed rate is the highest ladder rung within both MPs (symmetric, bit 50
-  clear): the lowest of all FOUR maxima, both of the peer's fields as well as
-  ours. Taking only the field for the direction we receive ran us at 33 600
-  against BinModem's 28 800 on a noisy line (`bm-v34` [6]). A call modem whose MP goes out before enough fine training offers the
-  configured rate, as before.
+- Our MP's capability mask is every ladder rate up to the configured one. Its
+  field for the direction we receive is what the receiver measured; the one we
+  transmit is the configured ceiling (a rate asked for with `renegotiate(bps)`
+  caps both). Bit 50 is set, as BinModem's and d-modem's are.
+- **Each direction is negotiated on its own** (`_negotiated`, after BinModem's
+  `negotiate()`): the fastest rate both masks enable within both MPs' maxima for
+  that direction, or, if either MP clears bit 50, the fastest within all four
+  maxima for both. A noisy receive path then costs only the direction it carries.
+  With no rate both enable inside the limits, the slowest both enable. `bps` is
+  the slower of the two (`txBps`, `rxBps` give each). V.90's upstream instance
+  keeps a single rate, the digital modem's MP's. A call modem whose MP goes out
+  before enough fine training offers the configured rate, as before.
+- **A start-up that fails steps down a symbol rate.** One that trained through to
+  Phase 4 and did not come up, whichever end began the retrain, leaves that symbol
+  rate out of INFO0 and INFO1 next time (`_symCeil`, `symbolRateFallbacks`). V.90's
+  upstream instance does not: its rate is the digital modem's.
 - **The symbol rate is per call too, from INFO1.** Each front end (SPS, carrier
   table, RRC banks, rolloff, span, line gains) is built once per rate and kept.
   An instance installs its own at every public entry, and again after every

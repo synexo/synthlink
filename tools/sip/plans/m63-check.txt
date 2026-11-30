@@ -1,0 +1,30 @@
+# m63: packet size, or the sender's thread?
+#
+# m62 (run 2026-11-29_21-21-58): 15 of 15 connected. With --tx-lead 0 (the sender on
+# the modem's thread, 20 ms packets) 3429 came up on 7 of 8 calls, the Conexant
+# receiving us at 33 600. With a lead (the sender on its own thread, mirroring the
+# SPA2102's 30 ms packets) the first attempt at 3429 failed every time, the Conexant
+# receiving us at 4800, and the call fell back to 3200. A 20 ms lead failed as a
+# 60 ms one did, so it is not the lead's delay. Two things changed together with it:
+# the thread, and the packets (20 ms against 30). answer.js now sends 20 ms packets
+# from the thread by default; --ptime mirror is the old behaviour.
+#
+#   default                    thread, 60 ms lead, 20 ms packets   (the candidate)
+#   --ptime mirror             thread, 60 ms lead, 30 ms packets   (m62's failing case)
+#   --tx-lead 0                modem's thread, 20 ms packets       (m62's good case)
+#   --tx-lead 0 --ptime 30     modem's thread, 30 ms packets
+#
+# Run from the synthlink folder, synthmodem stopped:
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\m63-check.txt
+--proto V34                              |  | 16 | 1
+--proto V34 --ptime mirror               |  | 16 | 1
+--proto V34 --tx-lead 0                  |  | 16 | 1
+--proto V34 --tx-lead 0 --ptime 30       |  | 16 | 1
+--proto V34                              |  | 16 | 1
+--proto V34 --ptime mirror               |  | 16 | 1
+--proto V34 --tx-lead 0                  |  | 16 | 1
+--proto V34 --tx-lead 0 --ptime 30       |  | 16 | 1
+--proto V34                              |  | 16 | 1
+--proto V34 --tx-lead 0 --ptime 30       |  | 16 | 1
+--proto V34                              |  | 16 | 1
+--proto V90                              |  | 16 | 1

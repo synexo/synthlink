@@ -84,9 +84,12 @@ function testProto(PROTO, seconds) {
 // V.34 gained §11.2's probing and ranging on top of its Phase 3: INFO0, the tone
 // A/B reversals the round trip is measured from, L1 and L2 both ways, and INFO1.
 // That is another ~2 s of signal before a data frame can exist.
+// V.32/V.32bis's TRN went to §5.2.3's 8192 symbols and V.34's Phase 3 TRN to
+// 2 s, on a real modem's evidence (V32.js, V34.js TRN_S): a V.32 start-up is
+// now about 11 s and a V.34 one about 4 s longer.
 const BUDGET = {
   Bell103: 25, V21: 25, V23: 15, V22: 15, V22bis: 15,
-  V32: 15, V32bis: 15, V34: 15, V90: 20,
+  V32: 24, V32bis: 24, V34: 22, V90: 20,
 };
 const budgetFor = p => parseInt(process.env.SECS || String(BUDGET[p] || 6), 10);
 

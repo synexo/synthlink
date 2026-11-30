@@ -1,0 +1,18 @@
+# m64: the default sender is now run 1's (modem's thread, 20 ms packets, no lead).
+#
+# m63 (run 2026-11-29_21-35-44) separated the two things m62 changed together, and
+# it was neither the thread nor the packet size by itself: it was the round trip
+# the sender adds. At 3429 the Conexant received us at 33 600 with a 113 ms round
+# trip (--tx-lead 0, 20 ms packets: 2 of 2) and at 4800 from 173 ms (30 ms packets
+# on the same thread, 0 of 3; a 60 ms lead with 20 ms packets, 0 of 4; mirrored,
+# 0 of 2). 3200 worked at every round trip, and the fallback took every call there.
+# So the default is now --tx-lead 0. This batch confirms it holds over a run, and
+# tries a small lead (10 ms) for what the thread's protection costs.
+#
+# Run from the synthlink folder, synthmodem stopped:
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\m64-check.txt
+--proto V34                              |  | 16 | 4
+--proto V34 --tx-lead 10                 |  | 16 | 2
+--proto V34                              |  | 16 | 4
+--proto V34 --tx-lead 10                 |  | 16 | 1
+--proto V90                              |  | 16 | 1

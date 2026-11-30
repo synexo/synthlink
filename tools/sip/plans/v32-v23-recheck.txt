@@ -1,0 +1,8 @@
+# V.23, V.32 and V.32bis again, the Conexant with automode 1 (V.8 on). With automode
+# 0 it sends no V.8 CM, and our answer side has no non-V.8 path for these three
+# (HANDOFF), so every call in run 2026-11-29_22-02-05 answered NO CARRIER. m50's
+# V.32/V.32bis connects were through V.8 too.
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\v32-v23-recheck.txt
+--proto V23      | AT&F;ATX0;AT+MS=V23C,1  | 2  | 2
+--proto V32      | AT&F;ATX0;AT+MS=V32,1   | 8  | 2
+--proto V32bis   | AT&F;ATX0;AT+MS=V32B,1  | 8  | 2

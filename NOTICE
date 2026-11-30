@@ -120,6 +120,16 @@ breeze of fishbone crew (2010). ISC licence.
 Text: public/fonts/LICENSE.
 
 
+synthmodem SIP layer (development only)
+---------------------------------------
+
+tools/sip/lib/ holds a copy of synthmodem's SIP stack (SipServer, SipParser,
+SipDialog, PublicHostResolver, logger; RtpSession cut down as Rtp.js), for the
+real-modem test tool tools/sip/answer.js. Copyright the synthmodem author,
+https://github.com/synexo/synthmodem, GPL-2.0-or-later. Nothing shipped or built
+loads it.
+
+
 npm dependencies
 ----------------
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Generates tools/tests/vectors/bm-v34-encoder.json: BinModem's V.34 data-mode
-// encoder (from B1, §10.1.3.1) run on a fixed bit source, for every rate SynthLink
-// configures and both scramblers. Points are in grid units. Regenerate with
+// encoder (from B1, §10.1.3.1) run on a fixed bit source, for every rate V.34 has
+// at the symbol rates SynthLink runs, and both scramblers. Points are in grid units. Regenerate with
 //   cargo run --release --manifest-path tools/bridge/Cargo.toml --example v34_encoder_vectors > tools/tests/vectors/bm-v34-encoder.json
 // and READ the diff: a changed vector is a change of reference, not a fix.
 use datapump::v32::Mode;
@@ -17,9 +17,11 @@ fn main() {
     // Every rate V34Mapper's ladder runs (RATE_CONFIGS): the receiver now picks
     // a rate from what it measured, so any of them can be the one on the wire.
     let mut cases: Vec<(u32, SymbolRate, String)> = Vec::new();
-    for r in [14_400u32, 16_800, 19_200, 21_600] { cases.push((r, SymbolRate::S2400, format!("{r}/2400"))); }
-    for r in [19_200u32, 21_600, 24_000, 26_400, 28_800, 31_200] { cases.push((r, SymbolRate::S3200, format!("{r}/3200"))); }
-    for r in [19_200u32, 21_600, 24_000, 26_400, 28_800, 31_200, 33_600] { cases.push((r, SymbolRate::S3429, format!("{r}/3429"))); }
+    // Every Table 8 row at the three symbol rates SynthLink runs, from 2400 (4800
+    // above 2400 baud) up: a far end may rate us anywhere on it.
+    for r in (2_400u32..=21_600).step_by(2400) { cases.push((r, SymbolRate::S2400, format!("{r}/2400"))); }
+    for r in (4_800u32..=31_200).step_by(2400) { cases.push((r, SymbolRate::S3200, format!("{r}/3200"))); }
+    for r in (4_800u32..=33_600).step_by(2400) { cases.push((r, SymbolRate::S3429, format!("{r}/3429"))); }
     let mut out = Vec::new();
     for (rate, sr, name) in &cases {
         let (rate, sr) = (*rate, *sr);

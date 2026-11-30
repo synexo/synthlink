@@ -1,0 +1,32 @@
+# The extensive V.34 batch: d-modem (through synthmodem, known good on this line)
+# beside SynthLink, interleaved so the host's load falls on every variant alike.
+#
+# d-modem transmits about 6 dB under SynthLink at every stage (−15.5 dBm0 against
+# our −10), with a round trip longer than any of our failed calls, so the level is
+# the variable on trial: SynthLink at 0, −3, −6 (d-modem's) and −9 dB.
+# --tx-lead 0 is answer.js's old single-thread sender, at d-modem's level.
+# V.90 last, as a regression check of the sender (no --tx-gain: it would break
+# V.90's codewords).
+#
+# Run from the synthlink folder, synthmodem stopped:
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\extensive.txt
+synthmodem                          |  | 25 | 1
+--proto V34 --tx-gain 0             |  | 16 | 1
+--proto V34 --tx-gain -6            |  | 16 | 1
+synthmodem                          |  | 25 | 1
+--proto V34 --tx-gain 0             |  | 16 | 1
+--proto V34 --tx-gain -6            |  | 16 | 1
+synthmodem                          |  | 25 | 1
+--proto V34 --tx-gain -3            |  | 16 | 1
+--proto V34 --tx-gain -9            |  | 16 | 1
+--proto V34 --tx-gain 0             |  | 16 | 1
+--proto V34 --tx-gain -6            |  | 16 | 1
+synthmodem                          |  | 25 | 1
+--proto V34 --tx-gain -3            |  | 16 | 1
+--proto V34 --tx-gain -9            |  | 16 | 1
+--proto V34 --tx-gain 0             |  | 16 | 1
+--proto V34 --tx-gain -6            |  | 16 | 1
+--proto V34 --tx-gain -6 --tx-lead 0 |  | 16 | 1
+--proto V34 --tx-gain -6 --tx-lead 0 |  | 16 | 1
+--proto V90                         |  | 16 | 1
+--proto V90                         |  | 16 | 1

@@ -210,7 +210,17 @@ async function main() {
   // BinModem's tone: it ran its Phase 2 against our data and never came back.
   console.log('\n[9] Retrain (§11.5)');
   const AFTER_BM = 'AFTER RETRAIN\r\n', AFTER_SL = 'SYNTHLINK AFTER\r\n';
-  const rtCall = async (role, o) => {
+  // Every time below is from the call's start. Phase 3's TRN and Phase 4's are
+  // each 2 s (V34.js, TRN_S), so the link comes up later than these were set for, and
+  // an event at 7 s landed before a call we placed was up: each moves on by LATER.
+  // Not bmAfter: bmpeer's --send-again counts from its own connect. What follows a
+  // retrain waits AGAIN as long, for the retrain's own Phase 4 TRN.
+  const LATER = 5, AGAIN = 2;
+  const slRx = (c) => +((c.conns.slice(-1)[0] || '').match(/transmit: (\d+)/) || [0, 0])[1];
+  const rtCall = async (role, o0) => {
+    const o = { ...o0, secs: (o0.secs || 18) + LATER + AGAIN, slAfter: o0.slAfter + LATER + AGAIN,
+                at: (o0.at || []).map(([t, f]) => [t + LATER, f]),
+                worse: o0.worse && { ...o0.worse, at: o0.worse.at + LATER, ...(o0.worse.until != null ? { until: o0.worse.until + LATER } : {}) } };
     const m = fresh(role);
     let retrains = 0, why = [];
     m.on('retrain', (e) => { retrains++; why.push(e.why); });
@@ -236,7 +246,9 @@ async function main() {
     // cannot hold the rate, retrains unasked, and comes back lower. What the line
     // delivered in the second before is the line's.
     c = await rtCall(role, { worse: { at: 7, noiseDb: 48, only: 'sl' }, bmAfter: 13, slAfter: 17, secs: 19 });
-    const rate = +((c.conns.slice(-1)[0] || '').match(/receive: (\d+)/) || [0, 0])[1];
+    // What OUR receiver runs is BinModem's transmit rate: with asymmetric rates
+    // (MP bit 50, both ends) the direction that stayed clean keeps its own.
+    const rate = slRx(c);
     ok(c.retrains === 1 && c.why[0] === 'unsatisfactory' && rate > 0 && rate < 33600 &&
        c.sl.endsWith(AFTER_BM) && c.bmTxt.endsWith(AFTER_SL),
        `SynthLink ${role === 'originate' ? 'calls' : 'answers'}, its line degrades: it retrained on its own and came back lower, text exact after — ${c.why.join(',')} ${c.conns.slice(-1)[0] || 'no reconnect'}`);
@@ -248,6 +260,7 @@ async function main() {
   // its §11.6.2 bound fell back to a full retrain three seconds on.
   console.log('\n[10] Rate renegotiation (§11.6)');
   const rate = (c) => +((c.conns.slice(-1)[0] || '').match(/receive: (\d+)/) || [0, 0])[1];
+  // Where only our side worsens, only the direction we receive steps down.
   for (const role of ['originate', 'answer']) {
     const who = role === 'originate' ? 'calls' : 'answers';
     let c = await rtCall(role, { peer: ['--renegotiate-at', '2:24000'], bmAfter: 6, slAfter: 12, secs: 15 });
@@ -262,15 +275,59 @@ async function main() {
     // Our direction worsens (noise to 55 dB at our receiver) without being swamped:
     // ours steps down in place rather than retraining.
     c = await rtCall(role, { worse: { at: 7, noiseDb: 55, only: 'sl' }, bmAfter: 13, slAfter: 16, secs: 20 });
-    ok(c.why[0] === 'renegotiate' && rate(c) > 0 && rate(c) < 33600 && c.sl.endsWith(AFTER_BM) && c.bmTxt.endsWith(AFTER_SL),
+    ok(c.why[0] === 'renegotiate' && slRx(c) > 0 && slRx(c) < 33600 && c.sl.endsWith(AFTER_BM) && c.bmTxt.endsWith(AFTER_SL),
        `SynthLink ${who}, its line worsens: it renegotiated down on its own, text exact after — ${c.why.join(',')} ${c.conns.slice(-1)[0]}`);
     // The same, for five seconds: down, and once the line has been good again for
     // five seconds and ten have passed since, back up (falling forward).
     c = await rtCall(role, { worse: { at: 7, until: 12, noiseDb: 55, only: 'sl' }, bmAfter: 20, slAfter: 26, secs: 30 });
-    const rates = c.conns.map((st) => +((st.match(/receive: (\d+)/) || [0, 0])[1]));
-    ok(c.why.join(',') === 'renegotiate,renegotiate' && rates.some((r) => r < 33600) && rate(c) === 33600 &&
+    const rates = c.conns.map((st) => +((st.match(/transmit: (\d+)/) || [0, 0])[1]));
+    ok(c.why.join(',') === 'renegotiate,renegotiate' && rates.some((r) => r < 33600) && slRx(c) === 33600 &&
        c.sl.endsWith(AFTER_BM) && c.bmTxt.endsWith(AFTER_SL),
        `SynthLink ${who}, its line worsens and recovers: down, then forward again, text exact after — ${rates.join(' > ')}`);
+  }
+
+  // ── Below 19 200: the rest of Table 8 ─────────────────────────────────────
+  // A far receiver that rates us low must find the rate in our mask, or the MP
+  // exchange has nowhere to go. Frames of 12 bits or fewer have no shell mapper
+  // (§9.3.2); every symbol rate's low end, both roles.
+  console.log('\n[11] Below 19 200 — frames of 12 bits or fewer and small shell mappers');
+  for (const key of ['4800/3429', '9600/3429', '14400/3429', '4800/3200', '12000/3200', '2400/2400', '7200/2400']) {
+    const bps = +key.split('/')[0];
+    for (const role of ['originate', 'answer']) {
+      cfgMod.modem.native.v34Rate = key;
+      const m = fresh(role);
+      const r = await call({ synth: m, secs: 10, send: PAYLOAD,
+        peer: ['--proto', 'v34', '--role', role === 'originate' ? 'answer' : 'call', '--send', 'BINMODEM SAYS HI\r\n'] });
+      ok(r.bmConnected && new RegExp(`transmit: ${bps}, receive: ${bps}`).test(r.bmConnected.status) &&
+         r.bmRx.toString('latin1') === PAYLOAD && r.slRx.toString('latin1') === 'BINMODEM SAYS HI\r\n',
+         `${key} ${role}: both ends at ${bps}, text exact both ways — ${r.bmConnected ? r.bmConnected.status : 'no connect'}`);
+    }
+  }
+  cfgMod.modem.native.v34Rate = saved;
+
+  // ── Asymmetric rates (MP bit 50, both ends) ──────────────────────────────
+  // Noise at our receiver only, from the start: the direction we receive comes up
+  // lower and the clean one stays at the top, each end agreeing which is which.
+  // Then BinModem asks to receive no faster than 4800 (its renegotiate(), as a far
+  // receiver that rated us low would): our transmitter follows it down, alone.
+  console.log('\n[12] Asymmetric rates');
+  for (const role of ['originate', 'answer']) {
+    const who = role === 'originate' ? 'calls' : 'answers';
+    let m = fresh(role);
+    let r = await call({ synth: m, secs: 10, send: PAYLOAD, lossDb: 10, noiseDb: 60, bmOutDb: -13, worse: { at: 0, noiseDb: 50, only: 'sl' },
+      peer: ['--proto', 'v34', '--role', role === 'originate' ? 'answer' : 'call', '--send', 'BINMODEM SAYS HI\r\n'] });
+    const st = r.bmConnected ? r.bmConnected.status : '';
+    const bmTx = +((st.match(/transmit: (\d+)/) || [0, 0])[1]), bmRxR = +((st.match(/receive: (\d+)/) || [0, 0])[1]);
+    ok(bmTx > 0 && bmTx < 33600 && bmRxR === 33600 && m.rxBps === bmTx && m.txBps === 33600 &&
+       r.bmRx.toString('latin1') === PAYLOAD && r.slRx.toString('latin1') === 'BINMODEM SAYS HI\r\n',
+       `SynthLink ${who}, its side noisy: it receives lower and transmits at 33 600, both ends agreeing, text exact — ${st || 'no connect'}, ours ${m.txBps}/${m.rxBps}`);
+    m = fresh(role);
+    r = await call({ synth: m, secs: 16, send: PAYLOAD, at: [[12, (S) => S.write(Buffer.from(AFTER_SL, 'latin1'))]],
+      peer: ['--proto', 'v34', '--role', role === 'originate' ? 'answer' : 'call', '--send', 'BINMODEM SAYS HI\r\n', '--renegotiate-at', '2:4800'] });
+    const last = r.bm.filter((e) => e.ev === 'phase' && /^Connected/.test(e.status)).map((e) => e.status).slice(-1)[0] || '';
+    ok(/transmit: 33600, receive: 4800/.test(last) && m.txBps === 4800 && m.rxBps === 33600 &&
+       r.bmRx.toString('latin1') === PAYLOAD + AFTER_SL,
+       `BinModem asks to receive at 4800, SynthLink ${who}: our transmitter alone follows, and text crosses at 4800 — ${last}, ours ${m.txBps}/${m.rxBps} ${JSON.stringify(r.bmRx.toString('latin1'))}`);
   }
 
   if (fail && process.env.VERBOSE) console.log('\n' + timeline(res));

@@ -1,0 +1,14 @@
+# V.34 with and without answer.js's transmit lead, interleaved, so the host's load
+# falls on both halves alike. Without the lead the round trip is about 113 ms
+# through the SPA2102; with 60 ms it is about 173, and every call at 165 ms or more
+# so far has had the Conexant rate us at 4 800 and never read our MP.
+--proto V34 --tx-lead 0  |  | 16 | 1
+--proto V34 --tx-lead 60 |  | 16 | 1
+--proto V34 --tx-lead 0  |  | 16 | 1
+--proto V34 --tx-lead 60 |  | 16 | 1
+--proto V34 --tx-lead 0  |  | 16 | 1
+--proto V34 --tx-lead 60 |  | 16 | 1
+--proto V34 --tx-lead 0  |  | 16 | 1
+--proto V34 --tx-lead 60 |  | 16 | 1
+--proto V34 --tx-lead 20 |  | 16 | 1
+--proto V34 --tx-lead 20 |  | 16 | 1

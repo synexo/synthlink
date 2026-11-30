@@ -310,6 +310,33 @@ tools/bridge/                 DEVELOPMENT ONLY: bmpeer, a Rust shim running BinM
                               datapump behind a pipe (BinModem pinned by commit in
                               Cargo.toml); peer.js drives one call against it, call.js
                               prints one. Nothing shipped or built by default uses it
+tools/sip/                    DEVELOPMENT ONLY: answer.js, SynthLink's modem answering a
+                              REAL modem over SIP through an ATA (synthmodem's SIP layer
+                              copied in lib/). The modem's sample clock is the gateway's
+                              (ModemDSP start({ txClock: 'external' }) + clockTx). Each
+                              call captures rx/tx G.711 WAVs and a call log under
+                              tools/sip/captures/. Proven without hardware by
+                              tools/tests/sip-loop-check.js. replay.js runs a capture
+                              back through the modem EXACTLY (network clock: what it
+                              sends is a function of what it heard) and checks itself
+                              against tx.wav; --watch/--trace instrument the protocol
+                              instance. --tx-gain dB (answer.js; replay.js reads it from
+                              call.log) is diagnostic extra line loss. rtptap2wav.js
+                              turns a synthmodem RtpBridge tap of a slmodemd call
+                              into the same capture layout. By default answer.js
+                              sends from the modem's thread, 20 ms packets, no lead:
+                              every ms of round trip a sender adds counts against
+                              V.34 at 3429 through the owner's ATA (a Conexant read
+                              us at 33 600 at 113 ms and at 4800 from 173 ms).
+                              --tx-lead N (lib/RtpThread.js) puts the socket and an
+                              N ms send queue on a worker thread instead, so a slow
+                              block never makes a reply late. runtests.ps1 (Windows
+                              PowerShell 5.1, on the owner's PC) runs a plan of calls
+                              unattended: a fresh answer.js --once each, the modem on
+                              its COM port driven through dial, /flood and /bye, its
+                              AT#UD after, one zip per run. test-all.ps1 runs every
+                              protocol twice (plans/all-protocols.txt) and writes a
+                              pass table. Nothing shipped loads it
 tools/                        build and asset tooling (see below)
 ```
 
@@ -457,6 +484,27 @@ The ones with traps worth knowing before you touch them:
     be exercised too. `bm-v34` §3 runs the 3429 ladder in ONE process, descending,
     because per-rate state that leaks between calls only shows in that order; §4
     runs 3200 and 2400.
+- **`block-budget-check.js` — no block may take longer than a block.** One whole
+  SynthLink-to-SynthLink call per protocol (V.32, V.32bis, V.34, V.90), real-time
+  20 ms blocks, our echo back at 105 ms as a real ATA's, each call in a COLD child
+  process and run three times. Each end's slowest block, at best of three, must be
+  under `BUDGET_MS` (20). Best of three because a collector's pause lands on a
+  different block each run, where work that is slow by nature is slow every time.
+  `BLOCK_TRACE=1 BLOCK_BUDGET_CHILD=<proto>` prints, for each block over the budget,
+  the methods it spent its time in. Keep anything long out of a single block: make
+  it a job counted in WORK, never in time, so a replay runs the same call on any
+  host (V34's `_p3SolveSteps`, EchoCanceller's `_run`/`_step`). And keep a job's
+  hot loop in an ordinary method, not inside the generator: V8 left those loops
+  unoptimised.
+- **`sip-loop-check.js` — the real-modem test tool (tools/sip) without hardware.**
+  G.711 exact to the codeword, then whole calls over real SIP and RTP on localhost:
+  this script plays an ATA (PCMU/PCMA/telephone-event offer, a foreign payload
+  type, a re-INVITE during the answer tone) and its modem (our originate
+  ModemDSP); answer.js answers as its own process. Banner, echo, `/flood 1` whole
+  and in order, `/bye`, the captures. Args name protocols (default V22bis V34;
+  `auto` offers everything both sides and settles on V.90). A result from a REAL
+  modem is the tool's captures: tools/sip/captures/<time>_<proto>/{rx,tx}.wav,
+  call.log — rx is what the modem sent, exactly as the ATA carried it.
 - **`tools/bridge/bmbm.js` — BinModem against BinModem** through the same line
   model (`CONDS='[{...}]' PROTO=v34 node tools/bridge/bmbm.js`). The control for
   any new line condition: if two BinModems cross a line ours cannot, the line is
@@ -480,7 +528,10 @@ The ones with traps worth knowing before you touch them:
   and every transmitter of ours is at −10 (`LineLevel.js`).
 - **`v34-encoder-vector-check.js`** — `V34Coder` against BinModem's V.34 encoder,
   point for point, from a committed vector (`tools/tests/vectors/
-  bm-v34-encoder.json`), so it needs no Rust and runs everywhere. EXACT: lattice
+  bm-v34-encoder.json`), so it needs no Rust and runs everywhere. A second vector
+  (`bm-v34-encoder-features.json`, from `examples/v34_encoder_features.rs`) holds
+  what a far end's MP may select for our transmitter: 32/64-state trellis, Θ,
+  expanded shaping and precoding, to six decimals. EXACT: lattice
   points, at every rate on V34Mapper's ladder. Regenerate with
   `tools/bridge/examples/v34_encoder_vectors.rs` only when the pinned rev moves or
   the ladder grows, and read the diff: cases already there must come back

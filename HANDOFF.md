@@ -14,6 +14,136 @@ Pick-up point for the next session. Assumes no memory of how we got here.
 
 ## Current status
 
+**Real-modem status, m64 (Conexant V.92 USB through a Linksys SPA2102, tools/sip).**
+Every protocol answer.js answers with has connected against the real modem with echo
+and /flood exact: V.21, Bell 103, V.22, V.22bis, V.23 (first round), V.32 at 9600
+and V.32bis at 14 400 (m50), V.34 and V.90. The last batches were V.34-focused:
+m61–m64 ran 53 calls, 51 connected. V.34 comes up at 33 600 / 31 200 at 3429 baud
+on the default sender, or at 31 200 at 3200 after the start-up fallback, and V.90
+at 49 333. `tools/sip/test-all.ps1` runs every protocol twice
+(`plans/all-protocols.txt`) and writes a pass table: run it to show all of them on
+the current code in one batch. V.34's defaults are the best found: answer.js
+`--tx-lead 0` with 20 ms packets, the symbol-rate fallback, INFO1a's carrier bit
+0 and the far end's pre-emphasis (neither changed anything), and 2 s of Phase 4 TRN.
+What is still wanted is in "Real-modem testing and review still wanted" below.
+
+**First real-modem results (Conexant V.92 through a Linksys SPA2102, tools/sip):**
+V.21, Bell 103, V.22, V.22bis (2400, LAPM / V.44) and V.23 connect, echo and carry
+text clean. V.32, V.32bis, V.34 and V.90 did not; three causes found and fixed from
+the captures, retest pending: V.8's V.90 availability tag and CM parsing (V.90 had
+run as V.34 on both ends), V.34 Phase 2's INFO receiver against a far end that
+shapes its DPSK, and Bell 103's carrier detect taking a 212A attempt for carrier.
+Second round: Bell 103 fully works; V.90 now negotiates as V.90 and V.34 reads
+INFO1c first time, both stalling later — five more receive-side causes found from
+the captures and fixed (INFO fill bits, INFOMARKS gating, a tolerant S̄, MD on
+receive with a re-hunt after it, duplicated INVITEs), retest pending.
+Third round: **V.32bis connects at 14 400, LAPM / V.44, text clean**, at full
+level with the Conexant free to choose (ATZ). The level was a wrong lead, and
+answer.js keeps `--tx-gain`. In an earlier call the same 1280-symbol TRN got
+only 4800/7200, and V.32 got 4800. Every failure was the Conexant never
+acknowledging our R3, at a low rate (DEVLOG). `--v32-trellis` is there to try
+V.32 with trellis offered. slmodemd, tapped through the same ATA (`tools/sip/rtptap2wav.js`),
+sends about 8000 symbols, so start-up TRN is now 8192 (retrains keep 1280), and
+the canceller's history was enlarged to match. V.34's Phase 3 TRN went from
+512T to 2 s (the Conexant's own); the equaliser is reset at the re-hunt after a
+far end's MD. V.90's Phase 3 squelch is relative to the burst, so our own echo
+no longer hides the analogue modem's §9.3.2.4 silence, and V.90 answers a far
+end's retrain from Phase 3 on. Fourth round (m50): **V.32bis connects at 14 400, 12 000 and 7200, and V.32
+at 9600, LAPM / V.44, text clean, against the real modem.** The calls that
+failed were the second calls into a long-running answer.js. The ATA's jitter
+buffer grew as our host stalled, which put gaps into the far modem's training.
+The canceller's end-of-training stall is cut back, and answer.js now logs every
+stall. V.90's MP/MP′ cap was 0.1 s and is now 8 s. Fifth round: **V.90 trains**
+(Conexant: 49 333 down, 21 600 up). Its upstream needed our own echo cancelled,
+which is now done. **On m52, V.90 connects at 49 333, LAPM / V.44, echo and
+/flood clean, against the real modem**, upstream error 0.023 throughout. One
+earlier call lost its upstream 0.3 s into data, which is not understood yet. **V.34:**
+the Conexant sends MP Type 1 and selects 32-state trellis, non-linear encoding,
+expanded shaping and precoding for our transmitter. Ported from BinModem (v34-encoder-vector-check, 76 vectors bit-exact).
+MP Type 1 is parsed, and our transmitter now codes as the far end selects.
+Sixth round (m53): **V.34 connects at 31 200, LAPM / V.44, /flood 16 clean, our
+transmitter running all four of the Conexant's selections**, and V.90 connected at 49 333
+again; both intermittent. m54 fixes three causes (DEVLOG): V.90's CP hunt (eight
+constellations), the V.34 canceller's search tying on PP's echo, and no canceller
+after a V.34 retrain. Open: in some V.34 calls Phase 3/4 training ends about 9 dB worse
+than in the rest, for a reason not yet found, and data then fails.
+Seventh round (m54): five of eight connected, and both retrains recovered. m55
+takes the stalls our own training made out of what we send: the canceller's search
+and replays run as jobs, the PP solve slides its Gram matrix, and answer.js replies
+before taking the packet in. A 109 ms stall had cost one call the Conexant's view of
+our training. `tools/sip/runtests.ps1` runs batches unattended on the owner's PC, and works: 6 of 6
+V.34 on a quiet host, 1 of 5 on a busy one, V.90 3 of 3. Every V.34 failure was the
+ATA's jitter buffer growing after our host stalled during our training. m56 sends from
+its own thread with a 60 ms lead (answer.js `--tx-lead`, lib/RtpThread.js), and
+bounds the modem's own work per block (block-budget-check: every protocol's slowest
+block under 20 ms, from 109–174 ms for V.32/V.32bis). Open: V.90 between two
+SynthLinks with echo on the digital end does not connect (its canceller finds no
+far echo).
+m57: d-modem on the same line is the reference. It runs a longer round trip than
+ours (186 ms), 6 dB lower level, and even 20 ms packets. answer.js now mirrors the
+ATA's cadence, and `tools/sip/plans/extensive.txt` puts d-modem beside SynthLink at
+four levels in one batch. The Conexant's AT#UD says it hears us fine and never reads
+our Phase 4 MP. m58: the extensive batch went d-modem 4 of 4, SynthLink V.34 2 of 16
+at every level, V.90 2 of 2. A field-by-field comparison with d-modem's INFO0a and
+INFO1a found two differences in our Phase 2. INFO1a named the high carrier at 3429,
+which the Conexant reports as an unknown carrier; now low. And we never applied the
+pre-emphasis the far end asks for in INFO1c; now ported from BinModem. The m58 run
+went SynthLink V.34 1 of 11, d-modem 4 of 5, V.90 2 of 2. m59: d-modem's Phase 4,
+decoded bit-exact from a synthmodem tap, sends about 2 s of 16-point TRN before its
+MP. Ours sent 0.15 s (512T). Phase 4's TRN is now 2 s (V34.js, `TRN_S`; still the
+short one in a renegotiation). `--v34-p4-trn s` sets it for a test, and call.log now
+traces the far INFO1, every far MP and our stages. Also in m59-m60, ported from
+BinModem: every V.34 rate (2400–33 600; frames of 12 bits or fewer have §9.3.2's
+parse) in our MP, which had nothing under 19 200, so a far end that rated us at 4800
+had no rate to choose; and asymmetric rates (bit 50 set, each direction negotiated
+on its own). Retest pending: tools/sip/plans/m60-check.txt, a dose-response over
+the TRN length with d-modem interleaved. Still different from d-modem: MP Type 0
+(it sends Type 1, precoder coefficients for the far transmitter), and its 16-point
+TRN is 1.1 dB above its S (BinModem's and ours are level, as §10.1.3's NOTE asks).
+BinModem's own Phase 4 TRN rule was not taken: answering, it ends TRN about 512T
+after the far end's, about the length that failed.
+m60's batch split on the symbol rate: 3200 2 of 2 at 31 200, 3429 0 of 12, the
+Conexant's MP receiving us at 4800 there. It hears our 3429 transmitter badly. A
+start-up that fails at a symbol rate now retrains a symbol rate lower, as a modem
+does. The two m58 changes that differ from run 1's 6-of-6 transmit at 3429 (INFO1a's
+carrier bit, our pre-emphasis) have switches (`--v34-hc3429 1`, `--v34-emph off`);
+tools/sip/plans/m61-check.txt tried them: neither mattered. m61 went 15 of 16, every
+V.34 call at 31 200 after falling back to 3200. What still differs from run 1's 3429
+successes is the round trip (113 ms then, 193 ms now, from answer.js's sender);
+tools/sip/plans/m62-check.txt tests it with `--tx-lead 0`.
+m62: with `--tx-lead 0` 3429 came up 7 of 8 (the Conexant receiving us at 33 600);
+with RtpThread's mirrored 30 ms packets, 0 of 6. It was the test tool's sender, not
+the modem. answer.js now sends 20 ms packets by default (`--ptime`), and
+tools/sip/plans/m63-check.txt separates packet size from the sender's thread.
+m63: it is the round trip the sender adds. At 3429 the Conexant received us at 33 600
+with a 113 ms round trip, at 4800 from 173 ms; 3200 does not care, and the fallback
+catches it. answer.js's default is now `--tx-lead 0`, 20 ms packets (run 1's sender);
+tools/sip/plans/m64-check.txt. Open: why our 3429 signal is more delay-sensitive
+than d-modem's (received at 21 600 at 186 ms).
+`tools/sip/replay.js` replays a capture through the modem exactly up to CONNECT (DEVLOG).
+
+**A real-modem test tool exists: `tools/sip/answer.js`, DEVELOPMENT ONLY.** It
+answers a SIP call with SynthLink's own ModemDSP, as server.js runs it, so the
+owner's ATA (a Linksys SPA2102, G.711u, echo cancelling off, fax re-INVITE on,
+FXS gains −3/−3 dB) and USB Conexant modem can call it where they call synthmodem
+today: `node tools/sip/answer.js --proto V34` binds 0.0.0.0:5060 as synthmodem does
+(stop synthmodem first). One protocol per run, offered alone in V.8 so the modem
+must train it; `--proto auto` offers everything. After CONNECT the line echoes,
+with `/stats`, `/flood [kB]` and `/bye`; `--telnet host:port` bridges a BBS
+instead. Every call leaves `tools/sip/captures/<time>_<proto>/` with rx.wav and
+tx.wav (the G.711 octets as carried, exact) and call.log. The SIP layer is
+synthmodem's, copied into `tools/sip/lib/` (PROVENANCE §1); RTP is a cut-down
+`Rtp.js` with no playout timer, and G.711 is exact to the codeword (V.90's
+downstream must be). The modem's sample clock is the gateway's: ModemDSP gained an
+opt-in `start({ txClock: 'external' })` and `clockTx(n)`, one block out per block
+in, so neither direction runs on this host's timers (default behaviour unchanged).
+`sip-loop-check` proves it without hardware — every protocol connects, echoes and
+floods over real SIP/RTP on localhost through a re-INVITE and a foreign payload
+type, and `auto` settles on V.90 56000 with LAPM / V.44. **Nothing has met the
+real modem yet**: that is the next step, protocol by protocol, V.21 up to V.90,
+with captures from each. Expect V.90 to be limited by the ATA, not to fail: its
+−3 dB output gain is a 3 dB digital pad to V.90, which the DIL should find.
+
 **V.42 error control, with V.44 or V.42bis compression, runs on V.22, V.22bis,
 V.32, V.32bis, V.34 and V.90** (PROTOCOLS.md §13), as a real modem's does: detection,
 XID, LAPM, then compression, before the link is reported up. It is BinModem's
@@ -1213,6 +1343,54 @@ hidden and both with a stated job.
 ---
 
 ## Forward — next steps
+
+**Real-modem testing and review still wanted** (held here at the owner's request;
+nothing below has a plan file yet):
+- **Review every protocol against BinModem for robustness and completeness.** The
+  V.34 work showed what a feature BinModem has and we lacked costs on a real line.
+  It was a full MP rate mask, asymmetric rates and a symbol-rate fallback, and each
+  surfaced only against hardware. Walk each protocol's procedure, recovery timers,
+  rate ladders and fallbacks against BinModem's datapump and V.42 stack.
+- **V.34 at 3429 is delay-sensitive against this Conexant.** It receives us at
+  33 600 with a 113 ms round trip and at 4800 from about 133 ms. d-modem at 186 ms is
+  received at 21 600, so ours is the more sensitive signal, for a reason not found:
+  nothing on our transmit side of Phases 2–4 depends on the round trip. The fallback
+  to 3200 (31 200) covers it. A test with the fallback off and AT#UD after each
+  attempt would give the Conexant's own view of a failed 3429 training.
+- **The fallback steps down only after Phase 4 was reached.** One m61 call failed in
+  Phase 3 at 3429, retried 3429 and later lost carrier in data. Consider counting a
+  Phase 3 failure too.
+- **Run `tools/sip/test-all.ps1`.** V.32 and V.32bis have not met the real modem
+  since m50, and V.21/Bell 103/V.22/V.22bis/V.23 not since the first round. The
+  AT+MS carrier names in all-protocols.txt are the Conexant's (B103, V23C, ...); if
+  one answers ERROR, that line runs on the modem's own choice.
+- **Left from the d-modem comparison:** MP Type 1 (precoder coefficients for the far
+  transmitter), our INFO1a choices for the far transmitter (d-modem asks
+  pre-emphasis 6, maxDataRate 9, power reduction 1, and offers 2743/2800/3000),
+  BinModem's adaptive Phase 4 TRN rule, and our 3429 rolloff (0.14; BinModem 0.1).
+- **answer.js's threaded sender (`--tx-lead`)** costs 60 ms of round trip, which is
+  what failed 3429. If host stalls come back, a lower-delay protection is wanted.
+- **No answer path for a V.32, V.32bis or V.23 caller without V.8.** After V.8
+  times out with no CM, Handshake's V.25 probe chain tries V.22bis, V.21 and
+  Bell 103 only. A Conexant forced to V.32/V.32bis/V.23 with automode 0 (`AT+MS=V32,0`)
+  sends no CM, and every such call failed (run 2026-11-29_22-02-05). A real
+  automode answerer listens for all the callers' signals at once: V.32's AA
+  (1800 Hz), V.22bis's USB1, V.21's and Bell 103's marks, V.23's 390 Hz back
+  channel. all-protocols.txt runs those three with automode 1 (V.8) until then.
+- **The all-protocols run, 2026-11-29_22-02-05:** V.21, Bell 103, V.22, V.22bis,
+  V.34 and V.90 2 of 2 each, text exact. V.23, V.32 and V.32bis failed for the
+  reason above; plans/v32-v23-recheck.txt reruns them with automode 1.
+- **V.44's compressed/transparent switch runs per write, not per 512 characters**
+  (ours and BinModem's encoder alike). `encode()` counts a whole write as arrived
+  before encoding any of it, so inside one large incompressible write the test
+  never fires and the data expands by about 12% instead of going transparent. A
+  write that arrives while the encoder is transparent goes out whole as it is,
+  however compressible. Measured on V.90 browser↔server: 48 kB of random data in
+  one write, 46 kbit/s of payload; in 1 kB writes, 49. A board that sends large
+  socket chunks pays it. The fix is to count characters as they are consumed,
+  and re-test transparent mode every TEST_WINDOW of them.
+- **V.90 between two SynthLinks with echo on the digital side** does not connect
+  (block-budget-check runs V.90 echo-free for that reason).
 
 0b. **High-traffic mode has not met a real crowd.** Confirmed at
    `simulateModemAtSessions: 1` on the operator's deployment; the threshold path

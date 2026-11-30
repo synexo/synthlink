@@ -37,7 +37,8 @@
  *     129:135 reserved (0)
  *     136…271 constellation 0: eight 17-bit groups, each a start bit 0 plus a
  *             16-bit Uchord mask (chord 1 = Ucodes 0..15, … chord 8 = 112..127)
- *     …       up to six constellations, then optional codec constellations
+ *     …       one per index the six intervals use (max index + 1, indices 0..5),
+ *             then, when bit 128 is set, as many codec-output constellations again
  *     then    start bit 0, 16-bit CRC, fill 000
  *
  *   MP (Table 16), Type 0 (no precoder coefficients):
@@ -111,6 +112,30 @@ function cpStartBitsOf(nConstellations) {
   }
   s.push(CP_FIXED_END + nConstellations * CP_CONST_BITS);   // CRC group's start bit
   return [...new Set(s)];
+}
+
+/**
+ * How many constellations the CP at `at` carries, from its own fixed fields: the
+ * transmitter's, one per index bits 103:127 name (the highest plus one — "only
+ * the number of different constellations need to be sent"), and when bit 128 says
+ * the codec's output differs, the codec's as many again. Each index is "an integer
+ * between 0 and 5", so a CP carries 1 to 6, or 2 to 12 with the codec's; an index
+ * past 5 is not a CP. As BinModem's Cp::from_bits (v90/sequences.rs, rev 623f935).
+ * A Conexant sends four and four (intervals indexing 0..3, bit 128 set): 1 244
+ * bits. Null while the fixed fields have not all arrived; 0 for no CP.
+ */
+const CP_MAX_INDEX = 5;
+const CP_MAX = 2 * (CP_MAX_INDEX + 1);
+function cpCount(bits, at = 0) {
+  if (at + CP_FIXED_END > bits.length) return null;
+  let hi = 0;
+  for (let i = 0; i < 6; i++) {
+    const lo = i < 4 ? 103 + i * 4 : 120 + (i - 4) * 4;
+    const v = getUInt(bits, at + lo, at + lo + 3);
+    if (v > CP_MAX_INDEX) return 0;
+    hi = Math.max(hi, v);
+  }
+  return (hi + 1) * (bits[at + 128] ? 2 : 1);
 }
 
 /** The CP CRC, computed over the sequence at `at` without copying it out. */
@@ -193,7 +218,10 @@ function parseCP(bits, nConstellations) {
     Sr: getUInt(bits, 31, 32), ack: !!bits[33], aLaw: !!bits[35],
     upstreamRates, ld: getUInt(bits, 49, 50), trnRatio: getQ3_13(bits, 52),
     coefs: { a1: getQ1_6(bits, 69), a2: getQ1_6(bits, 77), b1: getQ1_6(bits, 86), b2: getQ1_6(bits, 94) },
-    intervalIndex, constellationsDiffer: !!bits[128], constellations,
+    // The transmitter's first, then (bit 128) the codec output's as many again.
+    intervalIndex, constellationsDiffer: !!bits[128],
+    constellations: bits[128] && n % 2 === 0 ? constellations.slice(0, n / 2) : constellations,
+    codecConstellations: bits[128] && n % 2 === 0 ? constellations.slice(n / 2) : [],
   };
 }
 
@@ -338,7 +366,7 @@ function phase4Rate(K, S) {
 
 module.exports = {
   CP_SYNC_BITS, GROUP, CHORDS, CHORD_BITS, CP_CONST_BITS, CP_FIXED_END, UPSTREAM_RATES,
-  cpLength, cpStartBits, cpCrc, mpCrc, findSequence,
+  cpLength, cpCount, CP_MAX, cpStartBits, cpCrc, mpCrc, findSequence,
   buildCP, parseCP, mpLength, MP_START_BITS, MP_CRC_START,
   buildMP, parseMP,
   R_SIGNS, RBAR_SIGNS, RBAR_REPS, R_PERIOD, RBAR_SYMBOLS, R_MIN_SYMBOLS,

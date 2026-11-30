@@ -1,0 +1,33 @@
+# m62: does the round trip decide 3429?
+#
+# m61 (run 2026-11-29_20-57-04): 15 of 16 connected, every V.34 call at 31 200
+# after falling back from 3429 to 3200. At 3429 the Conexant received us at 4800
+# on every first attempt, whatever INFO1a's carrier bit or our pre-emphasis, so
+# neither m58 change is the cause. The one other thing that differs from run 1 (6
+# of 6 at 3429) is the round trip our Phase 2 measures: 113 ms then, 193 ms now.
+# The 80 ms is answer.js's sender, not the modem: m56's 60 ms lead on its own
+# thread and the mirrored 30 ms packets. --tx-lead 0 is run 1's sender exactly (the
+# modem's thread, 20 ms packets). The one 3429 attempt in m61 the Conexant read at
+# 21 600 had a round trip of 413 ms, so both directions are worth knowing.
+#
+# Every call falls back to 3200 on its own; call.log's "start-up failed at 3429
+# baud" says the first attempt did not come up, and "far MP ... answer→call" is
+# what the Conexant could receive from us there.
+#
+# Run from the synthlink folder, synthmodem stopped:
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\m62-check.txt
+--proto V34 --tx-lead 0                                                    |  | 16 | 1
+--proto V34 --tx-lead 0 --v34-hc3429 1 --v34-emph off --v34-p4-trn 0.15    |  | 16 | 1
+--proto V34                                                                |  | 16 | 1
+--proto V34 --tx-lead 20                                                   |  | 16 | 1
+--proto V34 --tx-lead 0                                                    |  | 16 | 1
+--proto V34 --tx-lead 0 --v34-hc3429 1 --v34-emph off --v34-p4-trn 0.15    |  | 16 | 1
+--proto V34                                                                |  | 16 | 1
+--proto V34 --tx-lead 20                                                   |  | 16 | 1
+--proto V34 --tx-lead 0                                                    |  | 16 | 1
+--proto V34 --tx-lead 0 --v34-hc3429 1 --v34-emph off --v34-p4-trn 0.15    |  | 16 | 1
+--proto V34                                                                |  | 16 | 1
+--proto V34 --tx-lead 20                                                   |  | 16 | 1
+--proto V34 --tx-lead 0                                                    |  | 16 | 1
+--proto V34 --tx-lead 0 --v34-hc3429 1 --v34-emph off --v34-p4-trn 0.15    |  | 16 | 1
+--proto V90                                                                |  | 16 | 1

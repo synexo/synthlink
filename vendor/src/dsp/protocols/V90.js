@@ -273,6 +273,19 @@ const RENEG_E_SAMPLES = Math.round((5.0 + 2 * 0.2) * SR);
 // encoded. Two is the floor, and the cap is what makes a lost CP degrade to a
 // connect rather than to a hang.
 const P4_SEQ_MIN_REPS = 2, P4_MP_MAX_REPS = 24;
+// The cap above, in time: MP and MP′ wait this long for CP and CP′ before going on
+// without them. In repetitions alone it was 24 MPs, a few ms each at 8000 symbols
+// a second: 0.1 s. A real Conexant's CP came 5 s after its CPt (its Phase 4 trains
+// first), by which time this end had sent Ed for 4.5 s and it retrained. §9.6's
+// bound for E is 5000 ms plus two round trips; this is over it.
+const P4_MP_MAX_S = 8;
+// The digital modem's echo canceller (generateAudio): training ends where the far
+// end's power rises EC_FAR_RISE (12 dB) over the echo it has been hearing, or at
+// EC_TRAIN_MAX, and is not judged before EC_FAR_SETTLE (our echo is 100 ms away).
+const EC_FAR_RISE = 16, EC_TRAIN_MAX = 4 * 8000, EC_FAR_SETTLE = 2400;
+// The far-echo search starts once the furthest echo it looks for can have come
+// back: from the first sample sent, a window of 800 heard nothing but silence.
+const EC_SEARCH_AFTER = 2048;
 
 const WARMUP_BITS = 48, UART_ARM_MARKS = 8;
 const RX_HI = 0.02, RX_LO = 0.004, RX_HANG = 400;
@@ -958,13 +971,13 @@ class V90 extends EventEmitter {
   /**
    * §9.4.2 — CP off the upstream Phase 4 signalling, out of the same differentially
    * encoded bit stream Ja arrived in. CP's LENGTH varies with the number of
-   * constellations it carries, and a real receiver gets it from the Phase 4 framing;
-   * here the sequence is self-delimiting instead — the CRC only closes at the right
-   * length, so one to six is tried and the one that checks is the one that was sent.
+   * constellations it carries, which Table 14's fixed fields give ahead of them:
+   * the highest interval index plus one, doubled when bit 128 adds the codec's
+   * (P4.cpCount). The CRC then closes at that length or the candidate is not CP.
    */
   _huntCP() {
     // Only during Phase 4, which is where §9.4.2 sends CP. Scanning the Phase 3 bit
-    // stream for it as well costs a six-way parse at every 17-one run in Ja and SCR,
+    // stream for it as well costs a parse at every 17-one run in Ja and SCR,
     // for seconds, and finds nothing — the phase gate is what keeps this cheap.
     // It runs on past this end's own Phase 4 until CP′ has been read: the analogue
     // modem's E follows its CP′ (§9.4.2.4), and E is what enters the upstream's data
@@ -975,24 +988,24 @@ class V90 extends EventEmitter {
     // The upstream starts a new Phase 3/4 receiver at a renegotiation's S, its
     // count from zero.
     if (this._cpP3 !== this.up.p3) { this._cpP3 = this.up.p3; this._cpScan = this.up.p3.trimmed; }
-    // CP's LENGTH is not known in advance — it varies with the number of
-    // constellations — so one to six are tried, but only for a candidate that
-    // already carries a frame sync and Table 14's start bit, and each is CRC'd IN
-    // PLACE. Nothing is copied out of the buffer until one closes.
+    // CP's LENGTH follows from its fixed fields, read IN PLACE once they have
+    // arrived, for a candidate that already carries a frame sync and Table 14's
+    // start bit; then the CRC is checked in place too. Nothing is copied out of the
+    // buffer until one closes. A Conexant's CP carries eight constellations (four
+    // and four codec); a hunt that tried only one to six lengths never closed it,
+    // and the Conexant, never acknowledged, retrained out of Phase 4.
     let nHit = 0;
     const p3 = this.up.p3;
     const hit = P4.findSequence(b, this._cpScan - p3.trimmed, P4.cpLength(1), P4.CP_SYNC_BITS, (at) => {
-      for (let n = 1; n <= 6; n++) {
-        const len = P4.cpLength(n);
-        // A longer form has not arrived yet: this candidate is undecided, not
-        // rejected (see BitFrame.findSequence).
-        if (at + len > b.length) return null;
-        const crcStart = P4.CP_FIXED_END + n * P4.CP_CONST_BITS;
-        if (P4.cpCrc(b, n, at) !== BF.getUInt(b, at + crcStart + 1, at + crcStart + 16)) continue;
-        nHit = n;
-        return true;
-      }
-      return false;
+      const n = P4.cpCount(b, at);
+      if (n === null) return null;                     // fixed fields still arriving
+      if (!n) return false;
+      // Not all arrived yet: undecided, not rejected (see BitFrame.findSequence).
+      if (at + P4.cpLength(n) > b.length) return null;
+      const crcStart = P4.CP_FIXED_END + n * P4.CP_CONST_BITS;
+      if (P4.cpCrc(b, n, at) !== BF.getUInt(b, at + crcStart + 1, at + crcStart + 16)) return false;
+      nHit = n;
+      return true;
     });
     this._cpScan = hit.scanned + p3.trimmed;
     if (hit.at < 0) return;
@@ -1028,9 +1041,44 @@ class V90 extends EventEmitter {
   }
 
   // ═══ TX ═══════════════════════════════════════════════════════════════════
+  /**
+   * The digital modem's echo canceller is the upstream V.34 instance's, which hears
+   * the upstream: everything this end transmits goes into it on the instance's own
+   * sample clock, Phase 2 by the instance itself and the PCM from Sd on here. It
+   * trains on §9.3.1's TRN1d and Jd, sent while the analogue modem is silent
+   * (§9.3.2.4), and holds from the analogue modem's next burst on. A gateway's
+   * hybrid returns this end's PCM: a Conexant's upstream came 22.5 dB over it
+   * through an ATA, the upstream receiver measured 20 dB, and 21 600's data was
+   * read as noise.
+   */
   generateAudio(count) {
     if (!this.isDigital) return this.up.generateAudio(count);   // analogue: V.34 upstream
+    const up = this.up, before = up._ecTx;
+    const out = this._generateDigital(count);
+    if (up._ecTx === before) {
+      if (up._ecOn) for (let k = 0; k < count; k++) up._ec.sent(before + k, out[k]);
+      up._ecTx = before + count;
+    }
+    const e = up._ecSpan;
+    if (e.trnStart == null && (this.txStage === 'trn1d' || this.txStage === 'jd')) { e.trnStart = before; e.searchFrom = before + EC_SEARCH_AFTER; this._ecFar = null; }
+    else if (e.trnStart != null && e.trnEnd == null && (this.txStage !== 'trn1d' && this.txStage !== 'jd')) e.trnEnd = up._ecTx;
+    return out;
+  }
 
+  /** The far end's next burst, during the canceller's training: where training ends. */
+  _ecWatchFar(f32) {
+    const up = this.up, e = up._ecSpan;
+    if (e.trnStart == null || e.trnEnd != null || up._ecRx < e.trnStart + EC_FAR_SETTLE) return;
+    let p = 0;
+    for (let i = 0; i < f32.length; i++) p += f32[i] * f32[i];
+    p /= f32.length || 1;
+    const f = this._ecFar || (this._ecFar = { floor: p });
+    // The floor is the echo of our own Jd: it follows down at once and up slowly.
+    f.floor = p < f.floor ? p : f.floor + 0.02 * (p - f.floor);
+    if (p > EC_FAR_RISE * f.floor || up._ecRx - e.trnStart > EC_TRAIN_MAX) e.trnEnd = up._ecRx;
+  }
+
+  _generateDigital(count) {
     // §9.2.1 — the digital modem's Phase 2 is analogue signalling (tone B, INFO0d's
     // DPSK, L1 and L2), not PCM codewords, so it comes from the V.34 instance the
     // same way the analogue modem's does. When it ends, this class takes the wire
@@ -1045,9 +1093,9 @@ class V90 extends EventEmitter {
     for (let c = 0; c < count; c++) {
       switch (this.txStage) {
         case 'tone': {
-          if (this._v8Done) { this.txStage = 'phase2'; return this.generateAudio(count); }
+          if (this._v8Done) { this.txStage = 'phase2'; return this._generateDigital(count); }
           const n = this.txN++;
-          if (n >= ANS_TONE_SAMPLES) { this.txStage = 'phase2'; return this.generateAudio(count); }
+          if (n >= ANS_TONE_SAMPLES) { this.txStage = 'phase2'; return this._generateDigital(count); }
           out[c] = Math.sin(2 * Math.PI * ANS_TONE_FREQ * n / SR) * ANS_TONE_AMP;
           break;
         }
@@ -1394,14 +1442,15 @@ class V90 extends EventEmitter {
     const D = this.cfgT.D;
     // In a renegotiation MP′ waits for CP itself (§9.6.1.2.3): the cap is start-up's
     // way out of a lost sequence, and here §9.6.1's 5 s to E is (a retrain).
-    const capped = !this._reneg && this._p4Reps >= P4_MP_MAX_REPS;
+    const capped = !this._reneg && this._p4Reps >= P4_MP_MAX_REPS &&
+                   (this._p4StageSyms || 0) >= P4_MP_MAX_S * 8000;
     if (this._p4Stage === 'mp' && this._p4Reps >= P4_SEQ_MIN_REPS &&
         (this._cpApplied || capped)) {
-      this._p4Stage = 'mpprime'; this._p4Reps = 0;
+      this._p4Stage = 'mpprime'; this._p4Reps = 0; this._p4StageSyms = 0;
     }
     if (this._p4Stage === 'mpprime' && this._p4Reps >= P4_SEQ_MIN_REPS &&
         (this._cpPrimeSeen || capped)) {
-      this._p4Stage = 'ed'; this._p4Reps = 0;
+      this._p4Stage = 'ed'; this._p4Reps = 0; this._p4StageSyms = 0;
     }
     if (this._p4Stage === 'ed') {
       if (this._p4Reps >= 1) return false;                 // §9.4.1.5 — one Ed, then B1d
@@ -1411,6 +1460,7 @@ class V90 extends EventEmitter {
     }
     this._p4Reps++;
     this.txP4Bits = this._buildMPBits(this._p4Stage === 'mpprime', D).slice();
+    this._p4StageSyms = (this._p4StageSyms || 0) + Math.ceil(this.txP4Bits.length / D) * 6;
     return true;
   }
 
@@ -1512,7 +1562,7 @@ class V90 extends EventEmitter {
       // makes the analogue modem's Phase 4 receiver a new path rather than a reuse.
       case 'trn2d': {
         if (this._p4N >= TRN2D_SYMBOLS) {
-          this._p4Stage = 'mp'; this._p4N = 0; this._p4Reps = 0; this.txP4Bits = null;
+          this._p4Stage = 'mp'; this._p4N = 0; this._p4Reps = 0; this._p4StageSyms = 0; this.txP4Bits = null;
           continue;
         }
         return this._p4Frame(() => {
@@ -1597,10 +1647,13 @@ class V90 extends EventEmitter {
 
   // ═══ RX ═══════════════════════════════════════════════════════════════════
   receiveAudio(f32) {
-    // §9.5.1.2 / §9.5.2.2: the far end's tone, held more than 50 ms, from data
-    // mode. The analogue modem plays tone A's part in V.90 and the digital modem
-    // tone B's (§9.2), so each watches for the other's.
-    if (this._ready && !this._retraining) {
+    // §9.5.1.2 / §9.5.2.2: the far end's tone, held more than 50 ms. The analogue
+    // modem plays tone A's part in V.90 and the digital modem tone B's (§9.2), so
+    // each watches for the other's. From Phase 3 on, as V.34 does: a far end whose
+    // start-up fails retrains there (§9.3's bounds), and a Conexant held its tone
+    // for 40 s while this end, watching only from data mode, went on sending Jd.
+    const p3on = this.up._p2Started && this.up._p2 && this.up._p2.settled;
+    if ((this._ready || p3on) && !this._retraining) {
       if (!this._rtw) this._rtw = retrainWatch(this.isDigital ? P2V34.TONE_A_HZ : P2V34.TONE_B_HZ);
       for (let i = 0; i < f32.length; i++) {
         if (this._rtw(f32[i])) { this._retraining = true; this.emit('retrain', { why: 'far end' }); break; }
@@ -1616,6 +1669,7 @@ class V90 extends EventEmitter {
         this._reneg = null; this.retrain();
         return;
       }
+      this._ecWatchFar(f32);
       this.up.receiveAudio(f32);
       this._huntJa();          // §9.3.1.3 — Ja arrives as Phase 3 signal, not as data
       this._huntCP();          // §9.4.2   — and CP as a Phase 4 one
@@ -1858,7 +1912,7 @@ class V90 extends EventEmitter {
         return false;
       }
       // The first group that is not R is TRN2d's first data frame.
-      this._p4Stage = 'mp';
+      this._p4Stage = 'mp'; this._p4StageSyms = 0;
       this._p4Bits.length = 0;
       this._p4Scan = 0;
       this.coderT.reset();

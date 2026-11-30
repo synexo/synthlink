@@ -44,6 +44,9 @@ let pass = 0, fail = 0;
 function ok(cond, msg) { if (cond) { pass++; console.log(`  ok   ${msg}`); } else { fail++; console.log(`  FAIL ${msg}`); } }
 
 const TO_BM = 'SYNTHLINK SAYS HI 0123456789\r\n';
+// Seconds added to every call and every timed event since our TRN became §5.2.3's
+// 8192 symbols (V32.js): a start-up we answer carries two of ours, one we place one.
+const LONG = 6;
 const TO_SL = 'BINMODEM SAYS HI 0123456789\r\n';
 
 async function run(cls, role, v8, ppm = 0, line = {}, prep, peerArgs = []) {
@@ -52,7 +55,7 @@ async function run(cls, role, v8, ppm = 0, line = {}, prep, peerArgs = []) {
   if (v8) synth.setV8Complete(true);
   if (prep) prep(synth);
   const res = await call({
-    synth, secs: (ppm || line.disperse) ? 11 : 8, send: TO_BM, ppm, ...line,
+    synth, secs: LONG + ((ppm || line.disperse) ? 11 : 8), send: TO_BM, ppm, ...line,
     peer: ['--proto', cls.toLowerCase(), '--role', role === 'originate' ? 'answer' : 'call', '--send', TO_SL, ...peerArgs],
   });
   res.synthObj = synth;
@@ -245,6 +248,7 @@ async function main() {
   // §5.5 / §7, retrain. Each end writes AFTER once it is retrained.
   const AFTER = 'AFTER THE RETRAIN\r\n';
   async function retrainCall(cls, role, line, prep, peerArgs = [], secs = 12) {
+    secs += LONG;
     const M = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'protocols', cls))[cls];
     const synth = new M(role);
     synth.setV8Complete(true);
@@ -262,7 +266,7 @@ async function main() {
   // unsatisfactory. Without §5.5 our receiver decoded its AA as a flood of bytes.
   for (const role of ['answer', 'originate']) {
     const { res, log, reconnected } = await retrainCall('V32', role,
-      { lossDb: 10, noiseDb: 60, bmLevelDb: -13, worse: { at: role === 'answer' ? 4 : 7, until: role === 'answer' ? 6 : 9, noiseDb: 25, only: 'bm' } },
+      { lossDb: 10, noiseDb: 60, bmLevelDb: -13, worse: { at: LONG + (role === 'answer' ? 4 : 7), until: LONG + (role === 'answer' ? 6 : 9), noiseDb: 25, only: 'bm' } },
       (x) => x.setTrellis(true), ['--v32-trellis'], 14);
     const tag = `[V32 trellis, noise toward BinModem only, SynthLink ${role === 'originate' ? 'calls' : 'answers'}, BinModem retrains]`;
     const began = log.find((e) => e.why), done = log.find((e) => e.bps);
@@ -275,7 +279,7 @@ async function main() {
   // its text 8 s after its first connect, which is after the retrain.
   for (const role of ['originate', 'answer']) {
     const { res, log, reconnected } = await retrainCall('V32bis', role,
-      { lossDb: 10, noiseDb: 60, bmLevelDb: -13, worse: { at: 6.5, until: 7.5, noiseDb: 25 } }, null, ['--send-delay', '8'], 16);
+      { lossDb: 10, noiseDb: 60, bmLevelDb: -13, worse: { at: LONG + 6.5, until: LONG + 7.5, noiseDb: 25 } }, null, ['--send-delay', '8'], 16);
     const tag = `[V32bis, a second of noise at 25 dB, SynthLink ${role === 'originate' ? 'calls' : 'answers'}]`;
     const done = log.find((e) => e.bps);
     ok(log.some((e) => e.why) && done && reconnected,

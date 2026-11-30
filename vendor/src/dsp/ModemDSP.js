@@ -104,7 +104,32 @@ class ModemDSP extends EventEmitter {
     // throughput locked to real-time even if timer firing is jittery.
     this._txStartMs = Date.now();
     this._txSamplesEmitted = 0;
+    // opts.txClock 'external': no timer; the transport calls clockTx() with
+    // the samples its clock has advanced. A modem on a digital network is
+    // clocked by the network, and its sample clock is then the far end's: a
+    // SIP gateway's RTP stream is one (tools/sip). The default is this host's.
+    this._txCredit = 0;
+    if (opts && opts.txClock === 'external') return;
     this._txTimer = setInterval(() => this._txTick(), 5);
+  }
+
+  /**
+   * External TX clock: the transport's clock has advanced by n samples, so
+   * that much audio is due. Emitted in whole blocks, the remainder carried.
+   * @param {number} n
+   */
+  clockTx(n) {
+    if (!this._started) return;
+    this._txCredit += n;
+    while (this._txCredit >= BLOCK) { this._txCredit -= BLOCK; this._emitBlock(); }
+    this._reportPhase();
+  }
+
+  _emitBlock() {
+    const audio = this._handshake.generateAudio(BLOCK);
+    this.emit('audioOut', audio);
+    if (this._line) { const heard = this._line.sent(audio); if (heard.length) this._handshake.receiveAudio(heard); }
+    this._txSamplesEmitted += BLOCK;
   }
 
   stop() {
@@ -129,12 +154,7 @@ class ModemDSP extends EventEmitter {
     // backed up — that way we eventually catch up but don't burst.
     let blocks = Math.min(3, Math.floor(deficit / BLOCK));
     if (blocks === 0 && this._txSamplesEmitted === 0) blocks = 1;  // first tick always emits
-    for (let i = 0; i < blocks; i++) {
-      const audio = this._handshake.generateAudio(BLOCK);
-      this.emit('audioOut', audio);
-      if (this._line) { const heard = this._line.sent(audio); if (heard.length) this._handshake.receiveAudio(heard); }
-      this._txSamplesEmitted += BLOCK;
-    }
+    for (let i = 0; i < blocks; i++) this._emitBlock();
     this._reportPhase();
   }
 

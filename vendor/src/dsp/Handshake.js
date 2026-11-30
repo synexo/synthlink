@@ -1110,7 +1110,10 @@ class HandshakeEngine extends EventEmitter {
     const make = PROTOCOLS[this._protocolName];
     if (!make || !make.freshForRetrain) return;
     p.on('retrain', (e) => {
-      if (this._protocol !== p || this._state !== HS_STATE.DATA) return;
+      // In data mode, or in a start-up the far end has begun to retrain (§9.5,
+      // from Phase 3 on): the fresh instance's own 'ready' then completes it.
+      const training = this._state === HS_STATE.TRAINING;
+      if (this._protocol !== p || !(this._state === HS_STATE.DATA || training)) return;
       log.info(`${this._protocolName} retrain (${e && e.why}) — on a fresh instance`);
       const fresh = make(this._role);
       if (typeof fresh.setV8Complete === 'function') fresh.setV8Complete(true);
@@ -1120,6 +1123,15 @@ class HandshakeEngine extends EventEmitter {
       this._clocks.rebase();
       fresh.on('data', (buf) => this._protocolData(buf));
       fresh.on('ready', (info) => log.info(`${this._protocolName} retrained @ ${info.bps} bps`));
+      if (training) {
+        fresh.once('ready', (info) => {
+          if (this._protocol !== fresh || this._state !== HS_STATE.TRAINING) return;
+          this._state = HS_STATE.DATA;
+          this._probeQueue = null;
+          log.info(`Handshake complete — ${this._protocolName} @ ${info.bps} bps (after a start-up retrain)`);
+          this._dataUp({ protocol: this._protocolName, bps: info.bps, instance: fresh });
+        });
+      }
       this._watchRetrain(fresh);
       if (this._ec) this._ec.relink(fresh);
     });

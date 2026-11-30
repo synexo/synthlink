@@ -21,3 +21,8 @@ run_synthlink.sh
 
 # The BinModem bridge's Rust build output (tools/bridge/, development only).
 tools/bridge/target/
+
+# Real-modem test captures (tools/sip/answer.js): per-call WAVs and logs.
+tools/sip/captures/
+# And tools/sip/runtests.ps1's batches of them, with their zips.
+tools/sip/runs/

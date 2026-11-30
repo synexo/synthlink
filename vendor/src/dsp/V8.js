@@ -42,7 +42,7 @@
  *     0101  = Protocols         (b0=0, b1=1, b2=0, b3=1)
  *     1011  = PSTN access       (b0=1, b1=0, b2=1, b3=1)
  *     1111  = Non-standard
- *     0110  = PCM modem avail   (b0=0, b1=1, b2=1, b3=0)  ← Table 2, not Table 5
+ *     1110  = PCM modem avail   (b0=1, b1=1, b2=1, b3=0)  ← Table 5, not Table 2
  *     1110  = Defined in T.66
  *
  *   Call function option bits (§6.1, Table 3):
@@ -106,15 +106,18 @@ const V8_TAG_MOD_MODES  = [1, 0, 1, 0];  // Modulation modes
 const V8_TAG_PROTOCOLS  = [0, 1, 0, 1];  // Protocols
 const V8_TAG_PSTN_ACC   = [1, 0, 1, 1];  // PSTN access
 const V8_TAG_NSF        = [1, 1, 1, 1];  // Non-standard facilities
-// Table 2/V.8 prints 0 1 1 0 for this category. Table 5/V.8 — the category's
-// OWN table — prints 1 1 1 0, which is the tag Table 2 assigns to "Defined in
-// Recommendation T.66"; two categories cannot share a tag, so Table 5 is the
-// misprint. Tables 3, 6 and 7 each agree with Table 2 for their own category.
-// This constant read 0 0 1 1 until the tables were transcribed positionally:
-// that is Table 2's row (0 | 0 1 1 0 | 0 | ...) taken one column early, with
-// the start bit counted as b0. PSTN access escaped the same slip because its
-// row begins 0 | 1.
-const V8_TAG_PCM_AVAIL  = [0, 1, 1, 0];  // V.90 (PCM modem) availability
+// Table 2/V.8 prints 0 1 1 0 for this category and Table 5/V.8, the category's
+// own table, prints 1 1 1 0. Table 5 is what modems send: a real Conexant V.92
+// modem's CM carries 0x27 (1 1 1 0, analogue availability), and BinModem's V.8
+// (v8/src/lib.rs, Tag::PCM) uses the same. Read as 0 1 1 0, that octet was
+// skipped, and our JM's digital availability went out under a tag the modem does
+// not know — so it took no digital modem to be there and ran V.34.
+const V8_TAG_PCM_AVAIL  = [1, 1, 1, 0];  // V.90 (PCM modem) availability
+
+// The most octets a CM/JM carries after its call-function octet before the byte
+// parser closes it without seeing its end: three modulation octets, protocols,
+// PSTN access, V.90 availability, and two to spare.
+const CM_MAX_OCTETS = 8;
 
 // ─── Call function option bits (V.8 Table 3, b5-b7) ────────────────────────
 const V8_CALLFN_DATA    = [0, 1, 1];  // Data (unspecified application)
@@ -501,8 +504,8 @@ function decodeModes(octets) {
         modes.answerCellular = !!b6;
         modes.pstnDigital    = !!b7;
       }
-      // V.90 availability (tag b0-b3 = 0 1 1 0 -> low nibble 0b0110 = 0x6)
-      else if (tag === 0x6) {
+      // V.90 availability (tag b0-b3 = 1 1 1 0 -> low nibble 0b0111 = 0x7)
+      else if (tag === 0x7) {
         modes.pcmAnalogue = !!b5;
         modes.pcmDigital  = !!b6;
         modes.v91         = !!b7;
@@ -633,8 +636,8 @@ function _modModesBytes(modes) {
 /** Helper to build the PSTN access + V.90 availability category bytes.
  *
  *  LSB-first, same convention as _modModesBytes:
- *    access0 tag b0-b3 = 1 0 1 1 -> 0x0B, b4 = 0, b7 = digital  -> 0x0B | 0x80
- *    pcm0    tag b0-b3 = 0 1 1 0 -> 0x06, b4 = 0, b5 = analogue,
+ *    access0 tag b0-b3 = 1 0 1 1 -> 0x0D, b4 = 0, b7 = digital  -> 0x0D | 0x80
+ *    pcm0    tag b0-b3 = 1 1 1 0 -> 0x07, b4 = 0, b5 = analogue,
  *                                                 b6 = digital
  *
  *  Emitted only when a V.90 availability bit is set, because §6.3 ties the two
@@ -643,8 +646,8 @@ function _modModesBytes(modes) {
  */
 function _pcmCategoryBytes(modes) {
   if (!modes.pcmAnalogue && !modes.pcmDigital) return [];
-  const access0 = 0x0B | (modes.pstnDigital ? 0x80 : 0);
-  const pcm0 = 0x06 | (modes.pcmAnalogue ? 0x20 : 0) | (modes.pcmDigital ? 0x40 : 0);
+  const access0 = 0x0D | (modes.pstnDigital ? 0x80 : 0);
+  const pcm0 = 0x07 | (modes.pcmAnalogue ? 0x20 : 0) | (modes.pcmDigital ? 0x40 : 0);
   return [access0, pcm0];
 }
 
@@ -808,50 +811,41 @@ function parseV8Bytes(state, newBytes) {
         continue;
       }
 
-      // Walk the buffer collecting octets until we hit a clear
-      // terminator (sync byte / 0x00) or run out.
+      // Walk the buffer collecting octets until the message's end: the next
+      // message's sync, a CJ's zero, or another call-function octet (it opens a
+      // message and nowhere else: a category octet has b4 = 0, an extension
+      // b4 = 1, and only the call-function tag has the low five bits 0x01). A
+      // CM can run past the modulation octets and LAPM: a real V.92 modem's ends
+      // PSTN access, V.90 availability (e0 c1 65 13 94 2a 0d 27), and those two
+      // are how a digital modem's JM pairs with it. CM_MAX_OCTETS bounds the
+      // wait when a sync is lost, so line junk cannot hold a message open.
       const octets = [];
       let i = 2;
-      while (i < state.buf.length && octets.length < 6) {
-        const v = state.buf[i];
-        if (v === V8_BYTE_CMJM_SYNC || v === 0x00) {
-          // Clear terminator — this CM is definitely done.
-          break;
-        }
-        octets.push(v);
+      const ends = (v) => v === V8_BYTE_CMJM_SYNC || v === 0x00 || (v & 0x1F) === 0x01;
+      while (i < state.buf.length && octets.length < CM_MAX_OCTETS) {
+        if (ends(state.buf[i])) break;
+        octets.push(state.buf[i]);
         i++;
       }
-
-      // Decide whether we have enough information to emit. Two cases
-      // signal "this CM is complete":
-      //   (a) we hit a terminator (sync/0x00) — definitely complete.
-      //   (b) we read 4+ candidate octets without hitting a terminator
-      //       — modn0 + modn1 + modn2 max is 3, and Table 6's LAPM octet
-      //       follows them.
-      const hitTerminator =
-        i < state.buf.length &&
-        (state.buf[i] === V8_BYTE_CMJM_SYNC || state.buf[i] === 0x00);
-      const sawEnoughOctets = octets.length >= 4;
-
-      if (!hitTerminator && !sawEnoughOctets) {
-        // Need more data. Don't emit yet; leave buffer intact.
-        return msgs;
-      }
+      const hitTerminator = i < state.buf.length && ends(state.buf[i]);
+      if (!hitTerminator && octets.length < CM_MAX_OCTETS) return msgs;   // need more
 
       // Table 6's LAPM octet, wherever it sits among the categories read.
       const lapm = octets.includes(V8_BYTE_LAPM);
-      // Trim to at most 3 mod-modes octets (modn0 + modn1 + modn2); past
-      // them, only the LAPM octet is read, so line junk there is not.
-      while (octets.length > 3) octets.pop();
       const consume = 2 + octets.length;
-
-      const modes = decodeModesFromBytes(octets.filter((v) => v !== V8_BYTE_LAPM));
+      // The modulation octets (modn0 and its extensions) decode as before; the
+      // categories after them through decodeModes, which knows their tags.
+      let nMod = 1;
+      while (nMod < octets.length && nMod < 3 && ((octets[nMod] >> 3) & 7) === 2) nMod++;
+      const modes = decodeModesFromBytes(octets.slice(0, nMod));
+      const cats = decodeModes(octets.slice(nMod));
+      for (const k of ['pcmAnalogue', 'pcmDigital', 'v91', 'pstnDigital', 'callCellular', 'answerCellular']) {
+        if (k in cats) modes[k] = cats[k];
+      }
       modes.callFn = callFn;
       modes.lapm = lapm;
-      // The raw bytes, for §7.4's two identical CMs/JMs, and what it said of
-      // LAPM with them: they stopped at modn2, and under a 30 dB echo a JM
-      // whose LAPM octet was lost matched one that had it.
-      const rawBytes = Buffer.from([...state.buf.subarray(0, consume), ...(lapm && !octets.includes(V8_BYTE_LAPM) ? [V8_BYTE_LAPM] : [])]);
+      // The raw bytes, whole, for §7.4's two identical CMs/JMs.
+      const rawBytes = Buffer.from(state.buf.subarray(0, consume));
       msgs.push({ type: 'CM/JM', callFn, modes, bytes: rawBytes });
       state.buf = state.buf.subarray(consume);
       continue;

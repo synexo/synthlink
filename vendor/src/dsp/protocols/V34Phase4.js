@@ -100,7 +100,29 @@ function buildMP(o) {
   return bits;
 }
 
+// ── Table 21/V.34, Type 1: Type 0's bits 0:50, then the precoder coefficients
+// h(1)..h(3), real and imaginary each a 16-bit two's complement integer read in
+// 2⁻¹⁴ (§9.6.2), a reserved field, and the CRC at 171:186; a start bit every 17,
+// and one fill bit. A real Conexant sends it (checked by its own CRC).
+const MP1_BITS = 188;
+const MP1_START_BITS = [17, 34, 51, 68, 85, 102, 119, 136, 153, 170];
+const MP1_CRC_START = 170;
+const MP1_COEFS = [[52, 67], [69, 84], [86, 101], [103, 118], [120, 135], [137, 152]];
+function mp1CrcBits(bits, at = 0) {
+  return crcOf(bits, MP1_START_BITS, SYNC_BITS, MP1_CRC_START, at);
+}
+const s16 = (v) => (v & 0x8000 ? v - 0x10000 : v);
+
 function parseMP(bits) {
+  if (bits[18] === 1 && bits.length >= MP1_BITS) {
+    const t0 = parseMP(bits.slice(0, MP_BITS).map((b, i) => (i === 18 ? 0 : b)));
+    const c = MP1_COEFS.map(([a, z]) => s16(getUInt(bits, a, z)));
+    return {
+      ...t0, type: 1, asymmetric: !!bits[50],
+      crcOk: mp1CrcBits(bits) === getUInt(bits, MP1_CRC_START + 1, MP1_CRC_START + 16),
+      precoding: [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]]],
+    };
+  }
   const rates = [];
   for (let i = 0; i < RATES.length; i++) if (bits[MASK_LO + i]) rates.push(RATES[i]);
   return {
@@ -116,6 +138,7 @@ function parseMP(bits) {
     ack: !!bits[33],
     rates,
     asymmetric: !!bits[50],
+    precoding: [[0, 0], [0, 0], [0, 0]],
   };
 }
 
@@ -240,7 +263,7 @@ const buildMPBytes = o => bitsToBytes(buildMP(o));
 const parseMPBytes = bytes => parseMP(bytesToBits(bytes, MP_BITS));
 
 module.exports = {
-  MP_BITS, MP_BYTES, MP_START_BITS, MP_CRC_START, RATES, MASK_LO,
+  MP_BITS, MP_BYTES, MP_START_BITS, MP_CRC_START, RATES, MASK_LO, MP1_BITS, MP1_CRC_START, mp1CrcBits,
   TRELLIS_STATES, THETA,
   buildMP, parseMP, buildMPBytes, parseMPBytes, rateToN, mpCrcBits, findSequence,
   E_BITS, eBits, MP16_POINTS, MP_BITS_PER_SYMBOL, modulateParams, demodulateParams,
