@@ -988,7 +988,7 @@ wss.on('connection', (ws, req) => {
     else { const t = setTimeout(go, wait); if (t.unref) t.unref(); }
   }
 
-  function dial(host, port, protocol, v34Rate, link, cols, rows) {
+  function dial(host, port, protocol, v34Rate, link, cols, rows, v8, v42) {
     if (dialed) return;
     dialed = true;
     if (noDialTimer) { clearTimeout(noDialTimer); noDialTimer = null; }
@@ -1124,13 +1124,22 @@ wss.on('connection', (ws, req) => {
     // V.90 is asymmetric and single-rate: 56000 downstream (PCM codewords) and
     // 33600 upstream (genuine V.34, set by the protocol class itself).
     if (proto === 'V90') config.modem.native.v90Rate = 56000;
+    // V.8 and V.42 for this call: what the dial says, both ends having to agree,
+    // else the site's lists (config/site.json webSkipV8Protocols/webSkipV42Protocols).
+    const site_ = site.webCallDefaults(proto);
+    const useV8  = typeof v8  === 'boolean' ? v8  : site_.v8;
+    const useV42 = typeof v42 === 'boolean' ? v42 : site_.v42;
+    config.modem.native.enableV8 = useV8;
+    config.modem.native.errorControl = { ...config.modem.native.errorControl, enabled: useV42 };
     const how = `${proto}${proto === 'V34' ? '@' + config.modem.native.v34Rate : ''}` +
-                `${proto === 'V90' ? '@56000/33600' : ''}`;
+                `${proto === 'V90' ? '@56000/33600' : ''}` +
+                `${useV8 ? '' : ' noV8'}${useV42 ? '' : ' noV42'}`;
     // The window size is worth having in the log now that it varies: 40 columns
     // means the visitor is on the 9×14 font, which is a different reflow path.
     logger.dial(peer, id, host, port, `${how} ${filter.cols}x${filter.rows}`);
     log(`dial ${host}:${port} via ${proto}${proto === 'V34' ? ' @ ' + config.modem.native.v34Rate : ''}` +
-        `${proto === 'V90' ? ' @ 56000 down / 33600 up' : ''}`);
+        `${proto === 'V90' ? ' @ 56000 down / 33600 up' : ''}` +
+        `, V.8 ${useV8 ? 'on' : 'off'}, V.42 ${useV42 ? 'on' : 'off'}`);
     sendJSON({ type: 'status', level: 'info', text: `answering modem (${proto})… negotiating carrier` });
 
     // Answer-side modem.
@@ -1338,7 +1347,7 @@ wss.on('connection', (ws, req) => {
       // any, and only the last one does anything: the board is dialled there.
       if (msg.type === 'step') return simStep(msg.step);
       if (msg.type === 'dial') dial(msg.host, msg.port, msg.protocol, msg.v34Rate, msg.link,
-                                    msg.cols, msg.rows);
+                                    msg.cols, msg.rows, msg.v8, msg.v42);
       return;
     }
     // Binary frames mean different things per transport: PCM audio for the

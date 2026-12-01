@@ -12,6 +12,82 @@ grown quite large. Only explore that file when required information has not been
  found elsewhere.**
 ---
 
+## Session — V.8 off against BinModem, and on the real-modem plan
+
+Asked for: README updated, the no-V.8 calls tested against BinModem, and the
+all-protocols real-modem plan run with and without V.8.
+
+BinModem's V.8 has the Recommendation's own way out ("NoNegotiation": calling,
+it hears plain ANS and goes on, 8.1.1; answering, its ANSam runs out, 8.2.2), so
+`bm-nov8` keeps it on and puts our no-V.8 modem against it, which is a modern
+automode modem meeting an old one. bmpeer needed nothing new; `wholeModem()`
+takes `{ v8, v42 }`.
+
+First run: BinModem calling us was fine everywhere. Us calling it was not.
+V.22bis gave up at 8.0 s, the class's own no-carrier timer counted from its start,
+which without V.8 is the dial: BinModem's 5 s ANSam and then its V.25 ANS put
+USB1 at 8.5 s. The calling role now waits `listenWindowMs` (12 s), the calling
+modem's timer synthlink-config already set for this. Then a line of `U` before
+the text, reproduced with our own V.8 answerer in BinModem's place, so ours: the
+caller holds bytes decoded before its data phase, and at CALL_PAUSE it reset the
+demodulator that had been decoding ANSam's reversals but kept what it had decoded.
+
+V.32: BinModem calling with V.8 never heard our answer tone. It was 1.0 s and
+started at once, inside BinModem's first second off-hook; it is V.25's 1.8 s of
+silence and 3.3 s of ANS now. Then BinModem calling with no V.8 at all, which had
+passed, failed: it sends AA after 1 s of tone, as §5.4.1 has it, and our AnswerPreface
+counted its 192 T of AA on samples from before AC began, so AC ran 144 T and
+BinModem, which wants 64 T of AC standing before it looks for a reversal, never
+found ours. Counted from our first AC symbol now. bm-v32's "left AA within 1 s"
+assertion measured from BinModem entering AA, which the longer tone made 2.4 s by
+the Recommendation; it now measures from our AC (0.09 s), as its comment intended.
+The status line said `TRN` during V.32's own answer tone; it says `ANS`.
+
+With V.42 off and BinModem calling with it, its ODP reaches our terminal as DC1s,
+the last cut short at T400: what a real modem with error control off shows.
+
+answer.js `--v8 off` (call.log "V.8 off"; replay.js reads it, and `--ec off`,
+which it never had: a no-V.8 capture replays identical to CONNECT and diverges at
+1.0 s without the line). sip-loop-check runs V21, V23 and V32bis without V.8 over
+SIP; `V32bis:nov8` is in its default set. all-protocols.txt and test-all.ps1 run
+every protocol with V.8, without, and (once each) the old automode-0 probe calls.
+
+---
+
+## Session — V.8 and V.42 per protocol for browser calls
+
+Asked for: config/site.json lists of the protocols a browser call runs without V.8
+and without V.42, sent to the page visibly enough that a user could later override
+them with AT commands, the AT strings made accurate (V.90's said automode 0), and
+V.8 kept for every protocol, which SIP will need.
+
+Found on the way. `enableV8` had sat in vendor/config.js, documented, read by
+nothing; the only no-V.8 start-up was `forceProtocol`'s, used by nothing either.
+Probed with both ends forced: V.21, V.22 and V.22bis connected; V.32 and V.32bis
+connected at 18 s because the handshake played ANS and then the class its own
+answer tone; V.23's caller came up at 2.3 s and the answerer at 6.8 s, the
+caller's keystrokes lost, because V.23's forward space is 2100 Hz and the caller
+read ANS as carrier. V.21 had met the same thing and gated on its far end's mark
+(`farEndIdle`); V.23's caller does the same now. The V.32 pair goes straight to the
+class in both roles (12 s, against 14.6 s with V.8). Without V.8 the others are
+slower than with it, ANS running its full 3.3 s where V.8 cuts ANSam at CM.
+
+`errorControl.enabled` was read at data mode, seconds after the per-call config
+write, from a singleton the server rewrites for every dial: a second caller could
+have changed the first's V.42. Handshake copies it at `start()` now.
+
+The token regex in lib/site.js was `[A-Z_]+`, so `{{WEBSKIPV8}}` was served as
+written; main.js read the braces as "no list" and ran V.8 everywhere. uitest's new
+dial check found it. The two "no unsubstituted token" checks used the same regex,
+which is why they passed; all three take digits now.
+
+AT strings: V.250's +MS is carrier, automode, tx min/max, then rx min/max, and
+automode is how a modem is told to negotiate (V.8). V.90 is now
+`V90,1,33600,33600,56000,56000` and V.23 `V23C,<a>,75,75,1200,1200`. V.42 is
+shown as V.250's +ES: 3,0,2 with, 1,0,1 without.
+
+---
+
 ## Session — m64, and a test of every protocol
 
 m64 (run 2026-11-29_21-49-22): 12 of 12 connected with text exact. With the new

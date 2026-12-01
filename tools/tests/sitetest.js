@@ -276,6 +276,40 @@ withConfig(JSON.stringify({ blockedPorts: 'nope' }), (site) => {
   ok(/blockedPorts/.test(site.fatal() || ''), 'and so is a value that is not a list at all');
 });
 
+// ── Web calls: which protocols start without V.8, run without V.42 ─────────
+withConfig('{}', (site) => {
+  const d = (p) => JSON.stringify(site.webCallDefaults(p));
+  eq(d('V22bis'), '{"v8":false,"v42":false}', 'default: V.22bis starts without V.8 and runs without V.42');
+  eq(d('V32bis'), '{"v8":true,"v42":false}', 'default: V.32bis negotiates through V.8, without V.42');
+  eq(d('V34'), '{"v8":true,"v42":true}', 'default: V.34 runs both');
+  eq(d('V90'), '{"v8":true,"v42":true}', 'default: V.90 runs both');
+  eq(site.tokens().WEBSKIPV8, 'Bell103,V21,V22,V22bis,V23', 'the page is served the V.8 list');
+  eq(site.tokens().WEBSKIPV42, 'Bell103,V21,V22,V22bis,V23,V32,V32bis', 'and the V.42 list');
+});
+withConfig(JSON.stringify({ webSkipV8Protocols: ['v22BIS', 'V22bis'], webSkipV42Protocols: [] }), (site) => {
+  eq(site.fatal(), null, 'case is free in a protocol list');
+  eq(site.tokens().WEBSKIPV8, 'V22bis', 'and is served in one spelling, once');
+  eq(JSON.stringify(site.webCallDefaults('V22bis')), '{"v8":false,"v42":true}', 'an empty V.42 list runs V.42 everywhere');
+  eq(JSON.stringify(site.webCallDefaults('V21')), '{"v8":true,"v42":true}', 'and a protocol off the V.8 list keeps V.8');
+});
+withConfig(JSON.stringify({ webSkipV8Protocols: ['V22bis', 'V92'] }), (site) => {
+  ok(/webSkipV8Protocols/.test(site.fatal() || '') && /V92/.test(site.fatal() || ''),
+     'an unknown protocol is fatal, naming the setting and the entry');
+});
+withConfig(JSON.stringify({ webSkipV8Protocols: ['V34'] }), (site) => {
+  ok(/webSkipV8Protocols/.test(site.fatal() || '') && /V34/.test(site.fatal() || ''),
+     'V.34 cannot start without V.8, so listing it is fatal');
+});
+withConfig(JSON.stringify({ webSkipV8Protocols: ['v90'] }), (site) => {
+  ok(/V90/.test(site.fatal() || ''), 'nor can V.90, in any case');
+});
+withConfig(JSON.stringify({ webSkipV42Protocols: ['V34', 'V90'] }), (site) => {
+  eq(site.fatal(), null, 'V.42 can be off for any protocol');
+});
+withConfig(JSON.stringify({ webSkipV42Protocols: 'V34' }), (site) => {
+  ok(/webSkipV42Protocols/.test(site.fatal() || ''), 'a list that is not a list is fatal');
+});
+
 withConfig(JSON.stringify({ requireListedForAllDials: 'yes' }), (site) => {
   eq(site.config().requireListedForAllDials, false, 'a non-boolean keeps the safe default');
   ok(/requireListedForAllDials/.test(site.fatal() || ''), 'and is fatal, naming the setting');
@@ -405,7 +439,7 @@ withConfig(REAL, (site) => {
   const known = Object.keys(site.tokens());
   for (const f of ['index.html', 'welcome.html', 'whatsnew.html', 'about.html']) {
     const raw = fs.readFileSync(path.join(PUBLIC, f), 'utf8');
-    for (const m of raw.matchAll(/\{\{([A-Z_]+)\}\}/g)) {
+    for (const m of raw.matchAll(/\{\{([A-Z][A-Z0-9_]*)\}\}/g)) {
       ok(known.includes(m[1]), `public/${f} uses {{${m[1]}}}, which lib/site.js defines`);
     }
   }

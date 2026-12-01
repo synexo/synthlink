@@ -28,6 +28,10 @@
 //   --v34-rate R    28800 | 31200 | 33600 (V34 only; default 33600)
 //   --v90-rate R    V.90 downstream ceiling in bps (default 56000)
 //   --ec on|off     V.42 (default on)       --compression both|v44|v42bis|none
+//   --v8 on|off     V.8 (default on). off answers as a modem of the protocol's own
+//                   era: V.25's plain ANS, then the protocol, for a modem forced to
+//                   it with automode 0 (AT+MS=V22B,0). V34 and V90 keep V.8 (it is
+//                   their Phase 1); Bell103 never has it; with auto it does nothing
 //   --telnet H:P    bridge the modem to a telnet BBS after connect
 //   --host A        bind address (0.0.0.0)  --port N   SIP port (5060)
 //   --public-host A address put in Contact and SDP ('' = per-call subnet match)
@@ -78,6 +82,9 @@ const AUTO = ['V90', 'V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21'];
 const proto = opt('--proto', 'V22bis');
 if (proto !== 'auto' && !PROTOS.includes(proto)) { console.error(`--proto: one of ${PROTOS.join(' ')} or auto`); process.exit(2); }
 const clock = opt('--clock', 'network');
+const v8Opt = opt('--v8', 'on');
+if (!['on', 'off'].includes(v8Opt)) { console.error('--v8: on or off'); process.exit(2); }
+if (v8Opt === 'off' && ['V34', 'V90', 'auto'].includes(proto)) console.error(`warning: --v8 off does nothing for ${proto}: it answers with V.8`);
 const txGainDb = +opt('--tx-gain', 0);
 // What we send is held this far ahead, on a thread of its own (lib/RtpThread.js), so a
 // slow receive never makes a reply late. 0 sends from the modem's own thread, as
@@ -118,6 +125,7 @@ if (opt('--v34-p4-trn', null) !== null) nat.v34Phase4TrnS = +opt('--v34-p4-trn',
 nat.v34HighCarrier3429 = opt('--v34-hc3429', '0') === '1';
 nat.v34PreEmphasis = opt('--v34-emph', 'on') !== 'off';
 nat.v90Rate = +opt('--v90-rate', 56000);
+nat.enableV8 = v8Opt !== 'off';
 nat.errorControl = { ...(nat.errorControl || {}), enabled: opt('--ec', 'on') !== 'off',
                      compression: opt('--compression', (nat.errorControl || {}).compression || 'both') };
 config.logging.level = flag('--verbose') ? 'debug' : opt('--dsp-log', 'info');
@@ -323,6 +331,8 @@ class Call {
     if (proto === 'V34' || proto === 'auto') this.note(`V.34 rate ceiling ${nat.v34Rate}`);
     if (nat.v34HighCarrier3429) this.note('V.34 high carrier at 3429');
     if (nat.v34PreEmphasis === false) this.note('V.34 pre-emphasis off');
+    if (nat.enableV8 === false) this.note('V.8 off');
+    if (nat.errorControl.enabled === false) this.note('V.42 off');
   }
 
   connected(info) {
@@ -464,7 +474,7 @@ async function main() {
   sip.on('cancel', (dlg) => { if (call && call.dlg === dlg) call.end('cancelled'); });
   await sip.start();
   log.info(`answering with ${menu.join('/')}` + (proto === 'V34' ? ` @ ${nat.v34Rate}` : '') +
-           `; ${clock} clock; V.42 ${nat.errorControl.enabled ? 'on' : 'off'}; ` +
+           `; ${clock} clock; V.8 ${nat.enableV8 ? 'on' : 'off'}; V.42 ${nat.errorControl.enabled ? 'on' : 'off'}; ` +
            (captureOn ? `captures in ${captureRoot}` : 'no capture') + (telnetTarget ? `; telnet ${telnetTarget}` : ''));
   const stop = async () => { if (call && !call.ended) call.hangup('stopped'); await sip.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);

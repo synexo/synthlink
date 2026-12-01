@@ -2122,8 +2122,13 @@ var SynthModemDSP = (() => {
             // true  — emit V.8 (works with V.8-capable callers; legacy V.25
             //         callers will time out our CM wait and we fall through
             //         to direct training).
-            // false — skip V.8 and go straight to the forced protocol's
-            //         training sequence.
+            // false — skip V.8 and go straight to the protocol's own start-up
+            //         (v8ModulationModes[0]): the answerer sends V.25's plain ANS
+            //         first, or for V.32/V.32bis the protocol sends its own. Read
+            //         by Handshake.start(), so both ends set it per call (server.js
+            //         and public/main.js, from config/site.json's
+            //         webSkipV8Protocols). V.34 and V.90 keep V.8 either way: it is
+            //         the first phase of their start-up.
             enableV8: true,
             // ── Post-training idle hold ("V.42 Penalty Box") ──────────────
             //
@@ -6620,6 +6625,7 @@ var SynthModemDSP = (() => {
       var V22_REMOTE_DETECT_MS = 400;
       var V22_SB1_TX_MS = 765;
       var V22_HANDSHAKE_TIMEOUT_MS = 8e3;
+      var handshakeTimeoutMs = (role) => role === "originate" ? Math.max(V22_HANDSHAKE_TIMEOUT_MS, config.modem.native.listenWindowMs || 0) : V22_HANDSHAKE_TIMEOUT_MS;
       var V22_CALL_PAUSE_MS = 456;
       var V22_CALL_TX_READY_MS = 765;
       var V22_WIN_MS = 20;
@@ -6729,6 +6735,7 @@ var SynthModemDSP = (() => {
             case V22_HS_PHASE.CALL_PAUSE:
               this.modulator.setMode("unscr-ones");
               this.demodulator.reset();
+              this._rxHeld = [];
               break;
             case V22_HS_PHASE.CALL_SB1:
               this.modulator.setMode("scr-ones");
@@ -6762,7 +6769,7 @@ var SynthModemDSP = (() => {
           this._phaseSamples += n;
           this._totalSamples += n;
           const totalMs = this._totalSamples * 1e3 / SR;
-          if (!this._remoteDetected && totalMs >= V22_HANDSHAKE_TIMEOUT_MS) {
+          if (!this._remoteDetected && totalMs >= handshakeTimeoutMs(this._role)) {
             this._enterPhase(V22_HS_PHASE.DATA);
             return;
           }
@@ -7164,6 +7171,7 @@ var SynthModemDSP = (() => {
               this.modulator.setBitsPerSymbol(2);
               this.modulator.setMode("unscr-ones");
               this.demodulator.reset();
+              this._rxHeld = [];
               break;
             case HS_PHASE.CALL_S11:
               this.modulator.setBitsPerSymbol(2);
@@ -7213,7 +7221,7 @@ var SynthModemDSP = (() => {
           this._phaseSamples += n;
           this._totalSamples += n;
           const totalMs = this._totalSamples * 1e3 / SR;
-          if (!this._remoteDetected && totalMs >= V22BIS_HANDSHAKE_TIMEOUT_MS) {
+          if (!this._remoteDetected && totalMs >= Math.max(V22BIS_HANDSHAKE_TIMEOUT_MS, handshakeTimeoutMs(this._role))) {
             this._negotiatedBps = 1200;
             this._enterPhase(HS_PHASE.DATA);
             return;
@@ -7535,6 +7543,9 @@ var SynthModemDSP = (() => {
       var V23CFG = config.modem.native.carriers.V23;
       var V23_FORWARD_BAUD = 1200;
       var V23_BACKWARD_BAUD = 75;
+      var MARK_WIN = 160;
+      var MARK_WINDOWS = 10;
+      var MARK_RATIO = 3;
       var V23 = class extends EventEmitter {
         constructor(role) {
           super();
@@ -7564,6 +7575,40 @@ var SynthModemDSP = (() => {
           }
           this.demodulator.on("data", (buf) => this.emit("data", buf));
           this.demodulator.on("bit", (bit) => this.emit("bit", bit));
+          this._isAnswer = isAnswer;
+          this._win = new Float32Array(MARK_WIN);
+          this._winFill = 0;
+          this._markRun = 0;
+          this._farEndIdle = false;
+        }
+        _trackMark(samples) {
+          if (this._isAnswer || this._farEndIdle) return;
+          const W = this._win;
+          for (let i = 0; i < samples.length; i++) {
+            W[this._winFill++] = samples[i];
+            if (this._winFill < W.length) continue;
+            this._winFill = 0;
+            const g = (f) => {
+              const c = 2 * Math.cos(2 * Math.PI * f / 8e3);
+              let s1 = 0, s2 = 0;
+              for (let j = 0; j < W.length; j++) {
+                const nw = W[j] + c * s1 - s2;
+                s2 = s1;
+                s1 = nw;
+              }
+              return Math.sqrt(s1 * s1 + s2 * s2 - c * s1 * s2) / W.length;
+            };
+            const m = g(V23CFG.forwardMark), other = g(V23CFG.forwardSpace);
+            this._markRun = m > 2e-3 && m > MARK_RATIO * other ? this._markRun + 1 : 0;
+            if (this._markRun >= MARK_WINDOWS) {
+              this._farEndIdle = true;
+              return;
+            }
+          }
+        }
+        /** The caller's far end has held mark for 200 ms; undefined at the answerer, which has no such gate. */
+        get farEndIdle() {
+          return this._isAnswer ? void 0 : this._farEndIdle;
         }
         /** Write data bytes to be transmitted (UART-framed: start + 8 data
          *  LSB-first + stop). */
@@ -7585,6 +7630,7 @@ var SynthModemDSP = (() => {
         /** Process received audio samples. */
         receiveAudio(samples) {
           this.demodulator.process(samples);
+          this._trackMark(samples);
         }
         /** True if RX carrier is currently detected. */
         get carrierDetected() {
@@ -12057,7 +12103,7 @@ var SynthModemDSP = (() => {
           this._level(x);
           this.carrier.push(x, n);
           const tone = this._stands(this.carrier, TONE_STAND);
-          this._held = tone ? this._held + 1 : 0;
+          this._held = tone && this.lastK >= 0 ? this._held + 1 : 0;
           if (this.state !== "done") this._peak = Math.max(this._peak, this.carrier.amp);
           if (this.state === "CA" && n >= this._armAt) {
             const r = this._reversalOf([this.carrier], STAND * this.level);
@@ -13248,7 +13294,8 @@ var SynthModemDSP = (() => {
       var GATE_TIMEOUT = Math.round(6 * SR);
       var ANS_TONE_FREQ = 2100;
       var ANS_TONE_AMP = TONE_AMP;
-      var ANS_TONE_SAMPLES = Math.round(1 * SR);
+      var ANS_INITIAL_SILENCE = Math.round(1.8 * SR);
+      var ANS_TONE_SAMPLES = Math.round(3.3 * SR);
       var ANS_SILENCE = Math.round(0.075 * SR);
       var PREFACE_GAP = Math.ceil(16 * SPS);
       var V32bis = class extends EventEmitter {
@@ -13389,7 +13436,7 @@ var SynthModemDSP = (() => {
         _buildConnectScript(role) {
           if (role === "answer") {
             return [
-              { kind: "tone", gap: 0 },
+              { kind: "tone", gap: ANS_INITIAL_SILENCE },
               { kind: "preface", gap: ANS_SILENCE },
               { kind: "startup", gap: PREFACE_GAP, rate: "r1" },
               { kind: "startup", gap: 0, gate: "r2", rate: "r3" }
@@ -13440,6 +13487,7 @@ var SynthModemDSP = (() => {
          * cursor, so it reports as TRN — the segment that is 1280 of its 1424 symbols.
          */
         describe() {
+          if (this.txState === "active" && this.txMode === "tone") return { phase: 1, signal: "ANS" };
           if (this._preActive) return { phase: 2, signal: this._pre.signal };
           if (this.txSyms.length >= this._suHeadRemaining && this._suHeadRemaining > 0) {
             return { phase: 3, signal: "TRN" };
@@ -14408,7 +14456,8 @@ var SynthModemDSP = (() => {
       var GATE_TIMEOUT = Math.round(6 * SR);
       var ANS_TONE_FREQ = 2100;
       var ANS_TONE_AMP = TONE_AMP;
-      var ANS_TONE_SAMPLES = Math.round(1 * SR);
+      var ANS_INITIAL_SILENCE = Math.round(1.8 * SR);
+      var ANS_TONE_SAMPLES = Math.round(3.3 * SR);
       var ANS_SILENCE = Math.round(0.075 * SR);
       var PREFACE_GAP = Math.ceil(16 * SPS);
       var SU_GAIN = V32S.gainFor(10);
@@ -14603,7 +14652,7 @@ var SynthModemDSP = (() => {
         _buildConnectScript(role) {
           if (role === "answer") {
             return [
-              { kind: "tone", gap: 0 },
+              { kind: "tone", gap: ANS_INITIAL_SILENCE },
               { kind: "preface", gap: ANS_SILENCE },
               { kind: "startup", gap: PREFACE_GAP, rate: "r1" },
               { kind: "startup", gap: 0, gate: "r2", rate: "r3" }
@@ -14659,6 +14708,7 @@ var SynthModemDSP = (() => {
          * cursor, so it reports as TRN — the segment that is 1280 of its 1424 symbols.
          */
         describe() {
+          if (this.txState === "active" && this.txMode === "tone") return { phase: 1, signal: "ANS" };
           if (this._preActive) return { phase: 2, signal: this._pre.signal };
           if (this.txSyms.length >= this._suHeadRemaining && this._suHeadRemaining > 0) {
             return { phase: 3, signal: "TRN" };
@@ -24883,6 +24933,8 @@ var SynthModemDSP = (() => {
       var { ClockPair } = require_ClockPair();
       var { ErrorControl } = require_ErrorControl();
       var V42_PUMPS = /* @__PURE__ */ new Set(["V22", "V22bis", "V32", "V32bis", "V34", "V90"]);
+      var V8_REQUIRED = /* @__PURE__ */ new Set(["V34", "V90"]);
+      var OWN_ANSWER_TONE = /* @__PURE__ */ new Set(["V32", "V32bis"]);
       var POST_CJ_MS = 75;
       var { V32 } = require_V32();
       var { V32bis } = require_V32bis();
@@ -24997,6 +25049,12 @@ var SynthModemDSP = (() => {
         start(opts) {
           opts = opts || {};
           this._state = HS_STATE.IDLE;
+          this._ecfg = { ...cfg.errorControl || {} };
+          const single = (cfg.v8ModulationModes || cfg.protocolPreference || [])[0];
+          if (!this._forced && cfg.enableV8 === false && single) {
+            if (V8_REQUIRED.has(single)) log.info(`V.8 off for this call, but ${single} starts with V.8 \u2014 keeping it`);
+            else this._forced = single;
+          }
           log.info(`Handshake starting (${this._role})${opts.skipV8 ? " [skipV8]" : ""}${opts.skipAnsam ? " [skipAnsam]" : ""}`);
           if (opts.skipV8) {
             log.info("Skipping V.8 / ANSam \u2014 entering V.25 legacy automode probe directly");
@@ -25025,6 +25083,11 @@ var SynthModemDSP = (() => {
             }
             this._state = HS_STATE.ANS_SEND;
             this._pendingForcedProtocol = "Bell103";
+            return;
+          }
+          if (this._forced && OWN_ANSWER_TONE.has(this._forced)) {
+            log.info(`Protocol forced to ${this._forced} \u2014 bypassing V.8; its own answer tone`);
+            this._selectProtocol(this._forced);
             return;
           }
           if (this._forced) {
@@ -25061,7 +25124,7 @@ var SynthModemDSP = (() => {
               callFn: 6,
               // V_SERIES — modem data
               // V.8 Table 6: say LAPM where this call can run V.42 over its pump.
-              lapm: (cfg.errorControl || {}).enabled !== false && advertised.some((m) => V42_PUMPS.has(m))
+              lapm: this._ecfg.enabled !== false && advertised.some((m) => V42_PUMPS.has(m))
             }
           });
           const v8done = (result) => {
@@ -25533,7 +25596,7 @@ var SynthModemDSP = (() => {
          * the link is reported up once that has settled, with what was negotiated.
          */
         _dataUp(info) {
-          const ecfg = cfg.errorControl || {};
+          const ecfg = this._ecfg || cfg.errorControl || {};
           const p = this._protocol;
           if (ecfg.enabled === false || !p || typeof p.setBitLink !== "function") {
             this.emit("connected", { ...info, errorControl: "NONE", compression: null });

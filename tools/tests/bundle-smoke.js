@@ -25,6 +25,13 @@ if (PROTO) {
   console.log(`protocol: ${PROTO}`);
 }
 
+// NOV8=1 / NOV42=1: the call a site's webSkipV8Protocols / webSkipV42Protocols
+// makes, on both ends, as the browser and server set it per call.
+for (const c of [Bundle.config, nodeConfig]) {
+  if (process.env.NOV8) c.modem.native.enableV8 = false;
+  if (process.env.NOV42) c.modem.native.errorControl = { ...c.modem.native.errorControl, enabled: false };
+}
+
 // TWOWIRE=1: both ends on 2-wire mode's line (their own echo, the far end 10 dB
 // down); the modems run the same, their cancellers doing the work.
 if (process.env.TWOWIRE) {

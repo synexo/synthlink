@@ -414,8 +414,13 @@ module.exports = {
       // true  — emit V.8 (works with V.8-capable callers; legacy V.25
       //         callers will time out our CM wait and we fall through
       //         to direct training).
-      // false — skip V.8 and go straight to the forced protocol's
-      //         training sequence.
+      // false — skip V.8 and go straight to the protocol's own start-up
+      //         (v8ModulationModes[0]): the answerer sends V.25's plain ANS
+      //         first, or for V.32/V.32bis the protocol sends its own. Read
+      //         by Handshake.start(), so both ends set it per call (server.js
+      //         and public/main.js, from config/site.json's
+      //         webSkipV8Protocols). V.34 and V.90 keep V.8 either way: it is
+      //         the first phase of their start-up.
       enableV8: true,
 
       // ── Post-training idle hold ("V.42 Penalty Box") ──────────────

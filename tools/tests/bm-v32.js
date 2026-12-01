@@ -85,7 +85,11 @@ async function main() {
       // gets BinModem there eventually, on the carrier in its S.
       const at = name => (res.bm.find(e => e.ev === 'phase' && e.phase === name) || {}).t;
       const [from, to] = role === 'originate' ? ['AC', 'CA'] : ['AA', 'AA to CC'];
-      ok(at(to) != null && at(to) - at(from) < 1.0, `BinModem left ${from} within 1 s of entering it (${from} ${at(from)}s, ${to} ${at(to)}s)`);
+      // Answering without V.8, §5.4.1 has BinModem in AA after 1 s of our V.25
+      // tone, which runs on for seconds more: the clock is ours from our AC.
+      const ourAc = role === 'answer' && s._pre.s0 != null ? s._pre.s0 / 8000 : 0;
+      const since = Math.max(at(from) || 0, ourAc);
+      ok(at(to) != null && at(to) - since < 1.0, `BinModem left ${from} within 1 s of entering it or of our AC (${from} ${at(from)}s, our AC ${ourAc.toFixed(2)}s, ${to} ${at(to)}s)`);
       const rt = role === 'originate' ? s._pre.nt : s._pre.mt;
       ok(rt >= 64, `${role === 'originate' ? 'NT' : 'MT'} measured (${rt} T) — ${ev}`);
       ok(s._pre.late === 0, `every turnaround made 64 ± 2 T (late by ${s._pre.late})`);

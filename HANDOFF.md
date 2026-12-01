@@ -14,6 +14,55 @@ Pick-up point for the next session. Assumes no memory of how we got here.
 
 ## Current status
 
+**V.8 and V.42 are configurable per protocol for browser calls** (this session).
+config/site.json's `webSkipV8Protocols` (shipped: Bell103, V21, V22, V22bis, V23)
+and `webSkipV42Protocols` (shipped: those and V32, V32bis) name the protocols a
+browser call starts without V.8 and runs without V.42. Nothing is removed from the
+modem: V.8 and V.42 still run on every protocol wherever a call asks for them, and
+`tools/sip/answer.js` (the future SIP path) is untouched and runs both as before.
+- **Server → page, visibly.** lib/site.js validates the lists (unknown names and
+  V34/V90 in the V.8 list are fatal: V.8 is their Phase 1) and serves them in two
+  meta tags (`app-skip-v8`, `app-skip-v42`). The page shows them as the commands a
+  modem would be given whenever the protocol is echoed: `AT+MS=<carrier>,<automode>,…`
+  with automode 1 where V.8 runs and 0 where it does not, and V.250's
+  `AT+ES=3,0,2` (V.42 with detection, buffered fallback) or `AT+ES=1,0,1`
+  (buffered only). Typed, those exact forms resolve, `AT+ES?` reads, and anything
+  else is ERROR: the typed line does not yet override the site.
+- **The dial says what it runs.** main.js sets `enableV8` and
+  `errorControl.enabled` on its modem per call and sends `v8` / `v42` in the dial;
+  server.js runs what the dial says, or the site's lists for a dial that says
+  nothing (an old cached page). So an override is a client-side change only.
+- **The +MS strings were corrected**: automode now carries V.8 (V.90 was
+  `V90,0,33600,56000`, which says "no V.8" and reads as a tx rate range of
+  33600–56000; it is `V90,1,33600,33600,56000,56000`, V.250's tx pair then rx
+  pair), and V.23 is V.250's `V23C` with this end's 75 tx / 1200 rx.
+- **The no-V.8 path was the forced-protocol path, which nothing used.** Handshake
+  now reads `enableV8` (it was in config.js and read by nothing). V.32/V.32bis
+  without V.8 had two answer tones (the handshake's ANS, then their own), and go
+  straight to the protocol now; V.23's caller took ANS (2100 Hz is its space) for
+  carrier and came up 4.5 s before the answerer, and now waits for mark as V.21's
+  does. Handshake copies `errorControl` at `start()`: the shared config is
+  rewritten per call, and V.42 starts seconds later. PROTOCOLS.md §9 and §13.
+- **Against BinModem and over SIP (second round):** `bm-nov8` (new) runs our end
+  without V.8, both roles, against BinModem keeping its V.8 (it falls back as 8.1.1
+  and 8.2.2 of V.8 say) and, for V.32/V.32bis, against BinModem with none: V.21,
+  V.22, V.22bis, V.32 and V.32bis all connect, text exact, V.42 on and off. It
+  found four things, all fixed (PROTOCOLS.md §9): the V.22/V.22bis caller's 8 s
+  give-up (now the calling modem's 12 s `listenWindowMs`), its held bytes from
+  ANSam (a terminal full of `U`), V.32's 1.0 s no-V.8 answer tone with no initial
+  silence (now V.25's 1.8 s + 3.3 s), and V.32's AC cut to 144 T when AA came
+  during that tone. answer.js has `--v8 off` (recorded in call.log, which replay.js
+  reads; `--ec off` is now read back too), and `sip-loop-check` runs `V32bis:nov8`
+  by default. `tools/sip/plans/all-protocols.txt` is now every protocol with V.8
+  and without, plus the old automode-0 probe-chain calls, and `test-all.ps1`
+  tables them by protocol and way of starting. **Not yet run on the real modem.**
+- **Tests:** `v8-skip-check` (new: every skippable protocol with V.8 off, V.42 on
+  and off, V.34/V.90 keeping V.8, V.8 left on still running; the V.23 negative
+  control), `attest`, `sitetest`, `directtest` and `uitest` sections, and
+  `bundle-smoke`'s `NOV8=1` / `NOV42=1`. `{{TOKEN}}` names may now carry digits;
+  the token regex had none, so `{{WEBSKIPV8}}` went out literally while the
+  "no unsubstituted token" checks, which shared the regex, stayed green.
+
 **Real-modem status, m64 (Conexant V.92 USB through a Linksys SPA2102, tools/sip).**
 Every protocol answer.js answers with has connected against the real modem with echo
 and /flood exact: V.21, Bell 103, V.22, V.22bis, V.23 (first round), V.32 at 9600
@@ -1343,6 +1392,28 @@ hidden and both with a stated job.
 ---
 
 ## Forward — next steps
+
+**V.8 / V.42 per protocol, what is left:**
+- **A typed override.** The page names its V.8 / V.42 choice in every dial and
+  the server runs it, so the override is main.js alone: let `AT+MS=<mod>,<0|1>`
+  and `AT+ES=<fields>` set the choice for the session (prefs), where today they
+  are accepted only when they match the site. V.34 and V.90 must stay automode 1
+  (`V8_REQUIRED`). `AT+ES` values worth taking: 3,0,2 and 1,0,1 (V.250 6.5.1).
+- **Run `tools/sip/test-all.ps1`** with the new plan: every protocol with V.8
+  and without, on the real modem. The no-V.8 start-ups have met SynthLink and
+  BinModem (`bm-nov8`), not hardware. V.23 has no BinModem counterpart at all.
+  For SIP the answer side must also cope with a caller that sends no CM when it
+  does not know in advance, which is the open "no answer path for a
+  V.32/V.32bis/V.23 caller without V.8" item below: `--v8 off` / per-call
+  `enableV8` is for when both ends know.
+- **Mismatched SynthLink ends are untested.** Our V.8 caller meeting plain ANS
+  takes the `non-v8` fallback; our no-V.8 caller meeting ANSam waits it out (that
+  half is `bm-nov8`'s "SynthLink calls" cases, against BinModem). Only an old
+  cached page against a new server would do it, as its dial carries no `v8`/`v42`.
+- **The answer tone without V.8 is the forced path's**: 1.8 s initial silence,
+  3.3 s ANS, and Te of 1 s (V.21, V.23) or 150 ms (V.22, V.22bis), where V.25 has
+  Te at 75 ± 20 ms. Left as it was found; it makes these start-ups slower than
+  with V.8 (PROTOCOLS.md §9's table).
 
 **Real-modem testing and review still wanted** (held here at the owner's request;
 nothing below has a plan file yet):

@@ -545,7 +545,7 @@ const WHATSNEW_SEEN_ALL = 1e9;
   // ── 4b. The tab and the icon carry the configured brand ──────────────────
   {
     const { page, ctx } = await boot('', { prefs: { welcomeDismissed: true } });
-    eq(await page.evaluate(() => /\{\{[A-Z_]+\}\}/.test(document.documentElement.outerHTML)),
+    eq(await page.evaluate(() => /\{\{[A-Z][A-Z0-9_]*\}\}/.test(document.documentElement.outerHTML)),
        false, 'no unsubstituted token reaches the browser');
     await ctx.close();
   }
@@ -2570,6 +2570,26 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await page.waitForTimeout(120);
     eq(await offset(), 5, 'touch scroll: the other direction is the same rate');
     eq(errs, [], 'touch scroll: no page errors');
+    await ctx.close();
+  }
+
+  // ── V.8 and V.42 per protocol, as the site serves them ───────────────────
+  // config/site.json's lists reach the page in its meta tags, and the modem
+  // dial names the choice, so the server's modem runs what this one runs.
+  for (const proto of ['V22bis', 'V34']) {
+    const { page, ctx } = await boot('', { prefs: { welcomeDismissed: true } });
+    await page.selectOption('#protocol', proto);
+    await page.click('#dial');
+    let dial = null;
+    for (let i = 0; i < 60 && !dial; i++) {
+      await page.waitForTimeout(250);
+      dial = await page.evaluate(() => (window.__sent || [])
+        .map((d) => { try { return JSON.parse(d); } catch (_) { return null; } })
+        .find((m) => m && m.type === 'dial') || null);
+    }
+    const want = site.webCallDefaults(proto);
+    eq(dial && { v8: dial.v8, v42: dial.v42 }, want,
+       `a ${proto} dial names the site's V.8 / V.42 for it`);
     await ctx.close();
   }
 

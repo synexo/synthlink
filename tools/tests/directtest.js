@@ -232,8 +232,26 @@ bbs.listen(0, '127.0.0.1', () => {
     ws2.emit('message', Buffer.from(JSON.stringify({
       type: 'dial', host: '127.0.0.1', port: bbsPort, protocol: 'V22bis',
     })), false);
+    // A dial that names no V.8/V.42 choice gets the site's for its protocol;
+    // one that does gets its own, which is what the browser's modem runs.
+    const nat = require('../../vendor/synthlink-config').modem.native;
+    const siteDefault = require('../../lib/site').webCallDefaults('V22bis');
+    const silentDial = { v8: nat.enableV8, v42: nat.errorControl.enabled };
+    const wsOpt = new FakeWS();
+    wss.emit('connection', wsOpt, { socket: { remoteAddress: 'test2b' } });
+    wsOpt.emit('message', Buffer.from(JSON.stringify({
+      type: 'dial', host: '127.0.0.1', port: bbsPort, protocol: 'V22bis', v8: !siteDefault.v8, v42: !siteDefault.v42,
+    })), false);
+    const namedDial = { v8: nat.enableV8, v42: nat.errorControl.enabled };
 
     setTimeout(() => {
+      console.log('\n── V.8 / V.42 per call');
+      ok(JSON.stringify(silentDial) === JSON.stringify(siteDefault),
+         'a dial that says nothing runs the site\'s V.8 / V.42 for its protocol',
+         `${JSON.stringify(silentDial)} vs ${JSON.stringify(siteDefault)}`);
+      ok(namedDial.v8 === !siteDefault.v8 && namedDial.v42 === !siteDefault.v42,
+         'a dial that names them runs what it names', JSON.stringify(namedDial));
+      try { wsOpt.emit('close'); } catch (_) {}
       console.log('\n── modem mode unaffected');
       const pcm = Buffer.concat(ws2.binary);
       ok(pcm.length > 0, 'modem mode still emits PCM audio frames');

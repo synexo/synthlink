@@ -258,7 +258,7 @@ ok(/observedAttributes/.test(EJS) && /attributeChangedCallback/.test(EJS),
    'attributes are the whole API surface, and they reflect');
 // It is served as .js, so lib/site.js performs no {{TOKEN}} substitution on it:
 // a token left here would reach the embedder's page as literal braces.
-ok(!/\{\{[A-Z_]+\}\}/.test(EJS_CODE), 'no {{TOKEN}} in a file that gets no substitution');
+ok(!/\{\{[A-Z][A-Z0-9_]*\}\}/.test(EJS_CODE), 'no {{TOKEN}} in a file that gets no substitution');
 // Same rule the DSP bundle lives under, and for the same reason: this runs in
 // someone else's page, where a Node-only reference is an immediate crash.
 for (const bad of ['require(', 'process.', "'fs'", "'path'"]) {

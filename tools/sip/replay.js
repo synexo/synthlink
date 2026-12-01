@@ -57,6 +57,12 @@ nat.v8ModulationModes = menu.slice();
   nat.v34HighCarrier3429 = /V\.34 high carrier at 3429/.test(logTxt) || opt('--v34-hc3429', '0') === '1';
   nat.v34PreEmphasis = !/V\.34 pre-emphasis off/.test(logTxt) && opt('--v34-emph', 'on') !== 'off';
 }
+// answer.js's --v8 off and --ec off, read back from its call.log ("V.8 off", "V.42 off").
+{
+  const logTxt = (() => { try { return fs.readFileSync(path.join(dir, 'call.log'), 'utf8'); } catch (_) { return ''; } })();
+  nat.enableV8 = !/\bV\.8 off\b/.test(logTxt);
+  nat.errorControl = { ...nat.errorControl, enabled: !/\bV\.42 off\b/.test(logTxt) };
+}
 nat.v90Rate = +opt('--v90-rate', 56000);
 config.logging.level = opt('--dsp-log', 'debug');
 

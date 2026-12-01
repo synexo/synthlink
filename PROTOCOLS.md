@@ -224,6 +224,16 @@ reason). Handshake.js's circuit 109 counts only while it holds, so the 500 ms ru
 (§0) starts at the far end's mark, and a call whose far end never idles fails at
 the listen window rather than coming up on its tone.
 
+### V.23's caller waits for the far end's mark too
+
+V.23's forward-channel space is 2100 Hz, which is V.25's answer tone itself, so a
+caller reached without V.8 heard ANS as carrier and called the link up about
+4.5 s before the answerer, typing into nothing. `V23.farEndIdle` is V.21's rule on
+the forward channel: 1300 Hz mark above 2100 Hz for 200 ms. Only the caller has it:
+the backward channel's tones are 60 Hz apart, too close for a 20 ms window, and no
+answer tone ever reaches the answerer. With V.8 nothing changes, the answerer's
+first forward-channel signal being its mark.
+
 **Against BinModem** (`bm-fsk.js`, whole calls, real time): Bell 103 and V.21 in BOTH
 roles, text exact both ways; V.21's V.8 agrees as caller and answerer. V.23 has no
 BinModem counterpart.
@@ -1734,6 +1744,64 @@ upstream transmitter runs whatever rate the digital modem's MP names.
 | Bell 103 | Bypassed (`wantBell103`) — Table 2/V.8 has no bit for it, so the exchange could only ever no-deal; see §2 |
 | V.29 | Bypassed (`wantV29`) — half-duplex ping-pong with its own audible connect script |
 
+### A call without V.8 (`enableV8: false`)
+
+V.8 stays the default for every protocol it has a bit for; a call can be started
+without it, as a modem of the protocol's own era started one. `config.modem.native.
+enableV8` is read in `Handshake.start()`, and false sends the protocol named first
+in `v8ModulationModes` down the forced-protocol path: the answerer sends V.25's
+initial silence, a plain 2100 Hz ANS (no 15 Hz AM, so a V.8 caller does not send
+CM) and Te, then the protocol; the caller goes to the protocol at once and waits
+on the line. V.32 and V.32bis go straight to the protocol in both roles instead:
+with `setV8Complete(false)` the answerer sends V.25's answer sequence itself (1.8 s
+of silence, then ANS for 3.3 s, then 75 ms before AC) and the caller listens for
+it, so a handshake ANS ahead of it would be a second tone (the forced path for
+them, `forceProtocol`, now takes the same route). That tone was 1.0 s with no
+initial silence until BinModem, calling with V.8, spent its first second
+off-hook and never heard it. **V.34 and V.90
+keep V.8 whatever the setting says**: V.8 is their Phase 1, and nothing in either
+Recommendation starts one without it. Bell 103 and V.29 have no V.8 either way.
+
+| Protocol, V.8 off | Answerer opens with | Connect, V.8 off / on (in-process pair, approximate) |
+|---|---|---|
+| V.21 | 1.8 s silence, ANS 3.3 s, Te 1 s | 6.8 s / 4.0 s |
+| V.22, V.22bis | 1.8 s silence, ANS 3.3 s, Te 150 ms | 8.6 / 7.0 s, 6.9 / 5.8 s |
+| V.23 | 1.8 s silence, ANS 3.3 s, Te 1 s | 6.8 s / 4.0 s |
+| V.32, V.32bis | its own V.25 answer sequence (§5.4) | 16.1 s / 14.6 s |
+
+Without V.8 the answer tone runs its full length, where V.8 cuts ANSam short at
+the caller's CM, so most of these start-ups are SLOWER without it: that is what
+those modems sounded like. Who turns it off, and where it is shown: config/site.json's
+`webSkipV8Protocols`, for browser calls only (HANDOFF.md). Both ends must agree;
+a V.8 caller that meets plain ANS falls back on its own (`non-v8`), and a no-V.8
+caller that meets ANSam waits it out.
+
+**Against BinModem** (`bm-nov8`): our end without V.8, both roles. BinModem
+keeps its V.8, as a modern automode modem does, and takes V.8's own way out
+(8.1.1 calling, 8.2.2 answering: "no negotiation"). V.21, V.22, V.22bis, V.32 and
+V.32bis connect at their top rates with text exact, V.42 on or off, and V.32 and
+V.32bis also against BinModem with no V.8 at all. Four things it found:
+- **A V.22/V.22bis caller now waits as long as the calling modem's timer**
+  (`listenWindowMs`, 12 s), not the class's 8 s. Started at dial, it has to sit
+  through the far end's whole answer sequence, and an automode answerer's 5 s of
+  ANSam plus V.25's ANS puts its first USB1 at 8.5 s. Over V.8 the class starts
+  after the negotiation and never waited that long.
+- **A V.22/V.22bis caller drops the bytes it held from before USB1.** It already
+  reset its demodulator there, the answer tone not being V.22, but kept what that
+  demodulator had decoded and delivered it at data mode. ANSam's phase reversals
+  frame as `U`, so the terminal opened on a line of them. Over V.8 the protocol
+  only ever heard a pure ANS, which decodes to nothing.
+- **V.32's AC is counted from its first symbol.** The answer modem holds AC until
+  it has heard AA for 192 T, and counted that on received samples from before AC
+  began. Without V.8, §5.4.1's caller sends AA during our answer tone, so the
+  count was already full and AC ran 144 T, too short for BinModem's caller to find
+  the reversal in.
+- **A modem without V.42 shows a V.42 caller's ODP**, DC1 characters, until the
+  caller's T400 runs out, the last sometimes cut short (read as the DC1's first
+  bits with mark above them, `ÿ` or `ù`). That is a real modem's behaviour with
+  error control off, and is left as it is. A browser call cannot meet it: both
+  ends take the site's setting.
+
 V.8's modulation-mode octets already carried every bit needed: `modn0` b6 = V.34,
 b5 = "PCM avail" (**this is how V.90 signals capability**), `modn1` b0 = the
 V.32/V.32bis family. A V.90 dial additionally sends the **PSTN access** and
@@ -1747,9 +1815,10 @@ ANSam starts on the sample the silence ends. Every connect figure excludes it.
 
 **`farEndIdle` is an optional contract** for protocols that connect on Handshake's
 timer rather than on a `ready` event: a getter that is `false` until the far end's
-line is at its idle state (V.21: mark). Handshake does not call the link up while it
-is `false`, on either the permissive or the CD-stable path. Undefined means no
-opinion, which is every protocol but V.21.
+line is at its idle state (V.21: mark; V.23's caller: the forward channel's mark).
+Handshake does not call the link up while it is `false`, on either the permissive or
+the CD-stable path. Undefined means no opinion, which is every protocol but V.21 and
+V.23's caller (§2).
 
 **`setV8Complete(done)` is the contract.** A protocol that emits its own 2100 Hz
 answer tone must suppress it when V.8 already ran — the ANSam has been heard, and
@@ -1942,7 +2011,11 @@ modem the reverse, and `V90.setBitLink` routes each half of the link to its
 own. Not on V.21, Bell 103, V.23 or V.29, deliberately: they predate V.42 and
 period modems ran them without it. Config:
 `config.modem.native.errorControl` — `enabled` (true) and `compression`
-(`both`, `v44`, `v42bis`, `none`).
+(`both`, `v44`, `v42bis`, `none`). Handshake copies it at `start()`, so a call
+keeps the setting it started with when the shared config is rewritten for the
+next one; `enabled: false` also takes LAPM out of V.8's CM/JM. Browser calls set
+it per protocol from config/site.json's `webSkipV42Protocols` (HANDOFF.md), and
+`v8-skip-check` holds both settings over every pump.
 
 **What the caller sees.** The status line names V.42's stages between the pump
 and CONNECT — `ODP/ADP`, `XID`, `SABME/UA` (`v42-detect`, `v42-xid`,

@@ -3,7 +3,7 @@
 // tools/tests/sip-loop-check.js — the real-modem test tool (tools/sip) proven
 // without hardware: this script plays the ATA and its modem, and the tool answers.
 //
-//   node tools/tests/sip-loop-check.js [V22bis V34 V90 ...]   (default V22bis V34)
+//   node tools/tests/sip-loop-check.js [V22bis V34 V90 V23:nov8 ...]   (default V22bis V34 V32bis:nov8)
 //
 // DEVELOPMENT ONLY. Two parts:
 //  1. G.711 (tools/sip/lib/G711.js) is exact: every octet decodes and re-encodes to
@@ -91,6 +91,9 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
   config.modem.native.protocolPreference = menu.slice();
   config.modem.native.v8ModulationModes = menu.slice();
   config.modem.native.v34Rate = 33600;
+  // No V.8 at either end: a modem forced to the protocol with automode 0 calling an
+  // answer.js run with --v8 off.
+  if (extra.noV8) config.modem.native.enableV8 = false;
   config.logging.level = 'error';
   const { ModemDSP } = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'ModemDSP'));
   const { Rtp } = require(path.join(ROOT, 'tools', 'sip', 'lib', 'Rtp'));
@@ -202,6 +205,7 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
   const rtpLine = (callLog.match(/rtp: (\d+) in, (\d+) out/) || []);
   const pin = +rtpLine[1], pout = +rtpLine[2];
   ok(pin > 100 && Math.abs(pin - pout) <= 10, `${tag}: one packet back for each that arrived (${pin} in, ${pout} out)`);
+  if (extra.noV8) ok(/\] V\.8 off/.test(callLog), `${tag}: call.log records V.8 off, for replay.js`);
   ok((callLog.match(/\] re-INVITE:/g) || []).length === 1, `${tag}: the duplicated INVITE was a retransmission, the one re-INVITE was the re-INVITE`);
   ok(/other-PT/.test(callLog) && !/ 0 other-PT/.test(callLog), `${tag}: the other payload type was counted and dropped`);
   if (fail) console.log(childOut.split('\n').slice(-30).join('\n'));
@@ -209,9 +213,14 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
 }
 
 (async () => {
-  const protos = process.argv.slice(2).length ? process.argv.slice(2) : ['V22bis', 'V34'];
+  // An argument may end in ':nov8' (V32bis:nov8): no V.8 at either end.
+  const protos = process.argv.slice(2).length ? process.argv.slice(2) : ['V22bis', 'V34', 'V32bis:nov8'];
   let port = 25060, rtpBase = 31000;
-  for (const p of protos) { await oneCall(p, port, rtpBase); port += 2; rtpBase += 200; }
+  for (const a of protos) {
+    const [p, how] = a.split(':');
+    const extra = how === 'nov8' ? { tag: 'no V.8', noV8: true, args: ['--v8', 'off'] } : {};
+    await oneCall(p, port, rtpBase, extra); port += 2; rtpBase += 200;
+  }
   // The main thread held mid-call, with --tx-lead 60: 45 ms (a real host's stall at
   // our TRN's end) is absorbed by the lead; 150 ms is not, and must be reported.
   if (!process.argv.slice(2).length) {

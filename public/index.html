@@ -21,6 +21,12 @@
      it must be readable synchronously before the first byte is echoed so the
      ring is never resized under a live session. -->
 <meta name="app-scrollback" content="{{SCROLLBACK}}">
+<!-- config/site.json's webSkipV8Protocols / webSkipV42Protocols: the protocols a
+     call here starts without V.8, and runs without V.42. Served, so both ends of
+     a call agree; main.js shows them as AT+MS / AT+ES and names its choice in
+     every dial. -->
+<meta name="app-skip-v8" content="{{WEBSKIPV8}}">
+<meta name="app-skip-v42" content="{{WEBSKIPV42}}">
 <link rel="icon" href="{{FAVICON}}">
 <style>
   :root { --amber:#ffb000; --green:#33ff66; --dim:#7a7a7a; --panel:#141414;

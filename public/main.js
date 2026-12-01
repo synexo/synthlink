@@ -1819,29 +1819,74 @@ const MODEM_INIT = 'AT M1 Q0 E1 X4 &C1';
 
 // Per-protocol modulation-select command, keyed by the exact <select> option
 // value (an option may carry a sub-rate as "<proto>@<rate>"; none does today).
-// Uses the standard Conexant/Rockwell +MS=<carrier>,<automode>,<minRate>,
-// <maxRate> syntax with automode 0 to force the single modulation. To
-// add/adjust a protocol, edit or add one line here — nothing else in this file
-// needs to change.
+// V.250's +MS=<carrier>,<automode>,<min_tx_rate>,<max_tx_rate>[,<min_rx_rate>,
+// <max_rx_rate>], pinned to the one modulation, rates as THIS end (the caller)
+// sends and receives them; the rx pair is there only where the two directions
+// differ (V.23's 75/1200, V.90's 33600 up / 56000 down). Automode is written 1
+// where V.8 can run, and msCommandsFor() turns it to 0 for a protocol this site
+// starts without V.8: automode is how a modem is told whether to negotiate.
+// Bell 103 is 0 always — V.8 has no bit for it. To add/adjust a protocol, edit
+// or add one line here.
 //   This table must name only options the menu offers: a resolved command sets
 //   the <select>, and a key with no <option> would leave the control blank. So a
 //   protocol dropped from the menu is dropped here too, which is why there is no
 //   V.29 row and no V.34 sub-rate rows — the protocol code for both is intact.
 const MS_COMMANDS = {
   'Bell103':    'AT+MS=B103,0,300,300',
-  'V21':        'AT+MS=V21,0,300,300',
-  'V22':        'AT+MS=V22,0,1200,1200',
-  'V22bis':     'AT+MS=V22B,0,2400,2400',
-  'V23':        'AT+MS=V23,0,1200,1200',
-  'V32':        'AT+MS=V32,0,9600,9600',
-  'V32bis':     'AT+MS=V32B,0,14400,14400',
-  'V34':        'AT+MS=V34,0,33600,33600',
-  // V.90 is asymmetric: the AT+MS rate pair is upstream,downstream.
-  'V90':        'AT+MS=V90,0,33600,56000',
+  'V21':        'AT+MS=V21,1,300,300',
+  'V22':        'AT+MS=V22,1,1200,1200',
+  'V22bis':     'AT+MS=V22B,1,2400,2400',
+  'V23':        'AT+MS=V23C,1,75,75,1200,1200',
+  'V32':        'AT+MS=V32,1,9600,9600',
+  'V32bis':     'AT+MS=V32B,1,14400,14400',
+  'V34':        'AT+MS=V34,1,33600,33600',
+  'V90':        'AT+MS=V90,1,33600,33600,56000,56000',
   // 'direct' deliberately has no entry: +MS selects a *modulation*, and
   // modem-bypass mode has none. Inventing a token would be the one fake string
   // in a table of real ones, so it gets a plain-language line instead.
 };
+// Their start-up begins with V.8, so no site list can take it away.
+const V8_REQUIRED = ['V34', 'V90'];
+
+/**
+ * MS_COMMANDS as this site runs them: automode 0 where a call starts without V.8.
+ * @param {string[]} skipV8  protocols the site starts without V.8
+ * @returns {Object<string,string>} option value ⇒ canonical AT string
+ */
+function msCommandsFor(skipV8) {
+  const out = {};
+  for (const opt of Object.keys(MS_COMMANDS)) {
+    const f = MS_COMMANDS[opt].split(',');
+    if (skipV8.includes(opt) && !V8_REQUIRED.includes(opt)) f[1] = '0';
+    out[opt] = f.join(',');
+  }
+  return out;
+}
+
+// V.250's +ES=<orig_rqst>,<orig_fbk>,<ans_fbk> (6.5.1), the two settings a call
+// here runs. With V.42: initiate it with the detection phase, fall back to
+// buffered start-stop if the far end has none. Without: buffered mode only.
+const ES_V42 = '3,0,2';
+const ES_NO_V42 = '1,0,1';
+/** The +ES fields for a protocol, given the protocols this site runs without V.42. */
+function esFieldsFor(proto, skipV42) {
+  return skipV42.includes(proto) ? ES_NO_V42 : ES_V42;
+}
+
+// config/site.json's lists, served in index.html's meta tags. Absent (a page not
+// served by server.js), every protocol runs V.8 and V.42, as the modem defaults.
+function servedList(name) {
+  const raw = (document.querySelector(`meta[name="${name}"]`) || {}).content || '';
+  return /\{\{/.test(raw) ? [] : raw.split(',').map((x) => x.trim()).filter(Boolean);
+}
+const WEB_SKIP_V8 = servedList('app-skip-v8');
+const WEB_SKIP_V42 = servedList('app-skip-v42');
+const MS_TABLE = msCommandsFor(WEB_SKIP_V8);
+/** What a call on this protocol runs, as the dial tells the server. */
+function callOptions(proto) {
+  return { v8: !WEB_SKIP_V8.includes(proto) || V8_REQUIRED.includes(proto),
+           v42: !WEB_SKIP_V42.includes(proto) };
+}
 const DIRECT_ECHO = '[Telnet - Modem Bypassed]';
 // Modem-bypass has no +MS token, but it does have a command the user can type:
 // ATZ. Echoing it before the plain-language line keeps the GUI path and the
@@ -1850,8 +1895,8 @@ const DIRECT_ECHO = '[Telnet - Modem Bypassed]';
 const DIRECT_COMMAND = 'ATZ';
 function echoMSCommand(sel) {
   if (sel === 'direct') return termEcho(`\r\n${DIRECT_COMMAND}\r\n${DIRECT_ECHO}\r\n`);
-  const cmd = MS_COMMANDS[sel];
-  if (cmd) termEcho(`\r\n${cmd}\r\nOK\r\n`);
+  const cmd = MS_TABLE[sel];
+  if (cmd) termEcho(`\r\n${cmd}\r\nOK\r\nAT+ES=${esFieldsFor(sel, WEB_SKIP_V42)}\r\nOK\r\n`);
 }
 
 // ─── AT command parsing (pure) ───────────────────────────────────────────────
@@ -1859,7 +1904,7 @@ function echoMSCommand(sel) {
 // narrow — this is period *show*, not an emulator — and everything outside that
 // set gets the same answer a real modem gives: ERROR.
 //
-// Four shapes are recognised, and nothing else:
+// These shapes are recognised, and nothing else:
 //
 //   1. `AT` plus any run of the cosmetic no-op tokens below, spaced or not
 //      (`AT`, `ATM1`, `AT M1 Q0`, `ATM1Q0E1X4&C1`) → OK, nothing changes.
@@ -1868,16 +1913,22 @@ function echoMSCommand(sel) {
 //      a parser that pretended to accept variants would not be.
 //   2. `AT+MS=<fields>` → selects the modulation, if the fields are a
 //      comma-boundary PREFIX of one of MS_COMMANDS' canonical strings. So
-//      `AT+MS=V34`, `AT+MS=V34,0`, `AT+MS=V34,0,33600` and the full
-//      `AT+MS=V34,0,33600,33600` all mean the same thing; `AT+MS=V32,1` and
-//      `AT+MS=V32,0,4800` mean nothing and are an ERROR rather than a
+//      `AT+MS=V34`, `AT+MS=V34,1`, `AT+MS=V34,1,33600` and the full
+//      `AT+MS=V34,1,33600,33600` all mean the same thing; `AT+MS=V34,0` and
+//      `AT+MS=V32,1,4800` mean nothing and are an ERROR rather than a
 //      quietly-approximated something. A prefix matching several menu entries
 //      (bare `AT+MS=V34`) resolves to the fastest, exactly as a bare `v34` does
 //      in a shared link.
+//      The table passed in is the site's (msCommandsFor), so automode must be
+//      what this site runs for that protocol: `AT+MS=V22B,1` is an ERROR where
+//      V.22bis starts without V.8, not a quiet override of the site's choice.
 //   3. `ATZ` → the modem-bypass entry (Telnet · max speed).
 //   4. `ATDT <host>[:<port>]` → set the destination and dial it. Port defaults
 //      to 23. The host is validated with the same rule the share link uses: a
 //      bare hostname or IP literal, never a URL.
+//   5. `AT+ES=<fields>` / `AT+ES?` (V.250 6.5.1) → reported as 'es'; the caller
+//      holds them against what the selected protocol runs (esFieldsFor).
+//      `AT+ER` / `AT+DR` set and read the reports given before CONNECT.
 //
 // Pure string work over an MS table passed in, so tools/tests/attest.js can drive it.
 const AT_NOOP_TOKENS = ['&C1', 'M1', 'Q0', 'E1', 'X4'];
@@ -1953,6 +2004,16 @@ function parseATCommand(line, msCommands) {
       else queries.push({ read: which });                               // ?  : the value it has
     }
     return { k: 'report', set, queries };
+  }
+
+  // AT+ES=... / AT+ES? — error control selection. Only digits, comma-separated;
+  // whether they are what this call runs is the caller's to decide.
+  const es = body.match(/^\s*\+\s*es\s*(\?|=\s*(.*))$/i);
+  if (es) {
+    if (es[1] === '?') return { k: 'es', read: true };
+    const fields = String(es[2]).split(',').map((f) => f.trim());
+    if (!fields.every((f) => /^\d$/.test(f)) || fields.length > 3) return { k: 'error' };
+    return { k: 'es', fields };
   }
 
   // AT+MS=...
@@ -2837,7 +2898,7 @@ function connectReports(info, er, dr) {
 // Act on one parsed line. Every branch ends in a result code, because a command
 // that answered nothing would look like the terminal had stopped responding.
 function runATCommand(line) {
-  const r = parseATCommand(line, MS_COMMANDS);
+  const r = parseATCommand(line, MS_TABLE);
   switch (r.k) {
     case 'none':                       // bare CR: a real modem says nothing
       return;
@@ -2851,6 +2912,16 @@ function runATCommand(line) {
           : `+${q.read}: ${prefs.get(q.read === 'ER' ? 'reportER' : 'reportDR', false) ? 1 : 0}\r\n`;
       }
       return termEcho(`${out}OK\r\n`);
+    }
+    case 'es': {
+      // What the selected protocol runs here; setting anything else is not yet
+      // something this terminal does, so it answers as a modem would: ERROR.
+      const sel = protocolEl.value;
+      if (!MS_TABLE[sel]) return termEcho('ERROR\r\n');
+      const now = esFieldsFor(sel, WEB_SKIP_V42);
+      if (r.read) return termEcho(`+ES: ${now}\r\nOK\r\n`);
+      const ok = r.fields.every((f, i) => f === now.split(',')[i]);
+      return termEcho(ok ? 'OK\r\n' : 'ERROR\r\n');
     }
     case 'speed':
       protocolEl.value = r.speed;
@@ -2913,6 +2984,11 @@ function connect(opts) {
     // this browser side transmits). The upstream rate is pinned by the protocol
     // class itself, so only the downstream rate is set here.
     if (modemProto === 'V90') config.modem.native.v90Rate = 56000;
+    // V.8 and V.42 as the site runs this protocol; the dial says so, and the
+    // server's modem runs the same.
+    const opts_ = callOptions(modemProto);
+    config.modem.native.enableV8 = opts_.v8;
+    config.modem.native.errorControl = { ...config.modem.native.errorControl, enabled: opts_.v42 };
   }
 
   // The speaker, for a connect=auto call and for the ordinary dial after one.
@@ -2975,7 +3051,10 @@ function connect(opts) {
   function startModem() {
     if (!callLive(gen) || !sock || sock.readyState !== WebSocket.OPEN) return;
     sock.send(JSON.stringify({ type: 'dial', host, port, protocol: modemProto,
-                            v34Rate: config.modem.native.v34Rate, ...windowSize() }));
+                            v34Rate: config.modem.native.v34Rate,
+                            v8: config.modem.native.enableV8 !== false,
+                            v42: config.modem.native.errorControl.enabled !== false,
+                            ...windowSize() }));
     simStep('handshake');
     dsp = new ModemDSP('originate');
     // Built with the modem and torn down with it, so the depth is always paid

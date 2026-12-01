@@ -583,6 +583,12 @@ const V22_REMOTE_DETECT_MS     = 400;
 // end listens for its ODP: error control never came up against any V.42 caller.
 const V22_SB1_TX_MS            = 765;
 const V22_HANDSHAKE_TIMEOUT_MS = 8000;  // give up if remote never engages
+// The calling modem waits as long as the calling modem's timer allows: reached
+// without V.8 it starts at dial, ahead of the far end's whole answer sequence (an
+// automode answerer's ANSam, then V.25's ANS, is 8.5 s before its first USB1).
+const handshakeTimeoutMs = (role) => (role === 'originate'
+  ? Math.max(V22_HANDSHAKE_TIMEOUT_MS, config.modem.native.listenWindowMs || 0)
+  : V22_HANDSHAKE_TIMEOUT_MS);
 // §6.3.1.2.1, the calling modem: (b) 155 ± 10 ms of unscrambled binary 1, then a
 // further 456 ± 10 ms of silence; (c) 270 ± 40 ms of scrambled binary 1 makes the
 // receiver ready (circuit 109); (d) 765 ± 10 ms after that, the transmitter.
@@ -711,8 +717,10 @@ class V22 extends EventEmitter {
       case V22_HS_PHASE.CALL_PAUSE:
         this.modulator.setMode('unscr-ones');      // emitted as silence
         // What the receiver made of the line before the answerer's unscrambled
-        // binary 1 — an answer tone — is not V.22; it starts again here.
+        // binary 1 — an answer tone — is not V.22; it starts again here, and so
+        // do the bytes it held (ANSam's phase reversals frame as 'U').
         this.demodulator.reset();
+        this._rxHeld = [];
         break;
       case V22_HS_PHASE.CALL_SB1:
         this.modulator.setMode('scr-ones');
@@ -752,7 +760,7 @@ class V22 extends EventEmitter {
 
     // Hard timeout: if remote never engages at all, abandon the handshake.
     const totalMs = this._totalSamples * 1000 / SR;
-    if (!this._remoteDetected && totalMs >= V22_HANDSHAKE_TIMEOUT_MS) {
+    if (!this._remoteDetected && totalMs >= handshakeTimeoutMs(this._role)) {
       // Enter DATA phase with remoteDetected=false so Handshake.js
       // reports handshake-failed instead of falsely claiming connected.
       this._enterPhase(V22_HS_PHASE.DATA);
@@ -1495,8 +1503,10 @@ class V22bis extends EventEmitter {
         // What the receiver made of the line before the answerer's unscrambled
         // binary 1 — an answer tone, after V.8 or instead of it — is not V.22bis,
         // and a demodulator that trained on it reads the real signal wrongly. It
-        // starts again on the signal §6.3.1.1.1 b) has just confirmed.
+        // starts again on the signal §6.3.1.1.1 b) has just confirmed, and the
+        // bytes it held from the tone go with it (ANSam's reversals frame as 'U').
         this.demodulator.reset();
+        this._rxHeld = [];
         break;
       case HS_PHASE.CALL_S11:
         this.modulator.setBitsPerSymbol(2);
@@ -1570,7 +1580,7 @@ class V22bis extends EventEmitter {
     // report a clean handshake-failed instead of falsely declaring
     // connected.
     const totalMs = this._totalSamples * 1000 / SR;
-    if (!this._remoteDetected && totalMs >= V22BIS_HANDSHAKE_TIMEOUT_MS) {
+    if (!this._remoteDetected && totalMs >= Math.max(V22BIS_HANDSHAKE_TIMEOUT_MS, handshakeTimeoutMs(this._role))) {
       this._negotiatedBps = 1200;
       this._enterPhase(HS_PHASE.DATA);
       return;

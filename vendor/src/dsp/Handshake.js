@@ -51,6 +51,11 @@ const { ClockPair }     = require('./ClockPair');
 const { ErrorControl }  = require('../ec/ErrorControl');
 // The pumps V.42 runs over (they take a bit link); V.21, V.23 and V.29 stay start-stop.
 const V42_PUMPS = new Set(['V22', 'V22bis', 'V32', 'V32bis', 'V34', 'V90']);
+// Start-ups whose Phase 1 IS V.8 (V.34 §11.1, V.90 §9.1): enableV8 false cannot remove it.
+const V8_REQUIRED = new Set(['V34', 'V90']);
+// Without V.8 these send their own V.25 answer tone and listen for one (§5.4/V.32),
+// so the handshake's own ANS would be a second tone ahead of theirs.
+const OWN_ANSWER_TONE = new Set(['V32', 'V32bis']);
 // V.8's post-CJ silence, which a protocol taking the line at CJ transmits itself.
 const POST_CJ_MS = 75;
 const { V32 }             = require('./protocols/V32');
@@ -250,6 +255,14 @@ class HandshakeEngine extends EventEmitter {
   start(opts) {
     opts = opts || {};
     this._state = HS_STATE.IDLE;
+    // Per-call settings are read once, here: the config is a shared singleton
+    // that the next call may rewrite before this one reaches data mode.
+    this._ecfg = { ...(cfg.errorControl || {}) };
+    const single = (cfg.v8ModulationModes || cfg.protocolPreference || [])[0];
+    if (!this._forced && cfg.enableV8 === false && single) {
+      if (V8_REQUIRED.has(single)) log.info(`V.8 off for this call, but ${single} starts with V.8 — keeping it`);
+      else this._forced = single;
+    }
     log.info(`Handshake starting (${this._role})${opts.skipV8 ? ' [skipV8]' : ''}${opts.skipAnsam ? ' [skipAnsam]' : ''}`);
 
     // Fall-through entry point used by the `auto` backend after
@@ -351,6 +364,12 @@ class HandshakeEngine extends EventEmitter {
     // CM/JM exchange — so it goes down the normal V.8 path below alongside
     // V.21/V.22bis rather than self-training like V.29/V.32/V.34.
 
+    if (this._forced && OWN_ANSWER_TONE.has(this._forced)) {
+      log.info(`Protocol forced to ${this._forced} — bypassing V.8; its own answer tone`);
+      this._selectProtocol(this._forced);
+      return;
+    }
+
     if (this._forced) {
       log.info(`Protocol forced to ${this._forced} — bypassing V.8`);
       // Real modems on the far side expect to hear an answer tone
@@ -434,7 +453,7 @@ class HandshakeEngine extends EventEmitter {
         modulations: advertised,
         callFn:      6,    // V_SERIES — modem data
         // V.8 Table 6: say LAPM where this call can run V.42 over its pump.
-        lapm: (cfg.errorControl || {}).enabled !== false &&
+        lapm: this._ecfg.enabled !== false &&
               advertised.some((m) => V42_PUMPS.has(m)),
       },
     });
@@ -1145,7 +1164,7 @@ class HandshakeEngine extends EventEmitter {
    * the link is reported up once that has settled, with what was negotiated.
    */
   _dataUp(info) {
-    const ecfg = cfg.errorControl || {};
+    const ecfg = this._ecfg || cfg.errorControl || {};
     const p = this._protocol;
     if (ecfg.enabled === false || !p || typeof p.setBitLink !== 'function') {
       this.emit('connected', { ...info, errorControl: 'NONE', compression: null });

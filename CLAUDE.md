@@ -335,8 +335,9 @@ tools/sip/                    DEVELOPMENT ONLY: answer.js, SynthLink's modem ans
                               unattended: a fresh answer.js --once each, the modem on
                               its COM port driven through dial, /flood and /bye, its
                               AT#UD after, one zip per run. test-all.ps1 runs every
-                              protocol twice (plans/all-protocols.txt) and writes a
-                              pass table. Nothing shipped loads it
+                              protocol with V.8 and without (plans/all-protocols.txt;
+                              answer.js --v8 off) and writes a pass table. Nothing
+                              shipped loads it
 tools/                        build and asset tooling (see below)
 ```
 
@@ -501,8 +502,9 @@ The ones with traps worth knowing before you touch them:
   this script plays an ATA (PCMU/PCMA/telephone-event offer, a foreign payload
   type, a re-INVITE during the answer tone) and its modem (our originate
   ModemDSP); answer.js answers as its own process. Banner, echo, `/flood 1` whole
-  and in order, `/bye`, the captures. Args name protocols (default V22bis V34;
-  `auto` offers everything both sides and settles on V.90). A result from a REAL
+  and in order, `/bye`, the captures. Args name protocols (default V22bis V34 V32bis:nov8;
+  `auto` offers everything both sides and settles on V.90; `P:nov8`, as in the
+  default one, runs both ends without V.8, answer.js with `--v8 off`). A result from a REAL
   modem is the tool's captures: tools/sip/captures/<time>_<proto>/{rx,tx}.wav,
   call.log — rx is what the modem sent, exactly as the ATA carried it.
 - **`tools/bridge/bmbm.js` — BinModem against BinModem** through the same line
@@ -598,6 +600,19 @@ The ones with traps worth knowing before you touch them:
   after a whole CM octet (§8.2), and replaced by 200 ms without CM (§8) when the
   line loses it. And two JMs that differ only in the LAPM octet do not count as
   identical (it fell outside the compared bytes, behind three modulation octets).
+- **`v8-skip-check.js`** — a call with V.8 off (`enableV8: false`) and/or V.42 off,
+  as config/site.json's `webSkipV8Protocols` / `webSkipV42Protocols` make a browser
+  call. Both ends set it, as main.js and server.js do per call: the setting is not
+  negotiated. No V.8 signal from either end, the answerer opening on plain ANS (V.32
+  and V.32bis on their own tone), both ends up within a second, and V.34/V.90
+  keeping V.8 whatever the setting. Cold children, four at a time; `ONLY=`.
+- **`bm-nov8.js`** — the same no-V.8 calls against BinModem, both roles, V.42 on
+  and off. BinModem KEEPS its V.8 (bmpeer's V.21/V.22 peers always run it; V.32's
+  takes `--v8`), and must report "V.8: no negotiation": an automode modem meeting
+  an old one. V.32/V.32bis also run against bmpeer with no V.8. `wholeModem(role,
+  proto, { v8, v42 })` is how a `bm-*` harness sets the per-call switches. With
+  our V.42 off and BinModem calling, its ODP arrives as DC1s, the last possibly
+  cut at T400; the harness allows exactly that and nothing else ahead of the text.
 - **`v22-level-check.js`** — V.22 and V.22bis between two whole SynthLinks at
   −42 dBm0 each way, 1 dB inside §4.4's floor: both rates, both roles, LAPM, text
   exact; and nothing connects at −50. SynthLink is the far end because
@@ -882,8 +897,8 @@ zero state must yield `11 11 11 11 11 11 11 11 11 00 00 01 …`.
    gates).
 4. Wire it — **five** places: the class, `Handshake.js` (require + `PROTOCOLS` +
    V.8 wiring + `ready` branch), `server.js` `PROTOS` (miss this → silent V.21
-   fallback), `index.html` `<select>`, and **`MS_COMMANDS` in `public/main.js`**
-   (a menu entry with no row there makes `AT+MS=<yours>` answer `ERROR`; a row
+   fallback; lib/site.js's `WEB_PROTOCOLS`, the names its V.8/V.42 lists take, too), `index.html` `<select>`, and **`MS_COMMANDS` in `public/main.js`**
+   (automode 1 if it runs V.8, else 0; a menu entry with no row there makes `AT+MS=<yours>` answer `ERROR`; a row
    with no menu entry is worse — it resolves and blanks the `<select>`, so the
    two move together in both directions, including when one is REMOVED). **Prefer real V.8 to a `want<X>`
    bypass** — map the name in `V8.selectProtocol`, advertise its bit in

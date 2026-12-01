@@ -305,7 +305,9 @@ class AnswerPreface extends Preface {
     this._level(x);
     this.carrier.push(x, n);
     const tone = this._stands(this.carrier, TONE_STAND);
-    this._held = tone ? this._held + 1 : 0;
+    // Counted from our first AC symbol: without V.8 the call modem may send AA
+    // during our answer tone (§5.4.1), and a count already full cut AC to 144 T.
+    this._held = tone && this.lastK >= 0 ? this._held + 1 : 0;
     if (this.state !== 'done') this._peak = Math.max(this._peak, this.carrier.amp);
 
     if (this.state === 'CA' && n >= this._armAt) {

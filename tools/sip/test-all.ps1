@@ -4,11 +4,14 @@
 #   powershell -ExecutionPolicy Bypass -File tools\sip\test-all.ps1 -Port COM10
 #
 # Runs tools\sip\plans\all-protocols.txt through runtests.ps1: each protocol answer.js
-# answers with, twice, the Conexant forced to that one modulation. A call passes when
-# it connects, the typed line echoes, every /flood line arrives in order and exact,
-# and /bye hangs up. At the end it writes summary.txt into the run's folder, adds it
-# to the run's zip, and prints a table of protocol, calls passed, and the rate each
-# call came up at. Send the zip, as for any run.
+# answers with, the Conexant forced to that one modulation, both WITH V.8 (automode 1)
+# and WITHOUT it (automode 0, answer.js --v8 off), twice each; plus, once each, the
+# old automode-0 caller against answer.js with V.8 on (our V.25 probe chain). A call
+# passes when it connects, the typed line echoes, every /flood line arrives in order
+# and exact, and /bye hangs up. At the end it writes summary.txt into the run's
+# folder, adds it to the run's zip, and prints a table of protocol and way of
+# starting (V.8, no V.8, probe), calls passed, and the rate each call came up at.
+# Send the zip, as for any run.
 #
 # Run from the synthlink folder, synthmodem stopped. Windows PowerShell 5.1.
 
@@ -37,6 +40,11 @@ $rows = Import-Csv (Join-Path $runDir.FullName 'results.csv')
 $calls = @()
 foreach ($r in $rows) {
   $proto = ([regex]::Match($r.'answer options', '--proto (\S+)')).Groups[1].Value
+  # How the call started: neither end with V.8, both with it, or the modem without
+  # and answer.js with (its ANSam runs out, then the probe chain).
+  $mode = 'V.8'
+  if ($r.'answer options' -match '--v8 off' -or $proto -eq 'Bell103') { $mode = 'no V.8' }
+  elseif ($r.AT -match 'AT\+MS=[^,;]+,0') { $mode = 'probe' }
   $ok = ($r.connect -eq 'CONNECT') -and ($r.echo -eq 'ok') -and ($r.'flood ok' -eq 'ok') -and ($r.bye -eq 'ok')
   $rate = ''
   $nn = '{0:D2}' -f [int]$r.n
@@ -49,19 +57,19 @@ foreach ($r in $rows) {
     if ($d.Count) { $last = $d[$d.Count - 1]; $rate += " (tx $($last.Groups[1].Value) / rx $($last.Groups[2].Value))" }
     if ($text -match 'start-up failed at (\d+) baud') { $rate += ", fell back from $($Matches[1]) baud" }
   }
-  $calls += ,[pscustomobject]@{ n = [int]$r.n; proto = $proto; ok = $ok; result = $r.result; rate = $rate }
+  $calls += ,[pscustomobject]@{ n = [int]$r.n; proto = $proto; mode = $mode; key = "$proto $mode"; ok = $ok; result = $r.result; rate = $rate }
 }
 
 $out = @()
-$out += "SynthLink against the real modem, every protocol: run $($runDir.Name)"
+$out += "SynthLink against the real modem, every protocol, with and without V.8: run $($runDir.Name)"
 $out += ''
-$out += ('{0,-9} {1,-7} {2}' -f 'protocol', 'passed', 'each call')
+$out += ('{0,-16} {1,-7} {2}' -f 'protocol', 'passed', 'each call')
 $all = $true
-foreach ($g in ($calls | Group-Object proto)) {
+foreach ($g in ($calls | Group-Object key)) {
   $passed = @($g.Group | Where-Object { $_.ok }).Count
   if ($passed -ne $g.Count) { $all = $false }
   $each = ($g.Group | ForEach-Object { if ($_.ok) { "ok $($_.rate)" } else { "FAIL $($_.result) $($_.rate)" } }) -join ' | '
-  $out += ('{0,-9} {1,-7} {2}' -f $g.Name, "$passed of $($g.Count)", $each)
+  $out += ('{0,-16} {1,-7} {2}' -f $g.Name, "$passed of $($g.Count)", $each)
 }
 $out += ''
 $out += $(if ($all) { 'Every call passed: connect, echo, flood exact, hang-up.' } else { 'Not every call passed: see the FAIL lines, and results.csv.' })

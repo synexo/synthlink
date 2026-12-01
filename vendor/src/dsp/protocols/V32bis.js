@@ -721,7 +721,11 @@ const GATE_TIMEOUT = Math.round(6.0 * SR);
 // ── Audible startup (V.25 answer tone) ──────────────────────────────────────
 const ANS_TONE_FREQ    = 2100;
 const ANS_TONE_AMP     = TONE_AMP;           // −10 dBm0 (LineLevel.js)
-const ANS_TONE_SAMPLES = Math.round(1.0 * SR);
+// Sent only when no V.8 ran (setV8Complete drops it), so it is V.25's whole answer
+// sequence: at least 1.8 s of silence for the caller to come off-hook, then ANS for
+// 2.6 to 4 s. A caller that is still off-hooking misses a short tone at the start.
+const ANS_INITIAL_SILENCE = Math.round(1.8 * SR);
+const ANS_TONE_SAMPLES = Math.round(3.3 * SR);
 const ANS_SILENCE      = Math.round(0.075 * SR);  // V.25 §2.2's 75 ms after the tone
 const PREFACE_GAP      = Math.ceil(16 * SPS);       // §6.2: silent 16 T after the drop
 
@@ -856,7 +860,7 @@ class V32bis extends EventEmitter {
   _buildConnectScript(role) {
     if (role === 'answer') {
       return [
-        { kind: 'tone', gap: 0 },
+        { kind: 'tone', gap: ANS_INITIAL_SILENCE },
         { kind: 'preface', gap: ANS_SILENCE },
         { kind: 'startup', gap: PREFACE_GAP, rate: 'r1' },
         { kind: 'startup', gap: 0, gate: 'r2', rate: 'r3' },
@@ -912,6 +916,8 @@ class V32bis extends EventEmitter {
    * cursor, so it reports as TRN — the segment that is 1280 of its 1424 symbols.
    */
   describe() {
+    // Only without V.8: V.25's answer tone, ahead of §5.4's AC.
+    if (this.txState === 'active' && this.txMode === 'tone') return { phase: 1, signal: 'ANS' };
     if (this._preActive) return { phase: 2, signal: this._pre.signal };
     if (this.txSyms.length >= this._suHeadRemaining && this._suHeadRemaining > 0) {
       return { phase: 3, signal: 'TRN' };

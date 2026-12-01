@@ -95,6 +95,14 @@ RANDOM` draws a board from the directory. `AT+ER=1` and `AT+DR=1` have the modem
 report the error control and compression it negotiated before `CONNECT`, as V.250
 modems did (`+ER: LAPM`, `+DR: V44`); both are off until set, and stay set.
 
+Choosing a speed echoes the two commands a modem would be given for it, in V.250's
+form. `AT+MS=V22B,0,2400,2400` is the modulation; its second field, automode, is 1
+where the call negotiates through V.8 first and 0 where it starts straight on the
+protocol, as modems of that era did. `AT+ES=3,0,2` is V.42 error control on, and
+`AT+ES=1,0,1` is off. Which is which comes from the server (see Site settings).
+Typed, those same lines are accepted and `AT+ES?` reads the current one, but the
+typed line cannot yet change them: any other value answers `ERROR`.
+
 ### Fonts and 40-column mode
 
 The font button offers **Pixel** (an AST PremiumExec letterform), **Modern** (an
@@ -147,10 +155,10 @@ sent picks the protocol for you.
 **YMODEM-G** is offered and never withheld, with one caveat worth knowing: it
 removes the per-block acknowledgement, so it was built for modems with error
 correction. Over **Telnet** it is the fastest thing here and completely safe, and
-so it is over a carrier that runs **V.42** (V.22 and up; see Protocols). On V.21,
-Bell 103 or V.23 there is no error correction, and there it works until something
-jitters the audio, and then the whole transfer ends rather than retrying a block.
-Pick ZMODEM there if you want both speed and recovery.
+so it is over a carrier that runs **V.42**. As shipped that is V.34 and V.90 (see
+Protocols, and `webSkipV42Protocols`). On a call without error correction it
+works until something jitters the audio, and then the whole transfer ends rather
+than retrying a block. Pick ZMODEM there if you want both speed and recovery.
 
 ### Sync your favorites (optional)
 
@@ -296,6 +304,8 @@ board, which also removes manual host:port entry and `ATDT`.
 | `maxPerBoardConcurrent` | 10 | calls to one board, keyed on its resolved address |
 | `noDialTimeoutSeconds` / `carrierTimeoutSeconds` | 60 / 120 | close a socket that never dials, and a dial that never reaches carrier |
 | `splashFadeSeconds` | 5 | pre-roll splash fade, range 0..30 |
+| `webSkipV8Protocols` | Bell103, V21, V22, V22bis, V23 | browser calls on these start without V.8, on V.25's plain answer tone |
+| `webSkipV42Protocols` | those, V32, V32bis | browser calls on these run without V.42 error control and compression |
 | `directRequireListed` | true | telnet bypass dials only boards the directory offers |
 | `directMinIntervalSeconds` | 10 | one bypass dial server-wide per this long, as a silent delay |
 | `directMaxBitsPerSecond` | 128000 | bypass payload cap, both directions, silent |
@@ -303,7 +313,18 @@ board, which also removes manual host:port entry and `ATDT`.
 | `sysopUser`, `sysopPasswordHash` | — | the HTTP Basic credential; the hash comes from `node tools/sysoppass.js` |
 | `sysopRefreshSeconds` | 5 | how often the page re-polls |
 
-0 disables any of them.
+0 disables any of the numbers.
+
+The two protocol lists take the speed menu's names (`Bell103`, `V21`, `V22`,
+`V22bis`, `V23`, `V32`, `V32bis`, `V34`, `V90`; case is free). V34 and V90 cannot
+be in the V.8 list, because V.8 is the first phase of their start-up, and an
+unknown name stops the server starting. They apply to browser calls only. The
+page is served them, shows them as `AT+MS` and `AT+ES`, and names its choice in
+every dial, which the server follows. Nothing is removed from the modem: V.8 and
+V.42 still run on every protocol whenever a call asks for them. Without V.8 most
+start-ups take a little longer, because the answer tone plays its full length
+instead of being cut short by the caller's V.8 menu. That is what those modems
+sounded like.
 
 ### Google sync (optional)
 
@@ -431,10 +452,13 @@ The speed menu offers all of these except V.29, and V.34 as a single entry at
 33600. Both are implemented and tested; only the menu is shorter.
 
 Both ends must use the same protocol: the client sends its choice in the dial
-message and the server matches it. Everything except V.29 negotiates through a
-real **V.8** exchange (ANSam → CM → JM → CJ) before training; V.29 keeps its own
-audible Hayes-style connect script. Bypass sends `link:'direct'` and constructs no
-modem on either side.
+message and the server matches it. Every protocol V.8 has a bit for can negotiate
+through a real **V.8** exchange (ANSam → CM → JM → CJ) before training, or start
+without it on V.25's plain answer tone, as the site's `webSkipV8Protocols` says.
+The shipped settings start V.21, V.22, V.22bis and V.23 without it, and V.32 and
+up with it. V.34 and V.90 always run V.8. Bell 103 has no V.8 bit and never runs
+it, and V.29 keeps its own audible Hayes-style connect script. Bypass sends
+`link:'direct'` and constructs no modem on either side.
 
 **V.90 is the odd one, deliberately.** The server acts as the *digital* modem and
 puts µ-law PCM codewords straight onto the wire while the browser acts as the
@@ -447,7 +471,9 @@ project. The modem behaves as it would on a real phone line whatever it is talki
 to and however the audio travels: nothing in it is tuned for the WebSocket.
 
 **Error correction and compression.** V.22, V.22bis, V.32, V.32bis, V.34 and V.90
-run **V.42** (LAPM) once the carrier is up, as a real modem of the period did:
+can run **V.42** (LAPM) once the carrier is up, as a real modem of the period did.
+The site's `webSkipV42Protocols` decides which do, and as shipped V.34 and V.90
+do while V.22 to V.32bis do not. Where it runs, it is
 the detection phase, an XID exchange, then error-corrected frames with **V.44**
 compression where both ends offer it, else **V.42bis**. Text crosses many times
 faster than the line rate — a repetitive screen that takes 25 s at V.22's 1200

@@ -55,9 +55,15 @@ function extract(name) {
 
 // AT_NOOP_TOKENS and speedFromMSFields are pulled in because parseATCommand
 // closes over them, not to be asserted against.
-const NAMES = ['MS_COMMANDS', 'AT_NOOP_TOKENS', 'speedFromMSFields', 'parseATCommand', 'connectReports'];
-const { MS_COMMANDS, parseATCommand, connectReports } =
+const NAMES = ['MS_COMMANDS', 'V8_REQUIRED', 'msCommandsFor', 'ES_V42', 'ES_NO_V42', 'esFieldsFor',
+               'AT_NOOP_TOKENS', 'speedFromMSFields', 'parseATCommand', 'connectReports'];
+const { MS_COMMANDS, msCommandsFor, esFieldsFor, parseATCommand, connectReports } =
   new Function([...NAMES.map(extract), `return { ${NAMES.join(', ')} };`].join('\n'))();
+
+// The lists a site ships with: the page is served them, and the table the typed
+// line resolves against is built from them.
+const SHIPPED = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'config', 'site.json.example'), 'utf8'));
+const TABLE = msCommandsFor(SHIPPED.webSkipV8Protocols);
 
 let pass = 0, fail = 0;
 function eq(actual, expected, what) {
@@ -66,7 +72,7 @@ function eq(actual, expected, what) {
   fail++;
   console.log(`  FAIL ${what}\n       expected ${e}\n       actual   ${a}`);
 }
-const P = (line) => parseATCommand(line, MS_COMMANDS);
+const P = (line) => parseATCommand(line, TABLE);
 const err   = (line) => eq(P(line).k, 'error', `ERROR: ${JSON.stringify(line)}`);
 const dial  = (line, h, p) => eq(P(line), { k: 'dial', host: h, port: p },
                                  `${line} → ${h}:${p}`);
@@ -86,11 +92,39 @@ err('ATM1 ATQ0');     // one AT per line
 // ── +MS: only exact strings and comma-boundary prefixes are honoured ────────
 // Not a prefix of anything: automode on, a rate we don't offer, a rate belonging
 // to another family, a modulation we don't implement.
-err('AT+MS=V32,1');
 err('AT+MS=V32,0,4800');
 err('AT+MS=V32,0,9600,14400');
 err('AT+MS=V34,0,33600,28800');
 err('AT+MS=V34,0,14400,14400');
+err('AT+MS=V32,1,4800');
+err('AT+MS=V32,1,9600,14400');
+err('AT+MS=V34,1,33600,28800');
+err('AT+MS=V34,1,14400,14400');
+
+// Automode is V.8: 1 where the call negotiates through it, 0 where it starts
+// without. Only what this site runs resolves.
+const speed = (line, want) => eq(P(line), { k: 'speed', speed: want }, `${line} → ${want}`);
+speed('AT+MS=V22B,0,2400,2400', 'V22bis');      // shipped: V.22bis starts without V.8
+speed('AT+MS=V21,0', 'V21');
+speed('AT+MS=V32,1,9600,9600', 'V32');          // shipped: V.32 negotiates through V.8
+speed('AT+MS=V34', 'V34');
+speed('AT+MS=V90,1,33600,33600,56000,56000', 'V90');
+speed('AT+MS=V23C,0,75,75,1200,1200', 'V23');
+speed('AT+MS=B103,0,300,300', 'Bell103');
+err('AT+MS=V22B,1');
+err('AT+MS=V32,0');
+err('AT+MS=V90,0');                             // V.90's start-up begins with V.8
+err('AT+MS=V90,1,33600,56000');                 // tx pair, not up/down
+err('AT+MS=B103,1');                            // V.8 has no bit for Bell 103
+// With no list at all, every protocol that has V.8 negotiates through it.
+const all = msCommandsFor([]);
+eq(parseATCommand('AT+MS=V22B,1', all), { k: 'speed', speed: 'V22bis' }, 'no list: V.22bis with V.8');
+eq(parseATCommand('AT+MS=B103,1', all).k, 'error', 'no list: Bell 103 still has no V.8');
+// A list can never take V.8 from V.34 or V.90.
+const forced = msCommandsFor(['V34', 'V90', 'V22']);
+eq([forced.V34, forced.V90, forced.V22], ['AT+MS=V34,1,33600,33600', 'AT+MS=V90,1,33600,33600,56000,56000', 'AT+MS=V22,0,1200,1200'],
+   'V.34 and V.90 keep automode 1 whatever the list says');
+eq(Object.keys(TABLE), Object.keys(MS_COMMANDS), 'the site table names exactly the menu');
 err('AT+MS=V22BIS');            // the menu's word, not the +MS token
 err('AT+MS=V92');
 err('AT+MS=');
@@ -168,6 +202,18 @@ eq(P('AT+DR=?'), { k: 'report', set: [], queries: ['+DR: (0,1)'] }, 'AT+DR=? lis
 err('AT+ER=2');
 err('AT+ER');
 err('AT+DR=1;+MS=V34');
+
+// ── AT+ES (V.250 6.5.1) ─────────────────────────────────────────────────────
+eq(P('AT+ES=1,0,1'), { k: 'es', fields: ['1', '0', '1'] }, 'AT+ES=1,0,1 parses');
+eq(P('at+es = 3 , 0 , 2'), { k: 'es', fields: ['3', '0', '2'] }, 'spaces and casing are free');
+eq(P('AT+ES?'), { k: 'es', read: true }, 'AT+ES? reads');
+err('AT+ES='); err('AT+ES=1,0,1,0'); err('AT+ES=x'); err('AT+ES=10'); err('AT+ES');
+// What each protocol runs, from the shipped list.
+eq(esFieldsFor('V22bis', SHIPPED.webSkipV42Protocols), '1,0,1', 'shipped: V.22bis without V.42');
+eq(esFieldsFor('V32bis', SHIPPED.webSkipV42Protocols), '1,0,1', 'shipped: V.32bis without V.42');
+eq(esFieldsFor('V34', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.34 with V.42');
+eq(esFieldsFor('V90', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.90 with V.42');
+eq(esFieldsFor('V22bis', []), '3,0,2', 'no list: V.22bis with V.42');
 
 // What the reports say, before CONNECT, as a modem sends result codes.
 eq(connectReports({ errorControl: 'LAPM', compression: 'V.44' }, true, true), '\r\n+ER: LAPM\r\n\r\n+DR: V44\r\n', 'LAPM with V.44 reports both');

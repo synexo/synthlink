@@ -344,7 +344,7 @@ function call(o) {
  * wall-clock timer, which a lockstep peer cannot follow. `protocol` is set as a
  * dial sets it: one protocol, advertised alone in V.8.
  */
-function wholeModem(role, protocol) {
+function wholeModem(role, protocol, opts = {}) {
   const path = require('path');
   const ROOT = path.join(__dirname, '..', '..');
   // What the server and the browser bundle load — the shipped settings, the
@@ -352,6 +352,10 @@ function wholeModem(role, protocol) {
   const config = require(path.join(ROOT, 'vendor', 'synthlink-config'));
   config.modem.native.protocolPreference = [protocol];
   config.modem.native.v8ModulationModes = [protocol];
+  // A web call's per-protocol switches (config/site.json); both on unless asked,
+  // and set on every call because the config outlives it.
+  config.modem.native.enableV8 = opts.v8 !== false;
+  config.modem.native.errorControl = { ...config.modem.native.errorControl, enabled: opts.v42 !== false };
   const { ModemDSP } = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'ModemDSP'));
   const md = new ModemDSP(role);
   const { EventEmitter } = require('events');
