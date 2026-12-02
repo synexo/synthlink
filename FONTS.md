@@ -991,3 +991,112 @@ next byte to a screen code and so draws ESC+'A' as '!'. That is CTerm's behaviou
 kept by choice; a real Atari shows the byte's own glyph. `palette: 'atari'` is
 CTerm's two blues, index 0 the screen and every other the ink.
 `tools/datasource/nebbs-atascii.bin` is the fixture; `atasciitest` §7 decodes it.
+
+---
+
+## 12. Traps — the terminal, the dialects and the fonts
+
+Moved here from HANDOFF.md's watch-outs (2026-12-01). Each cost a round to find;
+§11.4 holds the ones found while adding board fonts.
+
+- **A new emulation's state belongs in `resetEmulation()`**: its reset in the
+  first group, its start state in the second. The terminal is reset AFTER the
+  dialects, whose resets write into it — `petscii.reset()` alone leaves fg 15
+  for the next ANSI board.
+- **The standard Aa cycle is not a live change; it keeps a board's state only
+  because every cycle font is ANSI.** Put a non-ANSI font in the cycle and
+  pressing it mid-call takes `applyFont()`'s non-live path.
+- **ATASCII's high half is GLYPHS.** Do not "simplify" 0x80-0xFF to an
+  attribute swap: ESC mode's attribute 1 draws the same colours as 7, so the
+  inversion can only live in the font. Copy goes through `textOf()`.
+- **A named key's sequence is TEXT and goes through the encoder.** ATASCII's
+  table says Enter is `\r` and Tab `\t`; written as `\x9B` and `\x7F` they left
+  as `?` and 254, which only `uitest` could see.
+- **`atascii.reset()` leaves the Terminal alone; `enter()` sets it.** Reset runs
+  at every hang-up, beside `petscii.reset()`, which owns the colour there.
+- **`termEcho()` turns CR/LF into EOL under ATASCII**, where both are glyphs.
+- **A board font is applied at CARRIER, but its width is sent at DIAL.**
+  `windowSize()` reads the pending pick while `altFontApplied` is false. Moving
+  the switch back to `connect()` redraws the dial through the board's charset;
+  dropping the pending read tells the board the user's width.
+- **`petscii80`'s palette is IBM attribute order, not VGA's ANSI order.**
+  `COLOUR_C80` indexes blue 1, red 4. Pointing it at `VGA_PALETTE` swaps them and
+  still looks plausible.
+- **A listed board is a board-font call even when its font is already on
+  screen.** That is what gives it the picker; do not restore the
+  `f === activeFont` early return.
+- **A board font must survive a mobile-breakpoint crossing.** `isMobile()` is
+  `max-width: 640px`, so a rotation OR a narrowed desktop window crosses it, and
+  the resize handler used to `applyFont()` over the override. That takes the
+  board's encoding, column count AND emulation with the typeface: the parser
+  changes under a live stream and every cell on screen holds bytes the new atlas
+  cannot draw. `applyFontAcrossBreakpoint()` updates the user's font underneath
+  instead. It was a bug for Topaz too and invisible there, because losing Topaz
+  only changes the table.
+- **A derive harness's TRUTH GRID carries the file's cell aspect and is not a
+  constant.** `petscii-derive`'s 80x96 reference survived the move to 4/3 for one
+  run — 80 x 4/3 is 106.67 — so it rasterized the face into the wrong box and
+  every candidate misread ~6.4%. That flatness is the tell: a wrong truth cannot
+  single out a grid, so a column with no winner is a bad reference and not a bad
+  font. 96x128 is the 4/3 reference.
+- **PETSCII's aspect and Topaz's no longer come from the same derivation**, and
+  that is deliberate. Topaz's 2.4 is the fills-a-4:3-display route; PETSCII's 4/3
+  is the NTSC pixel. Do not "restore consistency" by moving one to the other —
+  they are different machines, and PAL is a third answer for the C64 alone.
+- **`0x7F` is a PRINTABLE character in PETSCII.** CTerm marks only `0x00-0x1F`
+  and `0x80-0x9F` as control. So the ANSI path's Backspace echoes as a filled
+  corner; PETSCII's own destructive backspace is `0x14`.
+- **`0x60-0x7F` and `0xE0-0xFE` are ECHOES** of `0xC0-0xDF` and `0xA0-0xBE`
+  (`0xFF` of `0xDE`); the canonical set is `0x20-0x5F`, `0xA0-0xBF`, `0xC0-0xDF`.
+  `canonicalByte()` folds them at draw time. The echo range is on the wire — 11
+  bytes in one session — so this is traffic, not theory.
+- **`_fgSheet()` must size from the ATLAS, not from 256 cells.** It cost a
+  debugging round: the atlas was correct and both pages populated, and the
+  terminal still drew backgrounds with no glyphs, because every page-1 cell fell
+  outside a tinted sheet half the width it should have been.
+- **PETSCII's two pages are not interchangeable** — `0x62` is a graphic unshifted
+  and a letter shifted, so one descriptor edge-extends letters into neighbours.
+- **`public/fonts/petscii.js` is GENERATED** by `tools/mkpetscii.py` from BESCII's
+  own two releases. Do not hand-edit. Its private-use entries tie the table to
+  BESCII: a different PETSCII face needs its own regenerated table.
+- **Do not use `cbmcodecs2` in anything that ships** — GPL-2.0-only, the same
+  incompatibility linmodem has. Fine as a hand cross-check. PROVENANCE.md §1.1.
+- **`termEcho()` renders our own text through the PETSCII parser**, so `NO
+  CARRIER` draws lowercase on a PETSCII board. Cosmetic, unfixed, known.
+  `scanURLs()` likewise decodes every cell through CP437 whatever the font —
+  pre-existing, equally wrong for Topaz.
+- **`config/altfonts.txt` ships with NO live entry.** aBSiNTHE is what the
+  feature was built for and its address is not in this repo — put the real
+  `host:port` on the line the file already holds and it goes live on the next
+  request. Until then the map is empty and every board keeps the user's font,
+  which is exactly the behaviour that predates the feature.
+- **`cellW` cannot exceed 32.** `glyphRowBits` packs `stride * 8` bits with
+  32-bit shifts, so a wider font silently loses its top byte and the classifier
+  reads garbage for the left columns. Nothing throws. Largest shipping is 27.
+- **A charset belongs to a FONT.** Adding a per-board charset field would put
+  the answer in two places; a registry entry already carries the face, the
+  encoding and the column count, which is why `altfonts.txt` names one id and
+  says nothing else. SyncTERM resolves it the same way.
+- **A glyph artifact that only one browser shows will not reproduce in a
+  harness.** Chromium headless rasterizes canvas in software, which clamps
+  `drawImage` to its source rect and rasterizes these faces to a clean 0-or-255;
+  both Chrome glyph bugs (DEVLOG_HISTORICAL.md, "Chrome glyph rendering") were invisible to it and to `getImageData`, and
+  were pinned down by measuring the user's screenshots instead. Reason from which
+  glyphs are affected — the answer both times was a property they shared, not a
+  property of the browser.
+- **`hidden` is load-bearing, and the default is an outline font.** `vga8x16` is
+  `FALLBACK_FONT_ID` (an outline font cannot be its own fallback); `vga9x14hr`
+  is the 40-column reference arm, the only 9-wide bitmap exercising the 2-byte
+  stride, and `boxjointest`'s positive control. A hidden entry stays if it has a
+  **stated job**. Expect first paint to draw backgrounds only until the font
+  file lands.
+- **Never hand `layout()` a height you derived from the width.** It does the
+  aspect arithmetic itself, so a pre-fitted, floored height comes back as a
+  height constraint and silently narrows the terminal. That is a width bug whose
+  cause is a rounding on the other axis, and it shipped.
+- **Line continuation is RECORDED, not inferred.** `Terminal._wrapped[]` is set
+  when `putChar` runs off the right margin. Anything that moves rows must move
+  the flags; anything that erases a row's tail must clear them. Do not
+  reintroduce the "a full-width row is a continuation" heuristic — it cannot see
+  a wrap landing in a run of spaces, which in a BBS is most of them. And a
+  **wrapped row is never trimmed**.

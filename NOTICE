@@ -28,8 +28,9 @@ They are distributed here under GPL-3.0-or-later, as permitted by LGPL-2.1
 section 3. The original works remain LGPL-2.1 upstream.
 
 
-BinModem — V.32bis trellis, echo canceller, V.34 equaliser solve, V.32 retrain,
-V.42 error control and V.42bis/V.44 compression, V.90 impairment learning
+BinModem — V.32bis trellis, echo canceller, V.34 equaliser solve, pre-emphasis
+and encoder options, V.32 retrain, V.42 error control and V.42bis/V.44
+compression, V.90 impairment learning
 -----------------------------------------------------------------------------
 
 Copyright the BinModem authors
@@ -56,7 +57,17 @@ License version 3 or later.
   vendor/src/dsp/protocols/V34.js      the receive equaliser's least-squares solve on
                                        PP, the raw S-to-S̄ detector and the solved
                                        equaliser's reuse, from
-                                       crates/datapump/src/v34/receiver.rs
+                                       crates/datapump/src/v34/receiver.rs; and the
+                                       transmit pre-emphasis (emphasisDb,
+                                       emphasisFilter), from
+                                       crates/datapump/src/v34/qam.rs
+  vendor/src/dsp/protocols/V34Mapper.js  what a far end's MP may select for this
+                                       transmitter: the 16-, 32- and 64-state
+                                       trellis codes (TRELLIS_CODES), the exact
+                                       energies Θ divides by and Table 11 as the
+                                       encoder runs it, from
+                                       crates/datapump/src/v34/trellis.rs and
+                                       data.rs
   vendor/src/dsp/EchoCanceller.js      the echo canceller's structure and
                                        constants, from crates/dsp/src/echo.rs
                                        (EchoCanceller, EchoFinder) and

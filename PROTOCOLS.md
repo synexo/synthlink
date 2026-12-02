@@ -1,44 +1,47 @@
 # SynthLink — Protocol Implementations
 
 Exact scope of every modulation SynthLink implements: what is genuine ITU/Bell,
-what is simplified, the handshake, and what each would need to interwork with a
-**real modem**.
+what is simplified, the handshake, and how each stands against BinModem and a
+**real modem**. Each section ends with the traps found the hard way in that
+protocol. Appendix A is the method for reading a Recommendation's tables and
+figures.
 
 Source files: `vendor/src/dsp/protocols/*.js`. Registry + handshake wiring:
 `vendor/src/dsp/Handshake.js`. Top-level pump: `vendor/src/dsp/ModemDSP.js`.
 
 ---
 
-## 0. Transport assumptions (why "genuine minimal" is valid here)
+## 0. Transport, and what the modem assumes of it
 
-Every protocol below runs over the SynthLink transport, **not** a phone line:
+SynthLink's modems run over three kinds of path, and nothing in them knows which
+(CLAUDE.md rule 8):
 
-- **Lossless.** Modulated Int16 PCM @ 8 kHz over a WebSocket. No additive noise,
-  no fading, no non-linear distortion (only Int16 quantisation).
-- **A 4-wire equivalent.** The two WebSocket directions are independent; none of
-  a modem's own transmit leaks into its receive. **This removes the need for an
-  echo canceller** — the single hardest component of full-duplex V.32/V.32bis.
-- **Shared, drift-free clock.** Both ends sample at a nominal 8 kHz with zero
-  relative drift, so a receiver that acquires symbol timing once can free-run.
+- **The browser path.** Int16 PCM at 8 kHz over a WebSocket, each direction
+  independent: a 4-wire equivalent with no noise, no echo and one clock. A
+  **simulated call** (high-traffic mode, HANDOFF.md) runs both ends in the browser
+  and payload crosses the socket as bytes; the same classes, handshake and rates,
+  on a path cleaner still, with the server's pacer at the figure in §10.
+- **2-wire mode** (below): the same path with each end's own echo and the line's
+  loss added at ModemDSP's edge.
+- **A real telephone call.** `tools/sip/answer.js` (development only) answers a
+  SIP call from an ATA with ModemDSP as server.js runs it, clocked by the gateway
+  (`start({ txClock: 'external' })` + `clockTx`). The far modem has its own
+  crystal, the ATA its own jitter buffer and gains, and the round trip is 100 to
+  200 ms. Every protocol in the menu has connected that way (§0.1).
 
-A fourth fact matters only for V.90: the transport is not merely *like* a clean
-line, it **is a PCM-sample channel**. That is the medium V.90's downstream was
-designed to exploit, so V.90 maps onto it directly rather than by analogy, and
-needs no carrier, pulse shaping, matched filter or timing recovery at all.
+The modems were first written "genuine minimal" for the browser path: real
+modulation, coding, scrambling and handshakes, but no equaliser, timing
+tracking, echo canceller or Viterbi decoder, which a flat, lossless, drift-free,
+echo-free channel does not need. That is no longer their shape. V.32, V.32bis and
+V.34 have adaptive equalisers, timing and carrier tracking, Viterbi decoding and an
+echo canceller on every call; V.90's analogue modem learns the digital route; every
+receive gate is at the Recommendations' levels (§1). Where a section below still
+says "genuine minimal" it names what remains simplified for that protocol.
 
-**A simulated call has no server modem at all** (HANDOFF.md, high-traffic mode):
-the browser runs both ends of the pair locally and payload crosses the socket as
-bytes. Nothing in this document changes for it — the same classes, the same
-handshake, the same rates — but the transport under that pair is memory rather
-than a WebSocket, so it is even more of the clean channel §0 assumes, and the
-rate a caller sees is the server's pacer set to the figure in §10.
-
-These facts are what let the newer receivers be **"genuine minimal"**: real
-modulation, encoding, scrambler and a real-enough training handshake, but
-**without** an adaptive equalizer, continuous timing tracking, echo canceller or
-Viterbi decoder. On a real line all four come back (§11). Several now have: V.34 has
-an equalizer and Viterbi; V.32, V.32bis and V.34 track timing and carrier; and those
-three carry an echo canceller, running on every call as a real modem's does.
+V.90 is the one protocol for which the transport is not merely like a clean line:
+the path **is** a PCM-sample channel, which is the medium V.90's downstream was
+designed for, so it maps onto it directly, with no carrier, pulse shaping, matched
+filter or timing recovery downstream.
 
 **The echo canceller** (`vendor/src/dsp/EchoCanceller.js`, ported from BinModem's
 `dsp/src/echo.rs`) is NLMS on the passband samples, driven by the modem's own
@@ -72,7 +75,8 @@ echo of a periodic signal (V.34's PP) correlates again a period later.
 - **2-wire mode** (`config.modem.native.twoWire`, off by default;
   `vendor/src/dsp/TwoWire.js`) is the line and nothing else: each end hears its
   own echo, as a real local loop returns it (near −12 dB at 1 ms, far −24 dB at
-  20 ms), and the far end 10 dB down. ModemDSP applies it at the modem's edge,
+  20 ms), and the far end 10 dB down (TwoWire's `nearLossDb`, `nearDelayMs`,
+  `farLossDb`, `farDelayMs`, `lineLossDb`). ModemDSP applies it at the modem's edge,
   outside Handshake, in real time (its own hold, as a line has one clock), so the
   echo is physical and lands at its delays only if the modem's frame is right.
   The modems do not know it is there. Over the real-time pump, with dsptest2's jitter (`twowire-check`): V.32,
@@ -110,6 +114,71 @@ cannot stretch or shrink it (`CONTEND=1 bundle-smoke`). The settings that once
 skipped it (`skipCdVerification`), shortened it (`cdStableMs=120`) and dropped
 V.22's anti-AA test (`v22MagOnlyDetect`) still exist for other consumers and are
 not set.
+
+### Traps
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **The echo canceller pairs transmit sample n with receive sample n.** The bridge's
+  lockstep line gives that. ModemDSP's real-time pump does not: its clocks drift
+  ±48 T, and there the canceller can take the far end's TRN (the SAME scrambled
+  sequence as ours, from the zero state) for an echo, keep it, and subtract it all
+  call. (Since paired, on every call, by ClockPair.js; the canceller now runs on
+  every call too.) Fix the pairing before any
+  shipping 2-wire mode.
+- **Match levels before blaming a 2-wire receiver.** BinModem drives near full
+  scale, about 11 dB above us. Use `bmLevelDb: -13` (CLAUDE.md; it read −11 when this was written), or its own echo buries our
+  signal in its receiver and it retrains, which our receivers see as an error burst
+  (no §7 retrain here, when this was written; V.32/V.32bis retrain now, §5).
+
+---
+
+## 0.1 Real-modem verification
+
+The owner's setup: a Conexant V.92 USB modem → Linksys SPA2102 ATA (G.711 µ-law,
+echo cancelling off, fax re-INVITE on, FXS gains −3/−3 dB) → SIP →
+`tools/sip/answer.js`, SynthLink answering. `tools/sip/runtests.ps1` drives the
+modem over its COM port (the protocol forced by `AT+MS` after `AT&F`, then dial,
+echo, `/flood`, `/bye`, and `AT#UD` after); `test-all.ps1` runs
+`plans/all-protocols.txt` and writes a pass table. Every call leaves rx/tx G.711
+WAVs and call.log under `tools/sip/captures/`, and `replay.js` replays a capture
+through the modem exactly. `sip-loop-check` proves the tool without hardware.
+
+**Run 2026-12-01_16-09-27: every call passed** (connect, echo, flood exact, hang-up).
+
+| Protocol | With V.8 | Without V.8 | Automode-0 probe | Came up at |
+|---|---|---|---|---|
+| V.21 | 2/2 | 2/2 | 1/1 | 300 |
+| Bell 103 | — (no V.8 bit) | 2/2 | — | 300 |
+| V.22 | 2/2 | 2/2 | 1/1 (as V.22bis 1200) | 1200, LAPM / V.44 |
+| V.22bis | 2/2 | 2/2 | 1/1 | 2400, LAPM / V.44 |
+| V.23 | 2/2 | 2/2 | — | 1200/75 |
+| V.32 | 2/2 | 2/2 | — | 9600, LAPM / V.44 |
+| V.32bis | 2/2 | 2/2 | — | 14 400, LAPM / V.44 |
+| V.34 | 2/2 | — (V.8 is its Phase 1) | — | 31 200 (tx 33 600 / rx 31 200), LAPM / V.44 |
+| V.90 | 2/2 | — | — | 49 333 down, LAPM / V.44 |
+
+"Without V.8" is both ends told (`answer.js --v8 off`). An answerer that does not
+know, meeting a V.32, V.32bis or V.23 caller that sends no CM, has no path yet: the
+V.25 probe chain tries V.22bis, V.21 and Bell 103 only (HANDOFF.md).
+
+**What the real modem needed that BinModem had not shown**, each in its section:
+V.8's V.90 availability tag and CM parsing (§9); V.34 Phase 2's INFO receiver
+against a far end that shapes its DPSK; Bell 103's carrier detect taking a 212A
+attempt for carrier (§2); V.32/V.32bis start-up TRN at 8192T (§5); V.34's Phase 3
+and 4 TRN at 2 s, MP Type 1, the far end's encoder selections, its pre-emphasis,
+every rate in the MP with asymmetric rates, and a symbol-rate fallback (§7); V.90's
+upstream echo cancelled, a Phase 3 squelch relative to the burst, and MP/MP′'s cap
+at 8 s (§8); and bounded work per block, because a host stall grows the ATA's
+jitter buffer and puts gaps into the far modem's training (`block-budget-check`,
+CLAUDE.md).
+
+**Known limit: V.34 at 3429 is delay-sensitive against this modem.** It receives us
+at 33 600 with a 113 ms round trip and at 4800 from about 133 ms; the fallback to
+3200 (31 200) catches it. d-modem at 186 ms is received at 21 600, so ours is the
+more sensitive signal, for a reason not found. Hence answer.js's default sender:
+the modem's own thread, 20 ms packets, no lead (`--tx-lead 0`); `--tx-lead N` puts
+the socket on a worker thread and costs N ms of round trip.
 
 ---
 
@@ -155,6 +224,83 @@ not set.
   Each was a fixed level set at our own and failed after 20 dB of loss; `bm-whole`
   holds them against BinModem at a modem's level. Our reach is now past
   BinModem's own: it does not connect to itself where ours fails toward it.
+
+### Traps (shared by the receivers)
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **A ppm offset is a stress test for everything, not only the tracking loops.**
+  The V.32 sweep (`call({ ppm })`) also surfaced a reversal detector whose
+  "tone held" gate the reversal itself could reset (V32Preface.js now latches
+  it), and a rate framer that let one corrupt group at a burst's end replace the
+  agreed rates (`RateFramer` now needs two identical groups, locked as well as
+  hunting). Neither is a drift effect. Both depend on sub-sample alignment, which
+  a resampler moves. When something fails only at one ppm, look for alignment
+  luck first.
+- **A signal test must survive a linear line.** S is two tones; any tilt weights
+  them unequally, so "constant modulus" rejects it. Test what a line keeps: its
+  period, and the shape of its spectrum (a mean beside a half-difference).
+- **Equaliser targets are IDEAL points**, A turned by quarter turns, never the
+  other S state as received: on a dispersive line it is not A turned, and an
+  equaliser aimed at it learns the line instead of undoing it. V.34 learnt this
+  first (`_eqTarget`).
+- **Ask whether the LINE is fair before tuning a receiver.** `tools/bridge/bmbm.js`
+  puts BinModem against itself through the same line model. On the dispersive
+  line it crossed at 33 600 while ours did not connect, which pointed at its
+  least-squares solve rather than at more loop tuning.
+- **After any change to the equaliser's output domain, restart whatever averages
+  it.** The PP solve moves the output to the transmitted level; the timing loop's
+  power average then read 1600 times low and kicked the instant about.
+- **Tracking loops and an equaliser in training can fight.** On V.34 with
+  distortion, either loop alone stopped the equaliser converging. Do not fix it by
+  holding the loops: the far clock turns while they wait (that broke ±100 ppm).
+- **A tone detector needs a TONE bar, not a level bar.** White noise through
+  V32Preface's 400 Hz moving average reads 0.55 of the line's mean |x|. Anything at
+  0.3 passes noise for a tone. TONE_STAND is 0.8.
+- **The bridge line model is BinModem's test line.** `lossDb`, `noiseDb`, `echo`,
+  `ppm`; `bridge-line-check` verifies it. Noise is absolute, as on a telephone
+  line, so a lossy line is also a noisier one.
+- **The bridge resampler's lookahead is primed for the call's drift.** One output
+  per input means a ratio above 1 reads ahead of the newest sample. It is primed
+  with H + two minutes of drift, so a +ppm call starts about 12 ms later than a
+  0 ppm one. MT/NT grow by about 29 T accordingly.
+- **Audio plays in the order it was generated, or a modulator's phase steps.**
+  A protocol's training burst is generated into `Handshake`'s queue at selection.
+  Anything that pulls LIVE audio from that protocol before the queue is drained
+  (the ANS_SEND mid-block fill used to) plays samples made after the burst ahead
+  of it. For Bell 103 answer that was a 180° mark reversal at each end of the
+  burst, and BinModem framed it as a 0xFF. Fill from `_drainQueueOrGenerate`.
+- **A round-trip test cannot see a wrong CONSTANT either, and that is now four
+  instances.** V.34's 3429 symbol rate and 1959 carrier round-tripped perfectly for
+  as long as they existed because both ends read the same `RF` entry — exactly as
+  V.32bis Figure 2-1, V.34 Figure 5 and V.32's Tables 1 and 3 did. **Any value the
+  Recommendation states as a formula must be carried as the formula.** §5.2 and
+  §5.3 give a/c and d/e and say the tables print rounded values; the printed
+  integer is a table KEY here and never the quantity.
+- **A round-trip test cannot see a wrong constellation or a wrong coding table.**
+  Three times now: V.32bis Figure 2-1, V.34 Figure 5, and V.32's data path against
+  Tables 1 and 3. Each round-tripped perfectly for years because the receiver
+  inverted whatever the transmitter did. Only the printed table can fail it, which
+  is what `v32-map-check`, `v34-map-check` and `v32-startup-check` are for — and
+  why `v32-map-check` says in its own header that it is deliberately NOT a
+  round-trip test. Anything transcribed from here on gets the same treatment.
+- **A parameter sequence sent ONCE is the one the descrambler eats.** TRN and TRN2d
+  are not differentially encoded, so a receiver's self-synchronising descrambler
+  spends its first 23 bits recovering after them; the first MP, MP′ or CP after one
+  is corrupt however exact the transmitter was. That is why §10.1.3.3 makes J "a
+  whole number of repetitions" and why the floor here is two. It cost a debugging
+  round: a lone MP′ never parsed and looked like a mis-transcribed table.
+- **A sequence hunt must CRC in place and carry a forward cursor.** TRN2d descrambles
+  to constant ones, so every position in it opens a valid-looking 17-one frame sync;
+  a hunt that slices and parses each candidate runs a full CRC per bit of a
+  2040-symbol signal, per frame. That was 2.4 s of CPU in one 500 ms bin. `BitFrame`'s
+  `findSequence` + `crcOf` are the shared answer — the cheap reject is the start bit 0
+  that every one of these tables puts immediately after the sync.
+- **A cursor into a bit ring must subtract `p3.trimmed`.** The ring is spliced from
+  the front by its cap and by every consumer that takes a sequence out of it, so an
+  absolute cursor goes stale. `trimmed` only ever goes UP — a full clear adds the
+  discarded length rather than resetting to zero. Getting this wrong made V.34 miss
+  its peer's MP and cost 25 extra blocks to connect, which is how it was caught.
 
 ---
 
@@ -245,6 +391,22 @@ error or a wrong baud — none of which a loopback can see, because both ends re
 the same constant. With mark and space swapped the loopback still connects and
 still passes data. → PROVENANCE.md for where the file came from.
 
+### Traps
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **Bell 103's two ends are paced by the SAME constants, and that is why they
+  arrive together.** It is a count rather than a signal, deliberately: Bell 103
+  has no negotiation to gate on; circuit 109 (500 ms of far carrier, counted in
+  received samples) holds the link after it. Change one side's constant and
+  the caller types into a link the answerer has not finished bringing up.
+- **A Bell 103 bypass must take V.29's shape, not the forced-protocol path.** The
+  forced path prepends V.25 initial silence and a plain ANS on the answer side
+  only: measured 0.70 s for the caller against 6.83 s for the answerer.
+- **`bell103capturetest` is the only thing here that can fail on a wrong FSK
+  constant.** With mark and space swapped the loopback connects cleanly and
+  passes data byte-perfect. Do not "simplify" it to a round trip.
+
 ---
 
 ## 3. V.22 / V.22bis — 1200 / 2400 bps DPSK / 16-QAM
@@ -319,8 +481,8 @@ hardware. Making the **originate** side work JS↔JS required:
 
 ### For real-modem interop
 
-These interwork with real hardware on the answer side (that is what spandsp was
-built for and what synthmodem has tested). **Against BinModem** (`bm-v22.js`,
+Both connect to a real Conexant over SIP with and without V.8, LAPM / V.44 (§0.1);
+before that they interworked with real hardware on the answer side in synthmodem. **Against BinModem** (`bm-v22.js`,
 whole calls from V.8): V.22bis and V.22, BOTH roles — V.8 agrees, both ends reach
 2400 (V.22bis) or 1200 (V.22), and text crosses exactly in both directions.
 **BinModem deviates once here:** at 1200 it connects as soon as it has heard 270
@@ -562,7 +724,7 @@ jumps the carrier phase.
   12 dB/2 ms, both roles, where our receive was garbage without it.
 - **An echo canceller** (§0), on every call. NT and MT are
   measured but not used: the canceller places its far run by searching, not from
-  the round trip. Tested against BinModem; not yet against hardware.
+  the round trip. Tested against BinModem, and over SIP against a real Conexant (§0.1).
 - **TRN at §5.2.3's maximum, 8192T, for the start-up; 1280T in a retrain.** At the
   minimum, a real Conexant offered only 4800 in its R2, and slmodemd, which it
   trains with at 14 400 through the same ATA, sends about 8000 (DEVLOG).
@@ -662,10 +824,19 @@ script. Only the per-symbol bit→point path and the rate signal differ.
   for our E.
 - **§7's retrain is V.32's §5.5, and the first rate comes from the line,** as in
   §5. §8's change of rate without a retrain is not implemented.
-- **An echo canceller, for a 2-wire line** (as V.32). Tested against BinModem; not
-  yet against hardware.
+- **An echo canceller, for a 2-wire line** (as V.32). Tested against BinModem, and
+  over SIP against a real Conexant (§0.1).
 - **TRN at §5.2.3's maximum, 8192T, for the start-up; 1280T in a retrain** (as V.32:
   at the minimum a real Conexant offered only 4800 and 7200).
+
+### Traps
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **Gardner's proportional step must be small on a dense constellation.** At 0.04
+  its pattern jitter cost V.32bis 4 dB at 0 ppm. The second-order integrator
+  carries the drift (TRK_TFREQ), so the proportional step only has to hold the
+  instant (0.005).
 
 ---
 
@@ -748,9 +919,20 @@ what `dsptest2` and `v34test` do, so all four stay covered.
 
 ### Genuine-minimal, documented (lossless-transport-justified)
 
-- **No precoder (§9.6.2).** A flat, ISI-free channel gives h≈[1,0,0] ⇒ c(n)=0 ⇒
-  Y≈U, so the Tomlinson-Harashima precoder degenerates to identity. Consequently
-  C0(m)=0 and **U0(m)=Y0(m)**.
+- **The transmitter codes as the far end's MP selects (§9.6, Tables 20/21).** Bits
+  29:32 of the far end's MP, and a Type 1's precoder coefficients, are its
+  receiver's choices for THIS transmitter: 16-, 32- or 64-state trellis (Figures
+  10–12), non-linear encoding (Θ, §9.7), expanded shaping and the precoder
+  (§9.6.2). A real Conexant selects 32 states, Θ = 0.3125, expanded shaping and
+  precoding, and this end runs all four (`V34Mapper.js`'s `TRELLIS_CODES` and
+  energies, ported from BinModem's `trellis.rs`/`data.rs`;
+  `v34-encoder-vector-check`'s features vector holds them to six decimals). The
+  coder is built at data entry only; rebuilding later would empty the precoder's
+  delay line mid-data.
+- **Our own receiver selects nothing for the far transmitter.** Our MP is Type 0
+  with 16 states, no Θ, no shaping: what a receiver without a precoder sends. So on
+  what we receive the precoder is identity, C0(m)=0 and **U0(m)=Y0(m)**. Choosing
+  precoder coefficients for the far end is open (HANDOFF.md).
 - **A Viterbi decoder** (`V34Viterbi`, §9.6's 16-state code). It is built from
   the transmitter's own definitions, nothing restated: Figure 9's labels, Table
   13's 4D subsets, and Figure 10's encoder. The redundant bit lives in the label
@@ -925,7 +1107,8 @@ its rotations; MD (§10.1.3.5, length 0 — the clause makes it optional and its
 length an INFO1 field, so a modem without one declares none); PP as equation
 (10-1)'s 288 symbols; TRN (§10.1.3.8) as scrambled ones on the 4-point set for 2000 ms
 (§11.3's floor is 512T; a real Conexant would not train on that, and sends 2 s
-itself; §11.3.2.1.1's 2800 ms for J is the ceiling), Phase 4's TRN at 512T; then J (Table 18's 4-point pattern) and one J′ (Table 19),
+itself; §11.3.2.1.1's 2800 ms for J is the ceiling), Phase 4's TRN 2 s as well (512T in a
+renegotiation and on V.90's analogue lead); then J (Table 18's 4-point pattern) and one J′ (Table 19),
 both differentially encoded per §10.1.3.3 from TRN's final symbol. Each segment is
 scaled to the data burst's mean symbol energy, which §10.1.3's NOTE requires.
 
@@ -1186,6 +1369,35 @@ right-most bit is 1: 33600/3429 → N 1176, P 15, b 79, r 6, long-run average b 
 78.4. **Against BinModem** every 3429 rung from 19 200 to 33 600 connects with
 text exact both ways, in both roles (`bm-v34` §3).
 
+### Against a real modem (§0.1)
+
+- **Phase 3's and Phase 4's TRN are 2 s** (`TRN_S`), the Conexant's own and
+  d-modem's; §11.3's 512T floor was not trained on. A renegotiation and V.90's
+  analogue lead keep the short one. `config.modem.native.v34Phase4TrnS` (answer.js
+  `--v34-p4-trn`) sets Phase 4's for a test.
+- **Every rate in the MP, and asymmetric rates.** The capability mask is every
+  ladder rate up to the configured one (it had nothing under 19 200, so a far end
+  that rated us at 4800 had nothing to choose), and bit 50 is set: each direction
+  is negotiated on its own (`_mpBits`, `_negotiated`). The headline rate is the
+  slower direction. V.90's upstream instance runs the digital modem's one rate.
+- **Pre-emphasis.** This transmitter applies the filter the far end asks for in
+  INFO1c/INFO1a (§5.4, Tables 3 and 4; `emphasisFilter`, after BinModem's
+  `qam.rs`); ours asks for none (index 0). INFO1a names the LOW carrier at 3429,
+  which the Conexant accepts where it reported the high one as unknown.
+  `v34PreEmphasis: false` (`--v34-emph off`) and `v34HighCarrier3429`
+  (`--v34-hc3429 1`) are diagnostics; neither changed the Conexant's results.
+- **The symbol-rate fallback.** A start-up that reached Phase 4 at a symbol rate
+  and still did not come up retrains a symbol rate lower (`_beginRetrain`,
+  `symbolRateFallbacks`), as a modem does: INFO0 and INFO1 stop offering it. It is
+  what turns a failed 3429 into 31 200 at 3200. A Phase 3 failure does not count
+  yet (HANDOFF.md).
+- **Delay sensitivity at 3429**: §0.1.
+- **Still different from d-modem**: it sends MP Type 1 (precoder coefficients for
+  the far transmitter), asks pre-emphasis 6, max data rate 9 and power reduction
+  1 in INFO1a and offers 2743/2800/3000, adapts its Phase 4 TRN, and its 16-point
+  TRN is 1.1 dB above its S (ours and BinModem's are level, as §10.1.3's NOTE asks).
+  Our 3429 rolloff is 0.14, BinModem's 0.1.
+
 ### Notes
 
 - The 2.5-SPS receiver needed only a **wider matched-filter span (24)** at the low
@@ -1199,8 +1411,9 @@ text exact both ways, in both roles (`bm-v34` §3).
   selected. `v34-map-check` holds the transcribed figure — every label of all 23
   rows — so a regeneration is checked against the Recommendation and not only
   against itself.
-- **MP Type 1** (Table 21, precoder coefficients) is not built: there is no
-  precoder on this link. Type 0 is what an implementation without one sends.
+- **MP Type 1** (Table 21) is parsed when received: a real Conexant sends it, and a
+  hunt for Type 0 alone never found its MP. Its coefficients set our precoder
+  ("only a Type 1 sets them"). We send Type 0 (above).
 - **Phase 3's segments are transmitted faithfully and measured not at all**, the
   same division V.90's DIL makes. `v34-phase3-check` holds the clauses.
 - **The receiver is an exact polyphase bank, and the conformance above is what
@@ -1231,7 +1444,138 @@ text exact both ways, in both roles (`bm-v34` §3).
   reports `Connected { transmit: 33600, receive: 33600 }`; SynthLink enters data
   mode at BinModem's B1; and **text crosses exactly in both directions at 33 600**.
   With the equaliser frozen at the identity, BinModem → SynthLink is garbage in
-  both roles. Untested against real V.34 hardware.
+  both roles. Against a real modem: the subsection below and §0.1.
+
+### Traps
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **V.34's agreed rate is the lowest of FOUR MP maxima.** Both of the peer's
+  fields, not only the direction you receive: bit 50 is clear, so one rate runs
+  both ways. (Written before asymmetric rates: our MP now sets bit 50 and each
+  direction is negotiated on its own, `_negotiated()`; the four maxima still bound
+  the pair.) It only shows when the peer offers less than you do, which a clean
+  bridge never made it do. Line noise (`call({ noiseDb })`) does.
+- **One phase loop, not three.** V.34's receiver has a carrier rotator, an
+  equaliser and a data-mode gain. If more than one of them can turn the phase,
+  the split between them is free and wanders: the equaliser takes the rotation
+  in coarse training (it is the faster), or the gain does in data. The rotator
+  turns the equaliser's targets back, and the gain follows the level only. Keep
+  it that way.
+- **V.34's timing is Mueller–Müller, not Gardner.** Gardner learnt a drift at
+  0 ppm on V.34's narrow pulse. The equaliser's tap centroid is no use in data
+  mode, where its step is too slow for the centroid to move. M&M on the derotated
+  output against the decision works, from TRK_SETTLE trained symbols.
+- **The V.34 tables are keyed on the PRINTED rate, and that is deliberate.**
+  `CONFIGS`, Table 7, Table 10, `RF` and INFO1c's rate ladder all say 3429; only
+  the signal generation uses 24000/7. Replacing the key with the exact value breaks
+  every lookup, and the Recommendation labels its own tables the same way.
+- **`_symAt(base, idx)` is the only matched-filter entry point, and it takes an
+  index rather than a position on purpose.** The exact bank works because
+  advancing idx by SPS_Q advances the position by the INTEGER SPS_P; a caller that
+  computes `base + idx*SPS` itself and passes a float both loses that exactness and
+  accumulates rounding over thousands of symbols. `_symPos` exists for the bounds
+  checks that still need a position.
+- **The acquisition timing search is ~21 ms in one block and was left that way.**
+  Coarse-to-fine would be ~5x cheaper and is a no-go: a real link's score surface
+  is noisier and less unimodal than loopback's, so it is likeliest to pick a
+  different peak exactly where that matters. `_huntSbar` also assumes outright that
+  the clock does not drift, which is false against hardware — that area wants
+  continuous timing tracking, not a cheaper one-shot search.
+- **A quarter constellation is a set of rotation representatives, and "first
+  quadrant" is the wrong guess.** V.34's Figure 5 quarter is a mod-4 sublattice
+  spanning all four quadrants; the quadrant assumption round-tripped perfectly for
+  years because both ends agreed, and the harness *asserted* it. Neither a
+  round-trip nor a bijection check can see this — only the printed figure can.
+- **The INFO demodulator has no bit-timing recovery and needs FOUR sampling
+  phases instead.** Its integration windows are one bit long and free-running from
+  the receiver's own sample zero, while the transmitter's bits begin wherever
+  §11.2's silence ends. Land half a bit out and every window straddles two bits,
+  the differential decode is noise, and INFO0 never presents a frame sync with a
+  passing CRC — a connect that fails outright rather than degrading. It failed
+  about one run in three that way, and only under a real-time pump, because a
+  synchronous loop happens to line the two up. Four interleaved phases plus the
+  frame sync and the CRC pick the one that decoded. Do not "simplify" this back to
+  one phase.
+- **"Tone B is detected" is not "the peer's carrier is present."** During an INFO
+  sequence the carrier is up and flipping, and between two repetitions of one it is
+  briefly steady; a step that advances on presence alone leaves §11.2.1.2.3 on a
+  few milliseconds of that, sends its reversal into a peer that is mid-recovery and
+  not conditioned to count one, and the peer then sits in an UNBOUNDED wait until
+  the other end's 2000 ms bound breaks it. `toneSeen()` is the predicate: present
+  AND not modulated.
+- **INFO's own 180° modulation will be counted as tone reversals unless something
+  stops it.** `toneOn` collapses within a couple of 150 Hz windows once modulation
+  starts, but "a couple" is 20 ms and a reversal confirms in 5. Raising
+  `P2_REV_CONFIRM` does not work — §11.2 holds a tone only 10 ms after a real
+  reversal, which is six points. The gate is flip DENSITY: one flip in sixteen
+  points is a reversal, three is a carrier carrying INFO. Only reachable at all
+  because §11.2.2's recovery sends INFO where the peer expects a tone.
+- **A recovery must CONSUME the request that triggered it.** `info0Repeats` only
+  rises; without clearing it on entry the step exits at its sequence boundary, the
+  interrupt sees the same count and sends it straight back, and the two ends spend
+  §11.2.1.2.3 doing 83 ms laps until the recovery cap stops them.
+- **Steps are addressed by `id`, and two of them legitimately share a `name`.** The
+  call modem transmits Tone B at §11.2.1.1.3 and again at §11.2.1.1.6 and both are
+  "B", which is what `phase2TimedOut` should say. A `goto` that resolves by name
+  lands on whichever came first — that is a cycle, and it cost a round. The build
+  asserts ids are unique and an unresolved target throws rather than advancing.
+- **A clause's MAXIMUM is not a value to take.** §11.2.1.1.5 and §11.2.1.2.8 bound
+  the RECEPTION of L2 at 500 ms with no floor; at the full 500 the tone that ends
+  the peer's L2 leaves at 660 ms and arrives after §11.2.2.2.3's 600 ms recovery
+  bound has fired. 200 ms is taken instead. Where a short start-up is wanted, take
+  it from a knob the Recommendation provides — but check what the peer's bounds do
+  with the value.
+- **Phase 2's DPSK rotation belongs in the carrier phase, not at the output.**
+  Adding it at output time leaves a step of π wherever an INFO sequence ends and a
+  tone begins, which the peer's reversal detector reads — correctly — as a phase
+  reversal of that tone.
+- **An INFO sequence must not leave its phase reference behind for the tone that
+  follows it.** §11.2.1.1.2's "after receiving INFO0a, condition its receiver to
+  detect Tone A" is the clause, and it is load-bearing: carried over, the tone
+  disagrees with that reference half the time and is counted as a reversal that has
+  not been sent. Before this was fixed the count came out right by accident, one
+  spurious reversal standing in for the real first one.
+- **A coherent presence window is blinded by the reversal it exists to qualify.**
+  Phase 2's 150 Hz window nulls every other Phase 2 frequency exactly, which is why
+  it is used — but a 180° reversal inside one averages it to nearly zero, so a tone
+  is declared gone only after several consecutive quiet windows. That is required,
+  not slack.
+- **Phase 2 runs on ONE sample clock, and it has to.** Durations are counted in
+  transmitted samples; a detection happens in the received stream. Anchoring a
+  transmit duration to a receive-side index works only while the two advance in
+  lockstep, which a synchronous test loop does and a real-time pump does not — it
+  left a 40 ms step waiting ten seconds. `_p2Point` converts an arrival into the
+  transmit clock before recording it.
+- **A step list can deadlock two modems each waiting for the other's tone.**
+  §11.2.1.1.5's "may then receive signal L2 for a period of time not to exceed
+  500 ms" is not a safety net; it is what breaks that wait, because the peer's L2
+  ends when it detects THIS modem's tone and this modem does not send it until it
+  has finished receiving.
+- **§11.2.2's recovery bounds are per step and are the Recommendation's own.** One
+  blanket 3 s constant was too tight: under a loaded real-time pump the two ends'
+  sample clocks separate, a step expired before its peer's signal arrived, and the
+  procedure desynchronised into a cascade. One measured run came out 8 s long,
+  which is three expiries. `phase2TimedOut` lists any that fired — empty is the
+  error-free procedure, and a non-empty list is a thing to see rather than to infer
+  from a slow connect. §11.2.2's ACTIONS (repeated INFO0, INFOMARKS, retrain) are
+  implemented since (§7's Notes); this bullet predates them.
+- **Phase 3 must never reach the data burst's acquisition.** `_process`'s preamble
+  predicate is "two consecutive |dφ| > 2.0 then three < 0.6", and TRN is hundreds
+  of symbols of RANDOM 90° rotations, so that pattern turns up by chance roughly
+  once per thousand positions — a ~40% false lock per TRN. `rxPhase` is the guard,
+  and it clears only on the silence that ends Phase 3. Any new training signal on
+  a shared receiver needs the same treatment.
+- **The S timing lock has two parities and they differ by a REFLECTION, not a
+  rotation.** The reference is taken from S by parity and nothing says which of
+  S's two points is which. A rotation would be harmless — differential decoding is
+  rotation-invariant — but `label = 3 − true` negates every `In`, so Ja decodes to
+  noise and no frame sync is ever found. S and S̄ stay perfectly recognisable under
+  it, which is why the presence detector never noticed and only the Ja demodulator
+  did. §10.1.3.7's "S̄ shall begin with the transmission of point 0 rotated by 180
+  degrees" is the disambiguator: that symbol labels as 2 under an even lock and 1
+  under an odd one. `_resolveP3Parity` is one comparison, and the decoder restarts
+  there because everything before it was read off the wrong map.
 
 ---
 
@@ -1648,19 +1992,17 @@ TX level is full-amplitude PCM (RMS ≈ 0.37, peak 0.98), unlike the 0.155 RMS
 
 ### Deliberately out of scope (documented, not hidden)
 
-- **No INFO0d/INFO1d, no line probing, no ranging** (§9.2). U_INFO, the upstream
-  symbol rate and the MD length are negotiated now, and the DIL descriptor is the
-  analogue modem's own choice as §8.4.1 leaves it. The measurements those signals
-  feed are still a no-op on this transport: INFO1d's projected rates and INFO1a's
-  frequency offset are declared from what each end can run rather than from
-  anything measured, which is the same division Phase 3 makes for DIL.
-- **DIL is transmitted but nothing is learned from it.** The probe is faithful;
-  the receiver that would measure a digital impairment from it does not exist,
-  because on this transport there is none to measure. A later interop receiver
-  adds a measurement behind a transmitter that is already real.
-- **No robbed-bit-signalling detection, no digital-pad detection, no PCM-law
-  auto-detection.** CP selects the codec and we answer µ-law.
-- **No analogue-loop equalizer, no timing tracking.** Symbols are samples.
+- **Line probing and ranging are sent but not measured** (§9.2). U_INFO, the
+  upstream symbol rate and the MD length are negotiated, and the DIL descriptor is
+  the analogue modem's own choice as §8.4.1 leaves it, but INFO1d's projected
+  rates and INFO1a's frequency offset are declared from what each end can run
+  rather than from anything measured.
+- **DIL learning, robbed bit, digital pad and A-law are no longer out of scope.**
+  The analogue modem learns the route (`V90Dil.js`; "For real-modem interop"
+  below). Still not done there: slips and dropouts from a jitter buffer, and a
+  codec waveform at our end.
+- **No analogue-loop equalizer and no timing tracking downstream.** Symbols are
+  samples. The upstream is V.34's receiver, which has both.
 - **The CRC is fully transcribed, Figure 14 included.** V.34 §10.1.2.3.2, which
   V.90 defers to: generator x¹⁶+x¹²+x⁵+1, register preset to all ones, covering
   every information bit *except* the frame sync, start and fill bits, remainder
@@ -1673,6 +2015,7 @@ TX level is full-amplitude PCM (RMS ≈ 0.37, peak 0.98), unlike the 0.155 RMS
 - **Power.** A real digital modem is bound by Table 15 and, in the US, by the FCC
   limit that capped real connections at **53 333 bit/s (D = 40)**. We run D = 42
   for a true 56 000 because this transport has no regulatory or hybrid constraint.
+  Through the real ATA's −3 dB gains the Conexant comes up at 49 333.
 
 ### For real-modem interop
 
@@ -1730,6 +2073,84 @@ with text exact in both directions (`bm-v90`), and 1 122 bytes upstream without 
 error. It was 24 000 before the Viterbi decoder; forced to 28 800, the upstream
 still errs. Our analogue modem's
 upstream transmitter runs whatever rate the digital modem's MP names.
+
+**Against a real modem** (§0.1): SynthLink as the digital modem, the Conexant as
+the analogue modem, through the SPA2102: 49 333 down (21 600 up in the first
+training), LAPM / V.44, echo and flood exact. It needed V.8's availability tag
+corrected (§9), our own echo cancelled on the upstream, Phase 3's squelch made
+relative to the burst so our echo no longer hides §9.3.2.4's silence, an answer to
+a far end's retrain from Phase 3 on, and MP/MP′'s cap raised from 0.1 s to 8 s.
+Not understood: one early call lost its upstream 0.3 s into data. Open: V.90
+between two SynthLinks with echo on the digital end does not connect (its
+canceller finds no far echo), which is why `block-budget-check` runs V.90
+echo-free.
+
+### Traps
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **V.90's calling side reports INFO0a, not INFO0c.** The analogue modem is the
+  originate side but plays the ANSWER modem's part in §9.2 — the same mirror
+  `setPhase2Profile` exists for, and the same mistake it prevents.
+- **A DIL descriptor's SP and TP must be coprime with each other, not just with
+  six.** Coprime with the six-symbol data frame is what walks the probe across
+  the frame intervals; coprime with each other is what stops the pair repeating
+  inside a segment and turning the probe into a tone. Equal periods are the trap:
+  127 and 127 from different polynomials still measured 0.28 flatness, because
+  they repeat together whatever their content.
+- **Comparing raw spectral flatness between our output and a recording is the
+  wrong comparison.** The recording's path shifts the measurement — the reference
+  reads 0.326 in data mode where we read 0.486. Calibrate each side against its
+  own data mode; the ratio is the number that means something.
+- **CPt passes lₐ = 0 deliberately.** Table 14 bits 49:50 are the analogue modem's
+  choice and §9.4.2.1 lets training differ from data mode. The shaper's lookahead is
+  a pipeline DELAY, so a non-zero lₐ leaves the last frames of every Phase 4 signal
+  inside the encoder — and the signal that ends Phase 4 is Ed, two frames long.
+- **The DIL's free parameters are a settled CHOICE, not a derivation, and only
+  ever a choice.** §8.4.1 states no ordering and no power constraint, so REFc, the
+  Ucode order and the SP/TP lengths are ours. They are chosen so the probe is flat
+  and broadband like a real one; nothing here measures a DIL, so if the real-line
+  receive gap is ever closed, whether a reference belongs near the chord it trains
+  or anchored away from it becomes a genuine design question and this is where to
+  revisit it. Do not reach for a power constraint that is not in the
+  Recommendation.
+- **V.90's Phase 2 is keyed on the PART, not on the role, and it is the mirror of
+  V.34's.** The DIGITAL modem plays the part §11.2 gives the CALL modem — tone B,
+  INFO0d — and the analogue modem, which is the originate side, plays the answer
+  modem's. Getting that backwards puts both ends on the same tone, and it is the
+  same shape of mistake `setPhase3Lead` exists to prevent one phase later.
+  `setPhase2Enabled(false)` is no longer called anywhere; `setPhase2Profile`
+  supplies the part and the four INFO specs, and `setPhase2Only(true)` is what
+  stops the digital modem's V.34 instance transmitting once §9.2 is done, because
+  §9.3.1's part is PCM.
+- **`phase2Active` is not `!phase2Complete`, and V90.js's receive routing depends
+  on the difference.** An instance that has never generated a sample has not
+  completed Phase 2 either, so routing received audio on the negation starves a
+  receiver that is only ever a receiver — `v90test`'s acquisition-from-every-phase
+  section is exactly that, and it went red on it.
+- **Silence inside the downstream is not merely quiet — it is a sample count that
+  is not a multiple of six.** Waiting for CP by emitting zeros walks the whole
+  downstream off the data frame phase Sd established. The `dil` stage tests
+  termination and `_enterData()` TOGETHER at a segment boundary and sends another
+  segment when either fails; §8.4.1 repeats the sequence until the analogue modem
+  terminates it, so probing while waiting is the procedure rather than a stall.
+- **A V.90 Phase 3 gate that reads `up.p3` is counting the ANALOGUE modem's
+  signals, and there are three S-to-S̄ transitions.** §9.3.2.1's at the head,
+  §9.3.2.8's after J′d, §9.3.2.10's terminator. `_dilTerminated` wants the third;
+  `setPhase3SbarTarget(3)` is what stops §9.3.2.4's mid-Phase-3 silence being read
+  as the end of Phase 3. The NOTE under §9.3.1.6 is about exactly this counting.
+- **`_p3Next`'s cursors must be cleared BEFORE advancing a stage.** Ja re-arms the
+  same bit array every repetition; a stage that re-enters with the cursor still at
+  the end neither emits nor terminates, which is an infinite loop inside
+  `generateAudio` and looks exactly like the sandbox WS hang.
+- **`_installPhase3Tail()` runs at the END of V90's constructor.** It sets `_dil`,
+  and the downstream-state block still assigns `_dil = null`. Called earlier, the
+  descriptor is silently wiped and the analogue modem's DIL expectation is empty —
+  which presents as the far end's DIL never matching and data starting early.
+- **`SD_ZERO_TOL` covers Ucodes 0–22**, whose magnitudes are all ≤ 57. That is
+  fine only because the Sd discriminator is consulted before Phase 3 begins and
+  never after — DIL probes exactly those codewords, and a receiver that kept
+  testing would read chord-1 DIL as Sd and never find data.
 
 ---
 
@@ -1882,55 +2303,86 @@ list, so they agree. That is how V.8 works, not a shortcut.
 carrier" — event-driven, no wall-clock CD gate. For V.90 the digital modem is
 ready only once CP has arrived **and** the upstream carries data.
 
+### Traps (handshake, status line and flow control)
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **A protocol's `data` event is not payload until the handshake says so.** A
+  demodulator frames 0xFF out of a carrier coming up — start bit, then eight
+  marks — and `Handshake` used to forward that straight to the terminal. Gated on
+  `HS_STATE.DATA` now. Anything that widens the window between a carrier
+  appearing and data mode re-opens this, which is exactly what Bell 103's pacing
+  did.
+- **The status line's `describe()` is a POLL, not a hook, and must stay one.**
+  Phase 2's timing is load-sensitive; a poll reads state after `generateAudio`
+  has returned and cannot lengthen the path that builds a signal. It costs 20 ms
+  of resolution, which is below anything the labels show.
+- **`data` mode is the HANDSHAKE's answer, never a protocol's.** V.34's QAM burst
+  is live through the gaps in Phase 3's signal-gated tail, so deciding it from
+  `txMode` put a "data" between Ja and the S-hold on V.90.
+- **A V.8 category constant that has never been on a wire is not covered by the
+  hardware validation.** `V8_TAG_PCM_AVAIL` read `0 0 1 1` in this repo and in
+  synthmodem, and is `0 1 1 0` — Table 2/V.8's row taken one column early, with
+  the start bit counted as b0. PSTN access escaped the same slip because its row
+  begins `0 | 1`. Both constants were declared and referenced nowhere, so
+  synthmodem's real-hardware interop says nothing about them; what it validates
+  is the call-function octet, modn0/1/2 and the decoder, none of which moved. The
+  two categories a V.90 dial sends have since met real hardware: V.90 negotiates
+  as V.90 with a real Conexant (§0.1) once the availability tag was corrected.
+- **A transmit queue with no backpressure is bounded by V8, and the bound is a
+  crash.** Not by memory: a fast-elements array refuses to grow past 112,813,858
+  entries with `RangeError: Invalid array length`, and `FskModulator._bits` holds
+  one element per BIT. Anything that feeds the DSP from a socket needs
+  `modemFlow()` after it, or the queue is again the only record of the difference
+  between a board and a carrier.
+- **`txPending` is PAYLOAD BYTES, and each class divides by its own framing.**
+  Ten bits to the byte for the FSK trio, **eleven** for V.22 and V.22bis (two
+  stop bits), one for the `txByteQ` protocols. The transport compares one number
+  against one threshold and must not learn which divisor applies; a class that
+  reports bits is 10x deep and pauses nothing.
+- **V.90's `txPending` follows `write()`'s role split, not `txByteQ`.** The
+  analogue modem holds nothing locally — it hands bytes to its V.34 instance — so
+  reading `txByteQ` for both roles reports the upstream, which is the slow half,
+  as permanently empty. Same mirror as `setPhase2Profile` and `setPhase3Lead`.
+- **The modem path is deliberately not rate-limited, and that is still true.** A
+  carrier paces itself; what it lacked was backpressure. Do not reach for the
+  bypass pacer here — 128 kbps is 426x Bell 103, so it caps nothing that matters,
+  and a pacer at the carrier rate has to be exactly right forever against three
+  different framings. Depth measured beats rate predicted.
+- **`modemFlow()` must run on the DRAIN as well as the fill.** It is called after
+  every `dsp.write()` and on every `audioOut` block. Drop the second and a paused
+  board is never resumed, which is a call that goes silent and stays silent.
+
 ---
 
 ## 10. Rate / capability summary
 
-| Protocol | Rate | Modulation | Duplex | Carrier | Genuine level | Real-HW gap |
+| Protocol | Rates | Modulation | Duplex | Carrier | Against BinModem | Real modem (§0.1) |
 |---|---|---|---|---|---|---|
-| V.21 / Bell103 | 300 | FSK | split-band | — | full | — |
-| V.22 | 1200 | DPSK | split-band | — | spandsp port | mag-only detect, caller-lead |
-| V.22bis | 2400 | 16-QAM | split-band | — | spandsp port | caller-lead training |
-| V.23 | 1200/75 | FSK | split-speed | — | full | — |
-| V.29 | 9600 | 16-QAM | half-duplex ping-pong | 1700 Hz | genuine minimal | equalizer + timing tracking |
-| V.32 | 4800/9600 | 16-QAM or trellis 32-QAM | full-duplex | 1800 Hz | genuine minimal | not yet on hardware |
-| V.32bis | 4800–14400 | trellis QAM (4800 uncoded) | full-duplex | 1800 Hz | genuine minimal | §8 renegotiation; not yet on hardware |
-| V.34 | 19200–33600 | shell-mapped trellis QAM | full-duplex | 1800/1920/1959 Hz | genuine minimal | precoder, Viterbi, equalizer, timing, line probing |
-| **V.90** | **56000 down / 33600 up** | **PCM codeword selection down, V.34 up** | **asymmetric** | **none (symbols are samples)** | **genuine minimal** | **RBS + digital pad, Table 15 power, DIL measurement** |
+| V.21 / Bell 103 | 300 | FSK | split-band | — | both roles, whole calls (`bm-fsk`) | V.21 with/without V.8; Bell 103 |
+| V.22 | 1200 | DPSK | split-band | — | both roles, V.8 and not (`bm-v22`, `bm-nov8`) | 1200, LAPM / V.44 |
+| V.22bis | 2400 | 16-QAM | split-band | — | both roles, V.8 and not | 2400, LAPM / V.44 |
+| V.23 | 1200/75 | FSK | split-speed | — | BinModem has none | 1200/75, with/without V.8 |
+| V.29 | 9600 | 16-QAM | half-duplex ping-pong | 1700 Hz | not tested | not tested; not in the menu |
+| V.32 | 4800/9600 | 16-QAM or trellis 32-QAM | full-duplex | 1800 Hz | both roles, every mode, ±100 ppm, 2-wire, dispersion, retrain (`bm-v32`) | 9600, LAPM / V.44 |
+| V.32bis | 4800–14400 | trellis QAM (4800 uncoded) | full-duplex | 1800 Hz | both roles, every rate, as V.32 | 14 400, LAPM / V.44 |
+| V.34 | 2400–33600 | shell-mapped trellis QAM | full-duplex | 1600–1959 Hz by symbol rate | both roles, every rate at all three symbol rates, ±100 ppm, dispersion, retrain, renegotiation (`bm-v34`) | 31 200 (tx 33 600), LAPM / V.44 |
+| **V.90** | **≤56000 down / ≤33600 up** | **PCM codeword selection down, V.34 up** | **asymmetric** | **none (symbols are samples)** | both ways through BinModem's µ-law network, route learning, retrain, renegotiation (`bm-v90`) | 49 333 down, LAPM / V.44 |
 
-V.90's row has no carrier because it has no modulation downstream. Its "genuine
-minimal" is a different shape from the others — the hard part is the mapper, not
-the receiver.
+What is still open per protocol is HANDOFF.md's forward list, not this table.
 
 ---
 
-## 11. Backporting to synthmodem for real-modem use
+## 11. Backporting to synthmodem
 
-Each of V.29/V.32/V.32bis/V.34/V.90 needs, roughly in order of importance:
-
-1. **Adaptive equalizer + continuous timing recovery.** The acquire-once/free-run
-   receiver assumes zero clock drift and a flat channel. Real lines need a
-   fractional (T/2) adaptive equalizer and a timing-tracking loop. The V.22bis
-   spandsp port already has both — that is the reference to lift.
-2. **Echo canceller (V.32/V.32bis only).** On 2-wire the shared 1800 Hz carrier
-   requires cancelling your own transmit from your receive. This is the hardest
-   single component; the AC/CA phase-reversal segments exist to train it.
-3. **The echo-canceller segments.** The rest of the start-up is no longer a gap:
-   V.32/V.32bis run §5.2's conditioning signal and §5.3's own 16-bit rate signals,
-   and the invented `DLE 'R' hi lo` rate frame that used to stand in for them is
-   gone. What a 2-wire line still needs is the AC/CA phase-reversal segments that
-   train the canceller in item 2.
-4. **Viterbi decoder (V.32bis, and V.32 TCM mode).** Here Y0 is transmitted but
-   sliced away. Done for V.32bis at every coded rate and for V.32's trellis mode
-   (V32bisViterbi).
-5. **Rate renegotiation (V.32bis §8).** Every rate is wired and chosen at
-   start-up; the change-rate-without-retrain procedure, and choosing a rate from
-   the line, are what remain.
-6. **V.8 negotiation — done.** V.29 and Bell 103 bypass, both deliberately and
-   for different reasons: V.29 is half-duplex with its own connect script, and
-   V.8 has no modulation bit for Bell 103 to advertise. Note Bell 103's answer
-   side has NOT been seen by hardware in this shape — synthmodem validated it
-   with V.8 attempting and failing over first.
+Shipped code stays pure JavaScript so each protocol can be backported to
+synthmodem's native backend and ported onward to other languages. The items this
+section once listed for a real line (adaptive equaliser, continuous timing
+recovery, echo canceller and its AC/CA segments, Viterbi, V.8) are all done for
+V.32, V.32bis and V.34, and V.90's analogue modem learns the route; what remains is
+in HANDOFF.md. synthmodem's SIP layer is what `tools/sip/` copied, so the modem has
+in effect already run on synthmodem's transport. Comparing against D-Modem, which
+lives only in synthmodem (AGPL, nothing of it enters this repo), stays deferred.
 
 ---
 
@@ -1980,6 +2432,88 @@ path never escaped, so anything the user sent containing `0xFF` reached the
 board as a command. `lib/telnet.js`'s `escapeIAC()` is the mirror, applied at
 `server.js`'s `toBBSPayload()` and never to `filter.onSend`, whose IACs are
 meant to be read as commands.
+
+### Traps
+
+Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
+
+- **A real board's YMODEM-G is not lrzsz's.** First data block numbered 2, no ACK
+  on block 0, no ACK on the batch's empty block 0 — all three are in the
+  fixtures. lrzsz passing is not evidence against any of them; replay a capture.
+- **The first-data-block rule is G only, and so is taking `G` for block 0's
+  ACK.** Under lock-step a stale `C` read as that ACK puts every later ACK one
+  block out of step.
+- **Drain an X/YMODEM tail by frame, not by `looksLikeText()`.** A text file's
+  blocks pass it, which is how a failed `.ANS` download was drawn over the
+  board's abort message.
+- **A receiver's offer must stop on the FIRST BYTE of a block, not on a parsed
+  one.** A board prints a paragraph before it sends anything and the block that
+  follows can outlast the three-second re-offer interval on its own, so a
+  receiver that waits for a complete block 0 puts a second `C`/`G` into a sender
+  that has already started. Harmless-looking, and fatal for YMODEM-G, whose
+  sender expects nothing but CAN. Entirely invisible over a pipe — lrzsz never
+  showed it — so the section that covers it is driven on the clock instead.
+- **YMODEM-G must ACK an EOT and never NAK it.** The NAK-then-ACK dance is for
+  the protocols that acknowledge blocks. `sz` tolerates a NAK; do not read that
+  as a board tolerating one.
+- **Do not draw the tail of an ended transfer.** The board's remaining blocks are
+  still in flight when a transfer aborts, and drawing them is what turns a failed
+  download into a corrupted screen. Drained until the board goes back to TEXT, so
+  its own "DOWNLOAD ABORTED" message is not swallowed with them — the test is
+  deliberately loose in that direction.
+- **A lock-step sender must not re-send an unacknowledged block.** `pump()` is
+  called whenever the transport drains, which is far more often than once per
+  block. Without the `outstanding` guard the same block goes out repeatedly, the
+  receiver ACKs every copy, the sender counts every ACK as progress, and the two
+  ends walk off the sequence together. It presents as a transfer that completes
+  and then hangs in the batch terminator, which is nowhere near the cause.
+- **A receiver must ACK a repeated block and NOT append it.** A repeat means the
+  sender never saw the first ACK, so it is not an error — but a receiver that
+  wrote it twice would produce a file that is too long and whose every later byte
+  is displaced, and nothing downstream could catch that, because each copy
+  carries a perfectly valid CRC.
+- **XMODEM's CRC-16 is NOT `BitFrame.crc16`.** Ours is MSB-first with polynomial
+  0x1021; BitFrame's is the reflected 0x8408 form V.34's Figure 14 draws. Both
+  are called "CRC-16-CCITT" and they are different functions. Sharing one would
+  have been a wrong constant that round-trips perfectly — the fifth instance of
+  that failure here. `xfertest` §1 pins ours to the catalogued `0x31C3` and keeps
+  the other orientation as a negative control.
+- **The transfer sniffer must only ever OBSERVE.** It runs over the terminal
+  stream ahead of the parser, and the moment it can consume a byte it is a source
+  of characters that silently do not get drawn. Auto-start opens a receiver; it
+  does not eat the bytes it matched.
+- **An upload needs the client's own `modemFlow()`.** `dsp.txPending` measured
+  against ten seconds of carrier, the same arithmetic as `setModemWindow()`. A
+  streaming sender that ignored `ready()` grows `FskModulator._bits` until V8
+  refuses the array — the production crash, in the tab this time. Do not reach
+  for a rate here either; depth measured beats rate predicted, for the reason
+  that entry already gives.
+- **`escapeIAC()` is PAYLOAD ONLY.** `toBBS()` also carries `filter.onSend`'s
+  negotiation replies, whose IACs are what make them commands; doubling those
+  turns every reply into two literal payload bytes. That is why the escape lives
+  in a separate `toBBSPayload()` rather than inside `toBBS()`, and why the two
+  must stay separate functions.
+- **HANDOFF's old "a test payload that crosses the telnet filter must avoid
+  0xFF" is now only half true.** Still true DOWNSTREAM, where a board's `0xFF` is
+  genuinely an IAC our filter consumes. No longer true upstream, which is why
+  `directtest` can now send an all-`0xFF` block and assert it arrives. The
+  `mod 251` counter in §4c could go back to `mod 256` for the upstream half; it
+  has deliberately been left alone.
+- **A test payload that crosses the telnet filter must avoid 0xFF.** It is an
+  IAC, and the filter consuming it is correct — a counter mod 256 in `directtest`
+  §4c looked like the pacer losing 319 bytes.
+- **YMODEM-G over a carrier is a gamble and that is the protocol, not a bug.** Do
+  not "fix" it by adding a retry: a retry is what YMODEM already is, and G exists
+  precisely to remove it. If it should ever be made safe, the answer is error
+  correction under it (V.42/LAPM), not a G that is not G.
+- **A ZMODEM sequence sent once is still ZDLE-escaped.** A missed escape does not
+  corrupt one byte, it desynchronises the frame, and the transfer dies several
+  kilobytes later where the cause is invisible. `xfertest` asserts the escape set
+  at literal bytes rather than through a round trip for exactly that reason.
+- **`lrzsz` is GPL-2.0-only and is a SUBPROCESS, never a dependency.** Same
+  arm's-length rule as linmodem. It is spawned and talked to over a pipe; nothing
+  is linked and nothing was read while writing `xfer.js`. Do not vendor it, and
+  do not make any suite require it — `xfertest` SKIPs its last section without it.
 
 ---
 
@@ -2065,3 +2599,152 @@ and `bm-whole` holds both ends settling it against BinModem's V.8.
 
 **Not done.** Break (8.13), multi-frame SREJ (8.4.5.2), T402/T403.
 
+---
+
+## Appendix A. Reading a spec table or figure
+
+Both routes are needed; they fail in different places.
+
+**Tables and prose clauses — `WebFetch` the ITU PDF.** Asked normally the
+retrieval *reconstructs* tables and returns confident wrong values. Forbid that
+explicitly, one table per call:
+
+> Do not summarise or reconstruct. Transcribe literally **Table N/V.xx** exactly
+> as printed, preserving every cell. If you cannot read the table's cells
+> directly, reply with exactly `CANNOT READ TABLE` and nothing else. Do not infer
+> values from any formula.
+
+Then cross-check against the spec's own formulas or a second edition. This has
+returned Tables 2/14/16 of V.90, Tables 7/8/10/20 of V.34, and §10.1.2.3.2
+verbatim. It catches real errors: Table 8's last two rows came back
+column-shifted, and §8.2's arithmetic (`N = R·0.28/J`, `b = ⌈N/P⌉`,
+`r = N − (b−1)P`, one-count of SWP = r) exposed it.
+
+**Figures — the same call returns `CANNOT READ TABLE`, so use the converted
+sources instead.** `tools/datasource/` holds the Recommendations converted to
+HTML by `pdf2htmlEX`, which preserves the figure's text layer: point labels are
+ordinary positioned text. Read the labels there and the geometry from a
+screenshot of the same page, then check the two against each other. Neither half
+is a transcription on its own.
+
+**A timeline figure is not a constellation figure.** Figures 4 and 5/V.90 are
+sequence diagrams whose signal names and durations are ordinary text in the
+layer; they transcribe by the normal route and need no screenshot. Only figures
+whose content is a *point set* refuse.
+
+Page anchors in the converted files (`<div id="pfN">`, N in hex):
+
+All five Recommendations are now in `tools/datasource/` as `pdf2htmlEX` output;
+V.90's was added when the Phase 3 work needed §§8.3–8.4 and 9.3. **For a procedure,
+prefer the prose clause to the figure**: §9.3.1 states Phase 3's order
+unambiguously where Figure 5's label layer interleaves the two modems' rows and
+its duration marks do not attach to a signal.
+
+**"The figure would not transcribe" is a claim to retest, not a finding.**
+Figure 14/V.34 was recorded here for three cycles as having refused retrieval, and
+the CRC's register orientation was left unverified on that basis. It transcribes by
+the ordinary route: the stage labels are positioned text at `pf21` and the block
+boundaries are legible in the page image. The register was upside down the whole
+time. Before believing a "does not transcribe" note in any document here, try it.
+
+**A scanned Recommendation has no text layer at all.** V.32 (1988) is a page-image
+scan: its tables OCR into the layer but its FIGURES carry no positioned text, so
+the label route does not exist and the page image is the only source. Extract the
+page's `<img>` data URI, crop, and read it — Figure 1/V.32 is legible that way, and
+its labels then cross-check cell for cell against Table 3/V.32.
+
+| Figure / clause | Source | Div | Printed p. |
+|---|---|---|---|
+| **Figure 1/V.32 — 16-point map; A B C D circled** | V.32 | `pf5` (image) | 3 |
+| **Table 1/V.32 — differential quadrant coding** | V.32 | `pf5` | 3 |
+| **Table 3/V.32 — the two 9600 mappings** | V.32 | `pf7` | 5 |
+| **§5.2 S / S̄ / TRN; §5.3 rate signal; Tables 5–7** | V.32 | `pfa`, `pfd`, `pfe` | 8, 11, 12 |
+| **§5.4 start-up procedure, both modems** | V.32 | `pfe`–`pf10` | 12–14 |
+| **Figure 2-5/V.32bis — 4800 map; Table 2/V.32bis** | V.32bis | `pf9` (image) | 7 |
+| **§5.2–§5.3 + Tables 4–6/V.32bis; §6 procedure** | V.32bis | `pfc`–`pf12` | 10–16 |
+| **§10.1.2.1–.3 tones A/B, INFO modulation** | V.34 | `pf20` | 26 |
+| **Tables 14/15/16 — INFO0, INFO1c, INFO1a** | V.34 | `pf22`–`pf24` | 28–30 |
+| **§11.2 Phase 2 procedure; Figure 16** | V.34 | `pf2f`–`pf31` | 41–43 |
+| **§11.2.2 recovery bounds, both modems** | V.34 | `pf31`–`pf32` | 43–44 |
+| 2-1/V.32bis — 14400 constellation | V.32bis | `pf6` | 4 |
+| 2-2/V.32bis — 12000 | V.32bis | `pf7` | 5 |
+| 2-3..2-5/V.32bis — 9600/7200/4800 | V.32bis | `pf8`+ | 7–8 |
+| 5/V.34 — superconstellation quarter (done) | V.34 | `pf14` | 14 |
+| §10.1.2.4 L1/L2; Table 17 — probing tones | V.34 | `pf25` | 31 |
+| **§10.1.3.1–.5 B1, E, J, J′, MD; Tables 18/19** | V.34 | `pf26` | 32 |
+| **§10.1.3.6–.9 PP, S, TRN, MP** | V.34 | `pf27` | 33 |
+| Figure 19/V.34 — Phase 3 timeline; §11.3.1 | V.34 | `pf33` | 45 |
+| §11.3.1.2.3–.2.6, §11.3.2 recovery | V.34 | `pf34` | 46 |
+| §8.3.1 Ja; Table 11 — INFO1a when V.34 selected | V.90 | `pf19` | 17 |
+| **§8.3.2–.6 MD, PP, S, SCR, TRN (all defer to V.34)** | V.90 | `pf1c` | 20 |
+| §9.3.1.5–.6, §9.3.2 analogue modem procedure | V.90 | `pf2a` | 34 |
+| §8.2 Phase 2 signals; INFO DPSK modulation | V.90 | `pf14` | 12 |
+| Table 10 — INFO1a; §8.2.4 line probing | V.90 | `pf18` | 16 |
+| §8.3.1 Ja; Table 12 — DIL descriptor | V.90 | `pf19`–`pf1b` | 17–19 |
+| §8.4.1 DIL construction | V.90 | `pf1c` | 20 |
+| Table 13 — Jd; §8.4.3 J′d; §8.4.4 Sd | V.90 | `pf1d` | 21 |
+| §8.4.5 TRN1d; §8.5 Phase 4 analogue | V.90 | `pf1e` | 22 |
+| §8.6 Phase 4 digital; Table 17 | V.90 | `pf21`–`pf24` | 25–28 |
+| §9.1.1 Use of bits in V.8 | V.90 | `pf24` | 28 |
+| **Figure 4 — Phase 2 timeline, all durations** | V.90 | `pf26` | 30 |
+| **§8.5 / §8.6 Phase 4 signals; Tables 14–17** | V.90 | `pf1e`–`pf24` | 22–28 |
+| **§9.4 Phase 4 procedure, both modems** | V.90 | `pf2b`–`pf2c` | 35–36 |
+| **§10.1.3.2 E; §10.1.3.9 MP modulation** | V.34 | `pf29`, `pf2a` | 33–34 |
+| **Figures 5 and 6 — Phase 3 timelines, all durations** | V.90 | `pf29` | 33 |
+
+Method, with the traps that cost time:
+
+1. **Labels — track the pen, not the document order.** Each `<div class="t ...">`
+   carries a true `x` from its CSS class; inside it, glyphs advance and `<span
+   class="_ _N">` elements reposition. Those spans are `._N{width:…}` **or**
+   `._N{margin-left:−…}`, and the negative ones move the pen BACKWARDS: on
+   Figure 5 the row at Im = −43 prints 393 second and draws it last. So document
+   order is not reading order either — accumulate the pen across widths, negative
+   margins and glyph advances, multiply by `.m0`'s transform scale, add the div's
+   `x`, and sort by that. A wide span also ends a number; a hair-width one is
+   intra-number kerning, so split on the width.
+2. **Geometry.** Read the axis ticks for scale and the row's own pen `x` for its
+   first column; screenshot, threshold and find the marks as connected components
+   where the labels are absent or the axis is ambiguous. On Figure 2-1 the ticks
+   are 2 units apart and the dots 1 — measuring that is what showed the lattice
+   was `Re+Im odd`, not the odd-integer grid that had been assumed. On Figure 5
+   the ticks are 4 apart on both axes, which is what showed the quarter is a
+   mod-4 sublattice and not a quadrant.
+3. **Cross-check.** Each row's labels from the text layer must equal the row read
+   off the image, in order and starting at the same column. Reading the image
+   alone misplaced `1101110`; a mis-scaled column pitch on Figure 5 put 15 of 23
+   rows at the wrong offset while every label was correct.
+4. **Assert the structure the spec fixes**, at module load, and check it in with
+   the table. For V.32bis that is the rotational invariants of the differential
+   coding — a shuffled map passes a bijection check but fails those. For PP it is
+   the 48-periodicity §10.1.3.6 claims but equation (10-1) has to SATISFY, which
+   is what catches a dropped `k mod 3 = 1` branch.
+5. **"The subset used for training" is not the outer corners.** Figure 1/V.32
+   circles A B C D at Y1Y2Q3Q4 = 0001, 0101, 1101, 1001 — so Q3Q4 = 01 and the four
+   points are (−3,−1), (1,−3), (3,1), (−1,3), not (±3,±3). Three things pin it and
+   all three are needed: Table 3's own coordinates for those labels, Table 1's
+   signal-state column for the quadrant, and the mean energy, which is 10 — the mean
+   energy of the whole 16-point constellation, so the conditioning signal is already
+   at the data burst's power where the corners would be 2.5 dB over it. A rotation-
+   closure check does NOT pin it: three of the four candidate Q3Q4 sets are closed.
+6. **A prose clause can carry a receiver requirement that reads like a
+   transmitter one.** §10.1.3.7's "S̄ shall begin with the transmission of point 0
+   rotated by 180 degrees" looks like a formatting rule for the transmitter. It is
+   the only thing in the Recommendation that lets a RECEIVER tell which of S's two
+   points its timing lock landed on — and the two answers differ by a reflection,
+   which negates every differential decode. Transcribe the whole clause, including
+   the sentences that look redundant.
+
+More, moved from HANDOFF.md's watch-outs:
+
+- **For a PROCEDURE, read the prose clause, not the figure.** Figure 5/V.90's
+  labels run left to right across two interleaved modem rows and invite reading
+  TRN1d before Sd; §9.3.1 says the reverse and is unambiguous. The figure is
+  still the right source for durations.
+- **A spec figure is not a spec table.** Prose clauses and gridded tables
+  transcribe; constellation figures refuse. Take the refusal — an invented map
+  that both ends agree on is exactly the caveat this backlog exists to remove.
+- **A CRC both ends compute the same way is not a checked CRC.** `v34-phase2-check`
+  simulates Figure 14 cell by cell and keeps the wrong orientation as a NEGATIVE
+  control, because a section that cannot fail is not a check. Anything else
+  transcribed from a figure gets the same treatment.

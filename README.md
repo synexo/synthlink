@@ -468,7 +468,10 @@ PCM noise rather than a tonal carrier.
 
 The 9600-and-above protocols are genuine ITU implementations written for this
 project. The modem behaves as it would on a real phone line whatever it is talking
-to and however the audio travels: nothing in it is tuned for the WebSocket.
+to and however the audio travels: nothing in it is tuned for the WebSocket. Every
+protocol in the menu has connected to a real hardware modem over a telephone
+adapter, with and without V.8 wherever a protocol can start either way
+(PROTOCOLS.md §0.1).
 
 **Error correction and compression.** V.22, V.22bis, V.32, V.32bis, V.34 and V.90
 can run **V.42** (LAPM) once the carrier is up, as a real modem of the period did.
@@ -483,7 +486,7 @@ the call carries on with plain async start/stop characters, which is also all
 V.21, Bell 103, V.23 and V.29 ever use: those predate it.
 
 **PROTOCOLS.md** is the authority on any of this: what is genuine versus
-simplified, the handshakes, the relaxed flags one by one, and the real-modem gap.
+simplified, the handshakes, and how each stands against real modems.
 
 ## Provenance
 
@@ -507,6 +510,7 @@ Guide's monthly list, used by permission. Full attribution and spec references:
 
 ## Documentation
 
-**PROTOCOLS.md** per-protocol scope · **PROTOIMPROVE.md** real-modem interop queue ·
-**FONTS.md** rendering · **PROVENANCE.md** sources · **HANDOFF.md** status ·
-**CLAUDE.md** working guide · **DEVLOG.md** history.
+**PROTOCOLS.md** per-protocol scope · **FONTS.md** rendering ·
+**PROVENANCE.md** sources · **HANDOFF.md** status and next steps ·
+**CLAUDE.md** working guide · **DEVLOG.md** history (older in
+**DEVLOG_HISTORICAL.md**).
