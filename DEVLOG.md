@@ -8,9 +8,10 @@ work). Most recent first.
 Documents age HANDOFF.md → DEVLOG.md → DEVLOG_HISTORICAL.md. This file holds the
 last few sessions only; when it grows past a handful, move the oldest to the TOP of
 DEVLOG_HISTORICAL.md's sessions (it is newest-first too). Explore that file only
-when what you need is not found elsewhere. Its first section archives the
-documents retired on 2026-12-01 (the old HANDOFF.md whole, PROTOIMPROVE.md,
-V92NOTES.md, 2WIRE.md and CLEANUP.md).
+when what you need is not found elsewhere. It opens with "How we got here", a
+short account of the whole project, then what the documents retired on
+2026-12-01 held that is nowhere else, then every older session condensed to a
+digest. When sessions move there, condense them the same way.
 
 ---
 
@@ -49,7 +50,12 @@ PROVENANCE.md or the spec-reading method were dropped. PROTOIMPROVE.md's open
 items and V92NOTES.md's assessment are in HANDOFF's forward list, its
 spec-reading method is PROTOCOLS.md Appendix A; 2WIRE.md (built) and CLEANUP.md
 (its document phases done here, its code phases now a HANDOFF item) are retired.
-All five are archived whole at the top of DEVLOG_HISTORICAL.md.
+DEVLOG_HISTORICAL.md was condensed the same day: a "How we got here" account of
+the project in two tracks, an archive section holding only what the retired
+documents had that is nowhere else, and every older session as a digest of what
+was asked, found, decided and rejected, with its numbers and code names and any
+later reversal (each checked against its original for identifiers and numbers).
+The verbatim text is in the repository's history.
 
 PROTOCOLS.md had fallen behind the code: §7 still said "no precoder" and "MP Type 1
 is not built", §8 listed DIL learning, robbed bit, pad and A-law as out of scope
@@ -64,7 +70,7 @@ in progress (`crates/datapump/src/v92/`, `docs/design/v92/`).
 
 Before → after: CLAUDE.md 65 → 35 KB; HANDOFF.md 172 → 37 KB;
 DEVLOG.md 262 → 9 KB; PROTOCOLS.md 135 → 182 KB (it took the protocol traps and
-the spec-reading appendix); DEVLOG_HISTORICAL.md 190 → 695 KB (the archive); root
+the spec-reading appendix); DEVLOG_HISTORICAL.md 190 → 155 KB (now holding 105 condensed sessions, from 443 KB of narrative); root
 .md files 12 → 8. `tools/tests/` is 94 files
 (CLEANUP.md counted 42): the likely next target.
 

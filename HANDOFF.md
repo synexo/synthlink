@@ -8,9 +8,9 @@ not to break. Assumes no memory of how we got here.
 - **Modem scope, real-modem results, protocol traps:** PROTOCOLS.md
 - **Fonts, terminal, dialects and their traps:** FONTS.md
 - **Sources and licences:** PROVENANCE.md, NOTICE
-- **History:** DEVLOG.md, then DEVLOG_HISTORICAL.md (whose first section is the
-  previous HANDOFF.md, whole, with PROTOIMPROVE.md, V92NOTES.md, 2WIRE.md and
-  CLEANUP.md)
+- **History:** DEVLOG.md, then DEVLOG_HISTORICAL.md (condensed: "How we got
+  here", what the retired documents held that is nowhere else, then every older
+  session as a digest)
 
 Documents age HANDOFF → DEVLOG → DEVLOG_HISTORICAL. This file says what is true
 now; when something here becomes history, it moves.
@@ -117,7 +117,7 @@ Ordered by gain for the work, highest first. Each says roughly how big it is.
 
 **2. The test suite and the comments** (the next planned target; medium, no
 behaviour change). `tools/tests/` is 94 files and runtime code was about half
-comment (CLEANUP.md's measurements are in DEVLOG_HISTORICAL's archive). Targets:
+comment (CLEANUP.md's measurements are in DEVLOG_HISTORICAL.md's archive section). Targets:
 runtime files at most 10% comment, harnesses at most 20% (CLAUDE.md rule 9). Fold
 each scaffold family (`v34-*-check`, `v90-*-check`, ...) into one file **without
 deleting an assertion**; add a shared `tools/tests/_assert.js` for new and touched

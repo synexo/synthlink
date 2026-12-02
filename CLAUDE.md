@@ -86,8 +86,10 @@ more than on this file, so these are numbers, not adjectives:
 - **PROVENANCE.md** — where code, specs and reference data came from; NOTICE is the
   attribution file that travels with the code.
 - **DEVLOG.md** — the last few sessions. Documents age HANDOFF → DEVLOG →
-  DEVLOG_HISTORICAL; DEVLOG_HISTORICAL.md's first section archives the documents
-  retired on 2026-12-01.
+  DEVLOG_HISTORICAL. DEVLOG_HISTORICAL.md is condensed: "How we got here", then
+  what retired documents held that is nowhere else, then session digests. When
+  sessions move there, condense them the same way (asked, found, decided,
+  rejected and why, numbers, code names, later reversals).
 - **GOOGLE-SYNC-SETUP.txt** — the operator's guide to the optional Drive sync (plain
   text because an operator reads it outside a repo).
 - **README.md** — human-facing front page.
@@ -234,7 +236,7 @@ headers cannot warn you about.
   SKIPs without the latter. A browser harness sampling across the cursor blink must
   time the gaps INSIDE the page (span > the 500 ms ON time).
 - **`uitest`**: `boot()` takes `clientId`/`session` for Drive sync (GIS and Drive
-  played in-page, nothing reaches Google) and `{ answerConnected: true }` for a live
+  played in-page, token requests counted in `window.__gis`, nothing reaches Google) and `{ answerConnected: true }` for a live
   carrier (bypass is the only carrier here). A live call has printed its banner:
   CLEAR the screen before asserting text at a row. `/status.json` is stubbed there,
   so it is asserted over real HTTP in `directtest`.
