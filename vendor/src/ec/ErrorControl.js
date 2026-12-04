@@ -44,13 +44,14 @@ class ErrorControl extends EventEmitter {
    * @param {number} o.bps       the line rate, for T401 (V.42 Appendix IV)
    * @param {string} [o.compression='both']  'both' | 'v44' | 'v42bis' | 'none'
    */
-  constructor({ role, protocol, bps, compression = 'both', declaredLapm = false }) {
+  constructor({ role, protocol, bps, compression = 'both', declaredLapm = false, farLateMs = 0 }) {
     super();
     this.protocol = protocol;
     this.stack = new Stack(role === 'originate' ? ORIGINATOR : ANSWERER, new L.Params({ t401Ms: L.t401For(bps || 2400) }));
     // Both ends said LAPM in V.8: detection still runs, but an ADP that does not
     // come is taken as lost on the line, not as a far end without V.42.
     if (declaredLapm) this.stack.declaredLapm();
+    if (farLateMs) this.stack.farEndLater(farLateMs);
     if (compression in COMPRESSION && COMPRESSION[compression] !== null) {
       this.stack.offerCompression(Compression.Both);
       if (compression === 'v44') this.stack.withoutV42bis();

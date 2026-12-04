@@ -63,7 +63,10 @@ const KEEP_DB = 1.0;          // BinModem's NOTHING_CANCELLED_DB
 const FLOOR = 1e-9;
 const NEAR_TAPS = 64;         // 8 ms at 8 kHz, BinModem's ECHO_SPAN_MS
 const FAR_TAPS = 64;          // BinModem's FAR_SPAN_MS is 4 ms; wider here for a smeared line
-const MAX_LAG = 2048;         // 256 ms: the furthest reflection searched for
+const MAX_LAG = 2048;         // 256 ms: the furthest reflection searched for, unless setReach
+// A caller that has measured the round trip widens it (an ATA's hybrid behind the
+// internet reflects a full round trip back); never past a second, the ring's room.
+const REACH_MAX = 8000;
 // Of training spent finding, before the far run exists. V.34's PP and TRN are
 // 1867 samples at 3429 baud, so this has to leave most of a short window to adapt.
 const FIND_SAMPLES = 800;
@@ -118,10 +121,16 @@ class EchoCanceller {
     this.heard = 0; this.left = 0; this._settled = 0;
     this.trainedDb = null;                     // what the settled half of training removed
     this.kept = false;
+    this.maxLag = MAX_LAG;                     // the search's reach (setReach)
     this.farLag = null;                        // where the far run was placed, or null
     this.farScore = null;                      // and what the search read there
     this._found = null;                        // the search's buffers while it runs
     this._job = null;                          // a search or replays in progress
+  }
+
+  /** The far end is `samples` away and back: search at least that far for its echo. */
+  setReach(samples) {
+    this.maxLag = Math.min(REACH_MAX, Math.max(MAX_LAG, Math.ceil(samples || 0) + 4 * FAR_TAPS));
   }
 
   /** Transmit sample n is x. Samples must be recorded in order. */
@@ -213,7 +222,7 @@ class EchoCanceller {
     for (const v of f.e) rxE += v * v;
     let best = -1, bestS = 0;
     const ce = [0, 0];
-    for (let L = NEAR_TAPS; L < MAX_LAG; L++) {
+    for (let L = NEAR_TAPS; L < this.maxLag; L++) {
       this._corrAt(f.e, n0, N, L, ce);
       const c = ce[0], te = ce[1];
       const sc = te > 1e-12 && rxE > 1e-12 ? (c * c) / (te * rxE) : 0;
@@ -342,4 +351,4 @@ class EchoCanceller {
   }
 }
 
-module.exports = { EchoCanceller, KEEP_DB, NEAR_TAPS, FAR_TAPS, MAX_LAG, FIND_SAMPLES, SETTLE_SAMPLES };
+module.exports = { EchoCanceller, REACH_MAX, KEEP_DB, NEAR_TAPS, FAR_TAPS, MAX_LAG, FIND_SAMPLES, SETTLE_SAMPLES };

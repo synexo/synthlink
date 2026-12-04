@@ -583,6 +583,20 @@ let flowBps = 0;                         // smoothed live throughput, shown on t
 // the speed dropdown. In direct mode the scope box becomes a throughput graph,
 // since there is no waveform to show.
 let linkMode = 'modem';
+// A SIP dial string is a destination too. It lives in #host whole, with 'sip' in
+// #port, so every `${host}:${port}` match keeps working; splitHP() undoes that
+// join and shownHP() is the only form that is ever displayed or remembered.
+let sipCall = false;               // this call is a SIP dial string, on a byte link
+const SIP_PORT = 'sip';
+const isSipHost = (h) => /^\s*sips?:/i.test(String(h || ''));
+function splitHP(v) {
+  const s = String(v || '');
+  if (isSipHost(s) && s.endsWith(':' + SIP_PORT)) return [s.slice(0, -SIP_PORT.length - 1), SIP_PORT];
+  return s.split(':');
+}
+const sipRedact = (h) => (window.SipDial ? window.SipDial.redact(h) : '') || 'sip:';
+const shownHP = (host, port) => (isSipHost(host) ? sipRedact(host) : `${host}:${port}`);
+const fieldHP = (host, port) => (isSipHost(host) ? host : `${host}:${port}`);
 // High-traffic mode. The server decides at off-hook and says so; when it does,
 // this call runs NO modem on the server: payload rides the socket as it does in
 // bypass, and the modem the caller sees and hears is a local pair in this tab —
@@ -1818,38 +1832,39 @@ function termEcho(str) {
 const MODEM_INIT = 'AT M1 Q0 E1 X4 &C1';
 
 // Per-protocol modulation-select command, keyed by the exact <select> option
-// value (an option may carry a sub-rate as "<proto>@<rate>"; none does today).
-// V.250's +MS=<carrier>,<automode>,<min_tx_rate>,<max_tx_rate>[,<min_rx_rate>,
-// <max_rx_rate>], pinned to the one modulation, rates as THIS end (the caller)
-// sends and receives them; the rx pair is there only where the two directions
-// differ (V.23's 75/1200, V.90's 33600 up / 56000 down). Automode is written 1
-// where V.8 can run, and msCommandsFor() turns it to 0 for a protocol this site
-// starts without V.8: automode is how a modem is told whether to negotiate.
-// Bell 103 is 0 always — V.8 has no bit for it. To add/adjust a protocol, edit
-// or add one line here.
-//   This table must name only options the menu offers: a resolved command sets
-//   the <select>, and a key with no <option> would leave the control blank. So a
-//   protocol dropped from the menu is dropped here too, which is why there is no
-//   V.29 row and no V.34 sub-rate rows — the protocol code for both is intact.
+// value. V.250's +MS=<carrier>,<automode>,<min_tx_rate>,<max_tx_rate>[,<min_rx_rate>,
+// <max_rx_rate>], as THIS end (the caller) would be given it; the rx pair only where
+// the directions differ (V.23, V.90). The menu's choice is the modem's highest: with
+// automode (V.8) it may settle on any lower modulation down to <min>, as a consumer
+// modem does, so <min> is 300; msCommandsFor() writes automode 0 and the carrier's
+// own lowest rate for a protocol this site starts without V.8. Bell 103 is 0 always
+// (V.8 has no bit for it). Name only options the menu offers: a resolved command
+// sets the <select>, and a key with no <option> would leave it blank.
 const MS_COMMANDS = {
   'Bell103':    'AT+MS=B103,0,300,300',
   'V21':        'AT+MS=V21,1,300,300',
-  'V22':        'AT+MS=V22,1,1200,1200',
-  'V22bis':     'AT+MS=V22B,1,2400,2400',
+  'V22':        'AT+MS=V22,1,300,1200',
+  'V22bis':     'AT+MS=V22B,1,300,2400',
   'V23':        'AT+MS=V23C,1,75,75,1200,1200',
-  'V32':        'AT+MS=V32,1,9600,9600',
-  'V32bis':     'AT+MS=V32B,1,14400,14400',
-  'V34':        'AT+MS=V34,1,33600,33600',
-  'V90':        'AT+MS=V90,1,33600,33600,56000,56000',
+  'V32':        'AT+MS=V32,1,300,9600',
+  'V32bis':     'AT+MS=V32B,1,300,14400',
+  'V34':        'AT+MS=V34,1,300,33600',
+  'V90':        'AT+MS=V90,1,300,33600,56000,56000',
   // 'direct' deliberately has no entry: +MS selects a *modulation*, and
   // modem-bypass mode has none. Inventing a token would be the one fake string
   // in a table of real ones, so it gets a plain-language line instead.
 };
 // Their start-up begins with V.8, so no site list can take it away.
 const V8_REQUIRED = ['V34', 'V90'];
+// Each carrier's transmit rates, for <min> and <max>; V.23 and V.90 take their
+// table strings' rates only. The order V.8 offers them in, best first.
+const MS_RATES = { Bell103: [300], V21: [300], V22: [1200], V22bis: [1200, 2400], V32: [4800, 9600],
+                   V32bis: [4800, 7200, 9600, 12000, 14400], V34: Array.from({ length: 14 }, (_, i) => 2400 * (i + 1)) };
+const MS_LADDER = ['V90', 'V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21'];
 
 /**
- * MS_COMMANDS as this site runs them: automode 0 where a call starts without V.8.
+ * MS_COMMANDS as this site runs them: automode 0, and the carrier's own lowest
+ * rate, where a call starts without V.8.
  * @param {string[]} skipV8  protocols the site starts without V.8
  * @returns {Object<string,string>} option value ⇒ canonical AT string
  */
@@ -1857,7 +1872,10 @@ function msCommandsFor(skipV8) {
   const out = {};
   for (const opt of Object.keys(MS_COMMANDS)) {
     const f = MS_COMMANDS[opt].split(',');
-    if (skipV8.includes(opt) && !V8_REQUIRED.includes(opt)) f[1] = '0';
+    if (skipV8.includes(opt) && !V8_REQUIRED.includes(opt) && f[1] === '1') {
+      f[1] = '0';
+      if (MS_RATES[opt]) f[2] = String(MS_RATES[opt][0]);
+    }
     out[opt] = f.join(',');
   }
   return out;
@@ -1882,10 +1900,16 @@ function servedList(name) {
 const WEB_SKIP_V8 = servedList('app-skip-v8');
 const WEB_SKIP_V42 = servedList('app-skip-v42');
 const MS_TABLE = msCommandsFor(WEB_SKIP_V8);
+// A typed AT+MS that differs from the site's string, for the protocol it named,
+// until the menu is changed by hand.
+let msOverride = null;
 /** What a call on this protocol runs, as the dial tells the server. */
 function callOptions(proto) {
-  return { v8: !WEB_SKIP_V8.includes(proto) || V8_REQUIRED.includes(proto),
-           v42: !WEB_SKIP_V42.includes(proto) };
+  const o = msOverride && msOverride.speed === proto ? msOverride.ms : null;
+  const v8 = o ? o.v8 : !WEB_SKIP_V8.includes(proto);
+  return { v8: proto !== 'Bell103' && (v8 || V8_REQUIRED.includes(proto)),
+           v42: !WEB_SKIP_V42.includes(proto),
+           minBps: o ? o.minBps : null, maxBps: o ? o.maxBps : null };
 }
 const DIRECT_ECHO = '[Telnet - Modem Bypassed]';
 // Modem-bypass has no +MS token, but it does have a command the user can type:
@@ -1911,17 +1935,15 @@ function echoMSCommand(sel) {
 //      Only these exact tokens: no other value of any of them (`M0`, `X3`) and
 //      no other register. They are decoration, so a table of five is honest and
 //      a parser that pretended to accept variants would not be.
-//   2. `AT+MS=<fields>` → selects the modulation, if the fields are a
-//      comma-boundary PREFIX of one of MS_COMMANDS' canonical strings. So
-//      `AT+MS=V34`, `AT+MS=V34,1`, `AT+MS=V34,1,33600` and the full
-//      `AT+MS=V34,1,33600,33600` all mean the same thing; `AT+MS=V34,0` and
-//      `AT+MS=V32,1,4800` mean nothing and are an ERROR rather than a
-//      quietly-approximated something. A prefix matching several menu entries
-//      (bare `AT+MS=V34`) resolves to the fastest, exactly as a bare `v34` does
-//      in a shared link.
-//      The table passed in is the site's (msCommandsFor), so automode must be
-//      what this site runs for that protocol: `AT+MS=V22B,1` is an ERROR where
-//      V.22bis starts without V.8, not a quiet override of the site's choice.
+//   2. `AT+MS=<carrier>[,<automode>[,<min>[,<max>]]]` → selects the modulation
+//      and, for the calls that follow, how the modem uses it. Omitted fields are
+//      the site's (msCommandsFor). Automode 1 is V.8, offering the carrier and
+//      those below it down to <min>; 0 is the carrier alone without V.8, an
+//      ERROR for V.34 and V.90 (their start-up is V.8), and 1 is an ERROR for
+//      Bell 103 (V.8 has no bit for it). <max> is one of the carrier's own rates
+//      (V.34's caps it), <min> a rate of what may be offered, not above <max>.
+//      V.23's and V.90's rate fields are their table strings'. Anything else
+//      (a rate a carrier does not have, a token we do not implement) is ERROR.
 //   3. `ATZ` → the modem-bypass entry (Telnet · max speed).
 //   4. `ATDT <host>[:<port>]` → set the destination and dial it. Port defaults
 //      to 23. The host is validated with the same rule the share link uses: a
@@ -1934,23 +1956,32 @@ function echoMSCommand(sel) {
 const AT_NOOP_TOKENS = ['&C1', 'M1', 'Q0', 'E1', 'X4'];
 
 /**
- * Resolve the argument list of an `AT+MS=` command to a <select> option value.
- * @param {string} fields   everything after the '=', e.g. "V34,0,33600"
+ * Resolve the argument list of an `AT+MS=` command.
+ * @param {string} fields   everything after the '=', e.g. "V34,1,9600,33600"
  * @param {Object<string,string>} msCommands  option value ⇒ canonical AT string
- * @returns {string} the option value, or '' if the fields name nothing
+ * @returns {{speed:string, ms:(null|{v8:boolean, minBps:?number, maxBps:?number})}|null}
+ *   the option value, and how it differs from the site's string (null: not at all)
  */
-function speedFromMSFields(fields, msCommands) {
-  const given = String(fields == null ? '' : fields).trim().toUpperCase().split(',')
-    .map((f) => f.trim());
-  // A trailing or doubled comma is not a shorter command, it is a malformed one.
-  if (given.some((f) => f === '')) return '';
-  const hits = Object.keys(msCommands).filter((opt) => {
-    const canon = String(msCommands[opt]).toUpperCase().replace(/^AT\+MS=/, '').split(',');
-    return given.length <= canon.length && given.every((f, i) => f === canon[i]);
-  });
-  // Several hits means a bare (or half-given) family name: take the fastest.
-  // MS_COMMANDS is written in menu order, so that is the last one.
-  return hits.length ? hits[hits.length - 1] : '';
+function msFromFields(fields, msCommands) {
+  const given = String(fields == null ? '' : fields).trim().toUpperCase().split(',').map((f) => f.trim());
+  if (given.some((f) => f === '')) return null;          // a trailing or doubled comma is malformed
+  const canonOf = (o) => String(msCommands[o]).toUpperCase().replace(/^AT\+MS=/, '').split(',');
+  const opt = Object.keys(msCommands).find((o) => canonOf(o)[0] === given[0]);
+  if (!opt) return null;
+  const canon = canonOf(opt), rates = MS_RATES[opt];
+  const auto = given.length > 1 ? given[1] : canon[1];
+  if (!/^[01]$/.test(auto) || (auto === '0' && V8_REQUIRED.includes(opt)) || (auto === '1' && opt === 'Bell103')) return null;
+  if (!rates) {
+    if (given.length > canon.length || !given.slice(2).every((f, i) => f === canon[2 + i])) return null;
+    return { speed: opt, ms: auto === canon[1] ? null : { v8: auto === '1', minBps: null, maxBps: null } };
+  }
+  if (given.length > 4 || !given.slice(2).every((f) => /^\d+$/.test(f))) return null;
+  const max = given.length > 3 ? +given[3] : rates[rates.length - 1];
+  const reach = auto === '1' ? MS_LADDER.slice(Math.max(0, MS_LADDER.indexOf(opt))).flatMap((p) => MS_RATES[p] || []) : rates;
+  const min = given.length > 2 ? +given[2] : (auto === canon[1] ? +canon[2] : reach.reduce((a, b) => Math.min(a, b)));
+  if (!rates.includes(max) || !reach.includes(min) || min > max) return null;
+  const same = auto === canon[1] && min === +canon[2] && max === +canon[3];
+  return { speed: opt, ms: same ? null : { v8: auto === '1', minBps: min, maxBps: max } };
 }
 
 /**
@@ -1982,6 +2013,7 @@ function parseATCommand(line, msCommands) {
     // parser stays pure: it only reports that a draw was asked for, and the
     // caller (which owns the directory) makes it.
     if (/^random$/i.test(dest)) return { k: 'dial', random: true };
+    if (/^sips?:\S+@\S+$/i.test(dest)) return { k: 'dial', host: dest, port: 'sip' };
     const m = dest.match(/^([A-Za-z0-9._-]+)(?::(\d{1,5}))?$/);
     if (!m || m[1].length > 253) return { k: 'error' };
     if (m[2] === undefined) return { k: 'dial', host: m[1], port: '23' };
@@ -2019,8 +2051,9 @@ function parseATCommand(line, msCommands) {
   // AT+MS=...
   const ms = body.match(/^\s*\+\s*ms\s*=\s*(.*)$/i);
   if (ms) {
-    const speed = speedFromMSFields(ms[1], msCommands);
-    return speed ? { k: 'speed', speed } : { k: 'error' };
+    const r = msFromFields(ms[1], msCommands);
+    if (!r) return { k: 'error' };
+    return r.ms ? { k: 'speed', speed: r.speed, ms: r.ms } : { k: 'speed', speed: r.speed };
   }
 
   // AT + cosmetic no-ops only. Spaces anywhere, any casing, any order.
@@ -2874,7 +2907,7 @@ function applyDialDest(host, port) {
   } else if (!manualMode) {
     manualMode = true; updateDestUI();
   }
-  if (manualMode) hostportEl.value = `${host}:${port}`;
+  if (manualMode) hostportEl.value = fieldHP(host, port);
 }
 
 /**
@@ -2926,6 +2959,7 @@ function runATCommand(line) {
     case 'speed':
       protocolEl.value = r.speed;
       prefs.set('protocol', r.speed);
+      msOverride = r.ms ? { speed: r.speed, ms: r.ms } : null;
       return termEcho('OK\r\n');
     case 'direct':
       protocolEl.value = 'direct';
@@ -2975,10 +3009,19 @@ function connect(opts) {
   const modemProto = at >= 0 ? sel.slice(0, at) : sel;
   const v34Rate = at >= 0 ? parseInt(sel.slice(at + 1), 10) : undefined;
   linkMode = sel === 'direct' ? 'direct' : 'modem';
+  // A SIP board's modem is on the server; this page gets its bytes, as bypass does.
+  sipCall = isSipHost(host);
+  if (sipCall) {
+    if (!window.SipDial || !window.SipDial.parse(host)) { termEcho('\r\nERROR\r\n'); return; }
+    // The remembered destination drops the password, so a redial from it has none.
+    const d = window.SipDial.parse(host);
+    if (d.user && !d.pass) termEcho('\r\n(no ;pass= in this dial string: a login will be refused)');
+    linkMode = 'direct';
+  }
   if (linkMode === 'modem') {
     config.modem.native.protocolPreference = [modemProto];
     config.modem.native.v8ModulationModes  = [modemProto];
-    if (modemProto === 'V34') config.modem.native.v34Rate = v34Rate || 33600;
+    if (modemProto === 'V34') config.modem.native.v34Rate = callOptions('V34').maxBps || v34Rate || 33600;
     // V.90 is asymmetric and single-rate here: 56000 down (PCM codewords from
     // the server, which is the digital modem) and 33600 up (genuine V.34, which
     // this browser side transmits). The upstream rate is pinned by the protocol
@@ -3029,7 +3072,7 @@ function connect(opts) {
 
   // ATDT dial line to the terminal (the human-readable destination). Skipped
   // when the call came from a typed ATDT — the user's own line is already there.
-  if (!opts || opts.echoDial !== false) termEcho(`\r\nATDT ${host}:${port}\r\n`);
+  if (!opts || opts.echoDial !== false) termEcho(`\r\nATDT ${shownHP(host, port)}\r\n`);
 
   // Build + start the originate modem. Deferred until the dial audio has played
   // so the DTMF/ringback don't overlap the carrier handshake tones.
@@ -3037,7 +3080,11 @@ function connect(opts) {
   // handshake, no audio — the link is up as soon as the TCP socket is.
   function startDirect() {
     if (!callLive(gen) || !sock || sock.readyState !== WebSocket.OPEN) return;
-    sock.send(JSON.stringify({ type: 'dial', host, port, link: 'direct', ...windowSize() }));
+    // A SIP board's modem is ours on the server: the menu's modulation is what it offers.
+    const co = callOptions(modemProto);
+    const offer = sel === 'direct' ? {} : { protocol: modemProto, v34Rate: co.maxBps || v34Rate, v8: co.v8, v42: co.v42, minBps: co.minBps || undefined };
+    sock.send(JSON.stringify(sipCall ? { type: 'dial', host, link: 'data', ...offer, ...windowSize() }
+                                     : { type: 'dial', host, port, link: 'direct', ...windowSize() }));
   }
 
   // A step of this call's dial sequence, announced to the server. Only a
@@ -3131,13 +3178,21 @@ function connect(opts) {
       simDsp.start();
     }
     dsp.on('silenceHangup', () => setStatus('carrier lost'));
+    dsp.on('carrierLost', () => setStatus('carrier lost'));
     dsp.start();
   }
 
   // Direct mode's equivalent of the DSP's `connected` event.
-  function directLinkUp() {
+  function directLinkUp(m) {
     carrier = true;
     carrierBps = 0;              // no carrier, so no rate to pace anything by
+    if (sipCall) {
+      const bps = Math.floor((m && m.bps) || 0);
+      setStatus(`SIP — connected${m && m.protocol ? ` (${m.protocol}${bps ? ' ' + bps : ''})` : ''}`);
+      setLed('up'); canvas.focus();
+      termEcho(`\r\nCONNECT${bps ? ' ' + bps : ''}\r\n`);
+      return;
+    }
     console.log('[link] DIRECT — modem bypassed');
     setStatus('telnet direct — connected (modem bypassed)');
     setLed('up'); canvas.focus();
@@ -3165,6 +3220,7 @@ function connect(opts) {
     setStatus('dialing…');
     // Off hook first: the answer says whether this call is simulated, and the
     // dial sequence below is the first thing that depends on it.
+    if (sipCall) { startDirect(); return; }   // the server resolves and dials it
     if (linkMode === 'modem') sock.send(JSON.stringify({ type: 'offhook' }));
     sock.send(JSON.stringify({ type: 'resolve', host }));   // ask the server for the IP to "dial"
     // See RESOLVE_DEADLINE_MS: the tone has to outlast the wait, so if the wait
@@ -3207,7 +3263,7 @@ function connect(opts) {
       }
       // In modem mode the DSP's own `connected` event drives the UI; in direct
       // mode the server's message is the only signal there is.
-      if (m.type === 'connected' && linkMode === 'direct') { directLinkUp(); return; }
+      if (m.type === 'connected' && linkMode === 'direct') { directLinkUp(m); return; }
       // Simulated: the local pair already put CONNECT on screen at its own
       // carrier; this says the BOARD is now dialled. Nothing to draw.
       if (m.type === 'connected' && m.simulated) return;
@@ -3452,6 +3508,7 @@ function cleanup() {
   showFavButton(false);            // heart out, "BBS" label back
   setLed('');
   linkMode = 'modem';              // scope box returns to the waveform view
+  sipCall = false;
   tpReset();
   // Back to the idle line — after a beat, so the reason the call ended stays
   // readable. Also refresh the dial totals: this call just changed them.
@@ -3478,7 +3535,7 @@ async function refreshDialStats() {
     // selection, and the counts are all that changed.
     else for (const o of bbsEl.options) {
       if (!o.dataset.hp) continue;
-      const [h, p] = o.dataset.hp.split(':');
+      const [h, p] = splitHP(o.dataset.hp);
       o.dataset.count = String(dialCount(h, p));
       o.textContent = bbsLabelText(o.dataset.name, o.dataset.hp, +o.dataset.count);
     }
@@ -3518,7 +3575,9 @@ if (shared.connect && shared.host) greetings.push(new Promise((r) => { _dialDeci
 // path that writes them funnels through here to persist the result and refresh
 // the favourite heart.
 function saveDest() {
-  prefs.set('dest', { host: hostEl.value.trim(), port: portEl.value.trim() || '23' });
+  // A SIP password is never remembered here; a favourite keeps it, by choice.
+  const h = hostEl.value.trim();
+  prefs.set('dest', { host: isSipHost(h) ? sipRedact(h) : h, port: portEl.value.trim() || '23' });
   // The manual field is a DISPLAY of the destination, never a second copy of it.
   //
   // connect() folds that field back into #host/#port first (commitHostPort), so
@@ -3532,12 +3591,14 @@ function saveDest() {
   // field. Picking a board from the directory afterwards updated #host/#port
   // correctly — and then Connect overwrote them from the stale field and
   // dialled the typed address again.
-  if (manualMode) hostportEl.value = `${hostEl.value.trim()}:${portEl.value.trim() || '23'}`;
+  if (manualMode) hostportEl.value = fieldHP(hostEl.value.trim(), portEl.value.trim() || '23');
   updateFavUI();
 }
 
 function commitHostPort() {
-  const [h, p] = hostportEl.value.trim().split(':');
+  const v = hostportEl.value.trim();
+  if (isSipHost(v)) { hostEl.value = v; portEl.value = SIP_PORT; saveDest(); return; }
+  const [h, p] = v.split(':');
   if (!h) return;
   hostEl.value = h.trim();
   portEl.value = (p || '').trim() || '23';
@@ -3555,7 +3616,7 @@ function updateDestUI() {
 bbsToggle.addEventListener('click', () => {
   if (!manualMode) {
     // Into manual: seed the field from whatever is currently selected.
-    hostportEl.value = `${hostEl.value.trim()}:${portEl.value.trim() || '23'}`;
+    hostportEl.value = fieldHP(hostEl.value.trim(), portEl.value.trim() || '23');
   } else {
     // Back to the directory: keep the typed destination if the directory can
     // actually SHOW it, and otherwise take the board the dropdown is displaying.
@@ -3604,7 +3665,7 @@ function updateFavUI() {
   if (!favBtn) return;
   const { name, host, port } = currentDest();
   const on = isFavorite(host, port);
-  const who = name || `${host}:${port}`;
+  const who = name || shownHP(host, port);
   favBtn.classList.toggle('is', on);
   // ♥ filled / ♡ outline, then ⋮ — the press opens a panel of options, not a toggle.
   favBtn.innerHTML = `<span class="favheart">${on ? '&#9829;' : '&#9825;'}</span>`
@@ -3950,7 +4011,7 @@ function commitBBSSelection() {
   if (!shown || !shown.value || isSentinel(shown.value)) return;
   const cur = `${hostEl.value.trim()}:${portEl.value.trim() || '23'}`;
   if (shown.value === cur) return;
-  const [h, p] = shown.value.split(':');
+  const [h, p] = splitHP(shown.value);
   hostEl.value = h; portEl.value = p || '23';
   saveDest();
 }
@@ -4070,6 +4131,7 @@ function bbsCountText(n) {
 
 function bbsLabelText(name, hp, count) {
   const c = bbsCountText(count);
+  if (isSipHost(hp)) hp = shownHP(...splitHP(hp));
   if (isMobile()) return `${name || hp}${c}`;
   return name ? `${name} · ${hp}${c}` : `${hp}${c}`;
 }
@@ -4207,7 +4269,7 @@ function renderBBS() {
     // Every sentinel is excluded: none of them names a destination, and
     // adopting one would put '@random'/'@guide'/'@sort-…' into #host.
     if (shown && shown.value && !isSentinel(shown.value)) {
-      const [h, p] = shown.value.split(':');
+      const [h, p] = splitHP(shown.value);
       hostEl.value = h; portEl.value = p || '23';
     }
   }
@@ -4236,7 +4298,7 @@ bbsEl.addEventListener('change', () => {
       const first = [...bbsEl.options].find((o) => o.value && !isSentinel(o.value));
       if (first) {
         bbsEl.value = first.value;
-        const [fh, fp] = first.value.split(':');
+        const [fh, fp] = splitHP(first.value);
         hostEl.value = fh; portEl.value = fp || '23';
         saveDest();
       }
@@ -4254,7 +4316,7 @@ bbsEl.addEventListener('change', () => {
     showToast(`Sorting by ${SORT_LABELS[guideSort()]}`);
     return;
   }
-  const [h, p] = bbsEl.value.split(':');
+  const [h, p] = splitHP(bbsEl.value);
   hostEl.value = h; portEl.value = p || '23';
   saveDest();
 });
@@ -4310,7 +4372,7 @@ async function loadBBS() {
     // in it yet. Redraw it — but only if the page is still idle: an autoconnect
     // or a fast Connect press may already have moved it on.
     if (statusEl.textContent.startsWith('ready —')) setStatus(readyText());
-    if (manualMode) hostportEl.value = `${hostEl.value}:${portEl.value || '23'}`;
+    if (manualMode) hostportEl.value = fieldHP(hostEl.value, portEl.value || '23');
     maybeAutoConnect();
   } catch (e) {
     bbsEl.innerHTML = '<option>(directory unavailable)</option>';
@@ -5857,8 +5919,8 @@ const WHATSNEW_KEY = 'whatsnewSeen';
     const host = hostEl.value.trim();
     // No destination yet (the directory failed and nothing was typed) — offer the
     // home link alone rather than a link that dials the empty string.
-    bbsRow.hidden = !host;
-    if (!host) return;
+    bbsRow.hidden = !host || isSipHost(host);
+    if (bbsRow.hidden) return;
     const port = portEl.value.trim() || '23';
     // On by default (the checkbox's `checked` attribute in index.html): someone
     // sharing a board almost always means "go and see this", and the prompt makes
@@ -6096,6 +6158,7 @@ listenBtn.addEventListener('click', () => {
   showToast(`Speaker: ${LISTEN_LABEL[monitor.mode]}`);
 });
 protocolEl.addEventListener('change', () => {
+  msOverride = null;
   prefs.set('protocol', protocolEl.value);
   echoMSCommand(protocolEl.value);
 });

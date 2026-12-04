@@ -38,6 +38,7 @@ function jitter(dst, f32) {
 function run(label, payloadDown, payloadUp, opts = {}) {
   const A = new V90('originate');       // analogue modem — browser side
   const B = new V90('answer');          // digital modem — server side
+  if (opts.digital) opts.digital(B);
   let rA = [], rB = [], readyA = false, readyB = false;
   let readyIterA = -1, readyIterB = -1;
   A.on('ready', () => { readyA = true; });
@@ -73,6 +74,12 @@ function run(label, payloadDown, payloadUp, opts = {}) {
               `(${rA.length}B) got=${JSON.stringify(gotDown.slice(0, 48))}`);
   console.log(`  up   (analogue→digital, V.34 33.6k) ${okUp ? 'OK ✅' : 'FAIL ❌'} ` +
               `(${rB.length}B) got=${JSON.stringify(gotUp.slice(0, 48))}`);
+  if (opts.upstreamBaud) {
+    const ok = A.up.negotiatedSymbolRate === opts.upstreamBaud && B.up.negotiatedSymbolRate === opts.upstreamBaud;
+    console.log(`  upstream symbol rate: analogue ${A.up.negotiatedSymbolRate}, digital ${B.up.negotiatedSymbolRate} ` +
+                `(want ${opts.upstreamBaud}) ${ok ? 'OK ✅' : 'FAIL ❌'}`);
+    if (!ok) return false;
+  }
   return okDown && okUp && readyA && readyB;
 }
 
@@ -86,6 +93,23 @@ all &= run('short', 'SynthLink BBS - V.90 at 56000 bit/s\r\n', 'user keystrokes\
 all &= run('longer',
   'ANSI \x1b[2J\x1b[H downstream at fifty-six kilobits per second 0123456789 '.repeat(40),
   'The quick brown fox jumps over the lazy dog '.repeat(6));
+
+// ── The upstream symbol rate follows INFO0d bit 40 (Table 7) ────────────────
+// A digital modem that cannot receive 3429 upstream (bit 40 = 0, as libv90modem's)
+// must be asked for 3200, and both ends must then run the upstream at 3200.
+// Asking it for 3429 anyway is what a real one hung up on, at the start of Phase 3.
+console.log('\n──────── upstream at 3200: a digital modem without 3429 ────────');
+{
+  const P2 = require(path.join(ROOT, 'vendor/src/dsp/protocols/V34Phase2'));
+  const V90P2 = require(path.join(ROOT, 'vendor/src/dsp/protocols/V90Phase2'));
+  const no3429 = (B) => {
+    const orig = B._info0dBits.bind(B);
+    B._info0dBits = () => { const f = P2.parseInfo(V90P2.INFO0D, orig()); f.upstream3429 = 0; return P2.buildInfo(V90P2.INFO0D, f); };
+  };
+  all &= run('INFO0d bit 40 = 0', 'downstream with the upstream at 3200\r\n', 'upstream at 3200\r\n',
+             { digital: no3429, upstreamBaud: 3200 });
+  all &= run('INFO0d bit 40 = 1 (ours)', 'downstream\r\n', 'up\r\n', { upstreamBaud: 3429 });
+}
 
 // ── Phase 4 really is load-bearing ──────────────────────────────────────────
 // Change the constellation the analogue modem asks for and confirm the digital

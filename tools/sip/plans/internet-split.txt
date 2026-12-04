@@ -1,0 +1,26 @@
+# Which direction, and which kind of jitter, breaks the real modem. Run
+# 2026-12-02_17-00-10 (plans\internet.txt) failed V.90, V.34 and V.22bis once
+# jitter was on, while our own receive side, behind its jitter buffer, saw no gap
+# and no late packet: the damage looked to be on the way to the ATA, in its own
+# buffer. That run's jitter gave every packet its own delay, which reorders about a
+# third of 20 ms packets; netsim.js now keeps packets in order by default, with
+# the jitter wandering from packet to packet, and reorder=1 is the old model.
+# dir=tx is the simulated internet toward the ATA only, dir=rx toward answer.js.
+#
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-internet.ps1 -Port COM10 -Plan tools\sip\plans\internet-split.txt
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto auto --jitter 60                                              | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=40                     | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=40,dir=rx,reorder=1    | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=40,dir=tx,reorder=1    | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=40,dir=tx              | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=40,loss=0.5            | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60                                               | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=40                      | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=40,dir=rx,reorder=1     | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=40,dir=tx,reorder=1     | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=40,dir=tx               | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=40,loss=0.5             | AT&F;ATX0              | 16 | 1
+--proto V22bis --jitter 60 --sim delay=60,jitter=40                   | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1
+--proto V22bis --jitter 60 --sim delay=60,jitter=40,dir=tx,reorder=1  | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1

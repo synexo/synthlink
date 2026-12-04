@@ -5,7 +5,7 @@
 //
 //   node tools/sip/replay.js <capture dir> [--proto P] [--dsp-log debug] [--ptime 30]
 //        [--until secs] [--v34-rate R] [--v90-rate R] [--gain dB] [--tx-gain dB]
-//        [--v32-trellis] [--watch f,..] [--trace m,..]
+//        [--v32-trellis] [--watch f,..] [--trace m,..] [--role answer|originate] [--v8 off]
 //
 // answer.js runs the modem on the gateway's clock: each RTP packet received is
 // that many samples of line time, and the modem transmits exactly that much in
@@ -31,8 +31,12 @@ const dir = argv.find((a, i) => !a.startsWith('--') && !(i > 0 && argv[i - 1].st
 if (!dir) { console.error('usage: replay.js <capture dir> [--proto P] [--dsp-log L] [--ptime ms] [--until s]'); process.exit(2); }
 
 const AUTO = ['V90', 'V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21'];
+const callLog = (() => { try { return fs.readFileSync(path.join(dir, 'call.log'), 'utf8'); } catch (_) { return ''; } })();
+// --role originate: a dial.js capture (its call.log says "role originate"), our modem calling.
+const role = opt('--role', /^role originate/m.test(callLog) ? 'originate' : 'answer');
 const proto = opt('--proto', path.basename(path.resolve(dir)).split('_').pop());
-const menu = proto === 'auto' ? AUTO : [proto];
+const menu = role === 'originate' && proto === 'auto' ? require('../../lib/sip/ModemLeg').CALL
+           : proto === 'auto' ? AUTO : [proto];
 
 const config = require('../../vendor/synthlink-config');
 const nat = config.modem.native;
@@ -60,7 +64,7 @@ nat.v8ModulationModes = menu.slice();
 // answer.js's --v8 off and --ec off, read back from its call.log ("V.8 off", "V.42 off").
 {
   const logTxt = (() => { try { return fs.readFileSync(path.join(dir, 'call.log'), 'utf8'); } catch (_) { return ''; } })();
-  nat.enableV8 = !/\bV\.8 off\b/.test(logTxt);
+  nat.enableV8 = !/\bV\.8 off\b/.test(logTxt) && opt('--v8', 'on') !== 'off';
   nat.errorControl = { ...nat.errorControl, enabled: !/\bV\.42 off\b/.test(logTxt) };
 }
 nat.v90Rate = +opt('--v90-rate', 56000);
@@ -73,12 +77,16 @@ function wav(file) {
   const b = fs.readFileSync(file);
   const i = b.indexOf('data');
   const fmt = b.readUInt16LE(20);
-  return { octets: b.subarray(i + 8, i + 8 + b.readUInt32LE(i + 4)), law: fmt === 6 ? 'PCMA' : 'PCMU' };
+  // A capture whose answer.js was stopped mid-call never had its size written: take the rest.
+  const n = b.readUInt32LE(i + 4) || b.length - i - 8;
+  return { octets: b.subarray(i + 8, i + 8 + n), law: fmt === 6 ? 'PCMA' : 'PCMU' };
 }
 const rx = wav(path.join(dir, 'rx.wav')), tx = wav(path.join(dir, 'tx.wav'));
 const c = codec(rx.law);
 nat.v90Law = c.law;
-const spp = +opt('--ptime', 30) * 8;
+const pktFromLog = /rx packets of (\d+) samples/.exec(callLog);
+const spp = opt('--ptime', null) !== null ? +opt('--ptime', 30) * 8 : pktFromLog ? +pktFromLog[1] : 240;
+const preTx = +((/first rx after (\d+) tx samples/.exec(callLog) || [])[1] || 0);
 // --gain dB scales what was received, for a diagnosis that asks "is it the level?".
 // The transmit then parts from tx.wav where the modem decides differently.
 const gain = Math.pow(10, +opt('--gain', 0) / 20);
@@ -90,13 +98,19 @@ if (txGainDb === null) {
   try { const m = /tx gain (-?[\d.]+) dB/.exec(fs.readFileSync(path.join(dir, 'call.log'), 'utf8')); txGainDb = m ? m[1] : 0; } catch (_) { txGainDb = 0; }
 }
 const txGain = Math.pow(10, +txGainDb / 20);
+// answer.js's --rx-gain and --noise, from call.log, with its seeds: the same line again.
+const { impairment } = require('./impair');
+const rxGainLog = +((/rx gain (-?[\d.]+) dB/.exec(callLog) || [])[1] || 0), noiseLog = (/noise (-?[\d.]+) dBm0/.exec(callLog) || [])[1];
+const rxImpair = impairment(rxGainLog, noiseLog, 1);
+const txNoise = /_(V90|auto)$/.test(path.basename(path.resolve(dir))) ? null : impairment(0, noiseLog, 2);
 
 const t0 = Date.now();
 const stamp = () => `${((Date.now() - t0) / 1000).toFixed(2)}s`;
-const dsp = new ModemDSP('answer');
+const dsp = new ModemDSP(role);
 let sent = 0, diverged = null;
 dsp.on('audioOut', (f32) => {
   if (txGain !== 1) f32 = f32.map((v) => v * txGain);
+  if (txNoise) f32 = txNoise(Float32Array.from(f32));
   const o = c.encode(f32);
   for (let i = 0; i < o.length && diverged === null; i++) {
     if (sent + i >= tx.octets.length) break;
@@ -119,6 +133,7 @@ if (trellis) {
   hs._selectProtocol = (...a) => { const r = sel(...a); const p = hs._protocol; if (p && p.setTrellis) p.setTrellis(true); return r; };
 }
 dsp.start({ txClock: 'external' });
+if (preTx) dsp.clockTx(preTx);     // what the calling modem sent on its own clock first
 
 const watch = (opt('--watch', '') || '').split(',').filter(Boolean);
 let lastWatch = '';
@@ -161,6 +176,7 @@ const timer = setInterval(() => {
   while (at < Math.min(rx.octets.length, until) && at / spp < due) {
     const f = c.decode(rx.octets.subarray(at, at + spp));
     if (gain !== 1) for (let i = 0; i < f.length; i++) f[i] *= gain;
+    if (rxImpair) rxImpair(f);
     if (txFirst) { dsp.clockTx(f.length); dsp.receiveAudio(f); } else { dsp.receiveAudio(f); dsp.clockTx(f.length); }
     at += spp;
     hook(); inspect();

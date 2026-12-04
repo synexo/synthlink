@@ -2273,6 +2273,9 @@ var SynthModemDSP = (() => {
             // call lost. 750 × 20ms = 15 seconds. Increase if your BBS has
             // long pauses between screens.
             silenceHangupPackets: 750,
+            // A modem's S10: in data mode, the far end's carrier gone this long ends
+            // the call ("lost carrier"). Read from protocols that expose carrierOn.
+            carrierLossMs: 1400,
             // Per-protocol carrier frequencies (Hz). These match ITU-T specs
             // but can be tweaked for gateway quirks.
             // V22bis and V23 entries kept for the TESTING-status classes;
@@ -4105,11 +4108,12 @@ var SynthModemDSP = (() => {
   var require_FskCommon = __commonJS({
     "vendor/src/dsp/protocols/FskCommon.js"(exports, module) {
       "use strict";
-      var { TONE_AMP } = require_LineLevel();
+      var { TONE_AMP, rmsAt } = require_LineLevel();
       var { EventEmitter } = require_events();
       var config = require_config();
       var { BiquadFilter, SinglePoleLPF, TWO_PI } = require_Primitives();
       var SR = config.rtp.sampleRate;
+      var LVL_A = 0.01;
       var FskModulator = class {
         constructor({ markFreq, spaceFreq, baud, amplitude = TONE_AMP }) {
           this._markFreq = markFreq;
@@ -4321,8 +4325,32 @@ var SynthModemDSP = (() => {
           this._voteOnes = 0;
         }
       };
+      var CD_ON_DBM0 = -44;
+      var CD_OFF_DBM0 = -48;
+      function bandpass(f0, bw) {
+        const w = TWO_PI * f0 / SR, q = f0 / bw, al = Math.sin(w) / (2 * q), a0 = 1 + al;
+        return { b0: al / a0, b2: -al / a0, a1: -2 * Math.cos(w) / a0, a2: (1 - al) / a0, x1: 0, x2: 0, y1: 0, y2: 0 };
+      }
+      function biquad(f, x) {
+        const y = f.b0 * x + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2;
+        f.x2 = f.x1;
+        f.x1 = x;
+        f.y2 = f.y1;
+        f.y1 = y;
+        return y;
+      }
+      function bpGain2(fs, f) {
+        const w = TWO_PI * f / SR;
+        let g = 1;
+        for (const c of fs) {
+          const nr = c.b0 + c.b2 * Math.cos(2 * w), ni = -c.b2 * Math.sin(2 * w);
+          const dr = 1 + c.a1 * Math.cos(w) + c.a2 * Math.cos(2 * w), di = -c.a1 * Math.sin(w) - c.a2 * Math.sin(2 * w);
+          g *= (nr * nr + ni * ni) / (dr * dr + di * di);
+        }
+        return g;
+      }
       var CoherentFskDemodulator = class extends EventEmitter {
-        constructor({ markFreq, spaceFreq, baud, cutoffDbm0 = -30 }) {
+        constructor({ markFreq, spaceFreq, baud }) {
           super();
           this._markFreq = markFreq;
           this._spaceFreq = spaceFreq;
@@ -4338,23 +4366,23 @@ var SynthModemDSP = (() => {
           this._dotIm = [0, 0];
           this._winPtr = 0;
           this._baudInc = baud;
-          this._sixtyThresh = Math.floor(SR * 0.6);
+          this._voteThresh = Math.floor(SR * 0.8);
           this._spsThresh = SR;
-          this._startBitSeed = Math.floor(SR * 0.3);
-          const refPower = 0.125;
-          const dcBlockerCorrection = -5.3;
-          const onDbm0 = cutoffDbm0 + 2.5 + dcBlockerCorrection;
-          const offDbm0 = cutoffDbm0 - 2.5 + dcBlockerCorrection;
-          this._carrierOnPower = refPower * Math.pow(10, onDbm0 / 10);
-          this._carrierOffPower = refPower * Math.pow(10, offDbm0 / 10);
-          this._powerAlpha = 1 - Math.exp(-1 / (this._winLen * 4));
+          this._startBitSeed = Math.floor(SR * 0.5);
+          this._lvl = [0, 0];
+          const f0 = Math.sqrt(markFreq * spaceFreq), bw = Math.max(200, 2 * Math.abs(markFreq - spaceFreq));
+          this._bp = [bandpass(f0, bw), bandpass(f0, bw)];
+          const g2 = Math.min(bpGain2(this._bp, markFreq), bpGain2(this._bp, spaceFreq));
+          this._carrierOnPower = g2 * rmsAt(CD_ON_DBM0) ** 2;
+          this._carrierOffPower = g2 * rmsAt(CD_OFF_DBM0) ** 2;
+          this._powerAlpha = 1 - Math.exp(-1 / Math.max(64, this._winLen * 4));
           this._powerEst = 0;
           this._lastSample = 0;
           this._signalPresent = 0;
           this._baudPhase = 0;
           this._framePos = -2;
           this._frameInProg = 0;
-          this._lastBit = -1;
+          this._vote = 0;
           this._preRoll = 0;
         }
         /** Reset all per-call state. */
@@ -4369,12 +4397,14 @@ var SynthModemDSP = (() => {
           }
           this._winPtr = 0;
           this._powerEst = 0;
-          this._lastSample = 0;
+          for (const f of this._bp) {
+            f.x1 = f.x2 = f.y1 = f.y2 = 0;
+          }
           this._signalPresent = 0;
           this._baudPhase = 0;
           this._framePos = -2;
           this._frameInProg = 0;
-          this._lastBit = -1;
+          this._vote = 0;
           this._preRoll = 0;
         }
         /** True if carrier is currently detected. */
@@ -4403,16 +4433,15 @@ var SynthModemDSP = (() => {
             this._phaseSpace += this._phaseIncSpace;
             if (this._phaseMark >= TWO_PI) this._phaseMark -= TWO_PI;
             if (this._phaseSpace >= TWO_PI) this._phaseSpace -= TWO_PI;
-            const dc = x - this._lastSample;
-            this._lastSample = x;
-            this._powerEst += this._powerAlpha * (dc * dc - this._powerEst);
+            const y = biquad(this._bp[1], biquad(this._bp[0], x));
+            this._powerEst += this._powerAlpha * (y * y - this._powerEst);
             if (this._signalPresent > 0) {
               if (this._powerEst < this._carrierOffPower) {
                 if (--this._signalPresent <= 0) {
                   this._baudPhase = 0;
                   this._framePos = -2;
                   this._frameInProg = 0;
-                  this._lastBit = -1;
+                  this._vote = 0;
                   if (++winPtr >= winLen) winPtr = 0;
                   continue;
                 }
@@ -4431,14 +4460,18 @@ var SynthModemDSP = (() => {
                 continue;
               }
               this._signalPresent = 1;
+              this._lvl[0] = this._lvl[1] = 0;
               this._baudPhase = 0;
               this._framePos = -2;
               this._frameInProg = 0;
-              this._lastBit = -1;
+              this._vote = 0;
             }
             const sumMark = this._dotRe[0] * this._dotRe[0] + this._dotIm[0] * this._dotIm[0];
             const sumSpace = this._dotRe[1] * this._dotRe[1] + this._dotIm[1] * this._dotIm[1];
-            const baudstate = sumMark > sumSpace ? 1 : 0;
+            const L = this._lvl;
+            if (!L[0]) L[0] = L[1] = Math.max(sumMark, sumSpace, 1e-12);
+            const baudstate = sumMark * L[1] > sumSpace * L[0] ? 1 : 0;
+            L[1 - baudstate] += LVL_A * ((baudstate ? sumMark : sumSpace) - L[1 - baudstate]);
             this._processFrameBit(baudstate);
             if (++winPtr >= winLen) winPtr = 0;
           }
@@ -4447,12 +4480,7 @@ var SynthModemDSP = (() => {
         /**
          * Per-sample UART character framer.
          *
-         * Faithful port of spandsp fsk.c's FSK_FRAME_MODE_FRAMED case,
-         * using integer baud-phase arithmetic for exactness.
-         *
-         *   Per-sample increment = baud (bps)
-         *   60% threshold        = SR * 0.6
-         *   100% threshold       = SR
+         * After spandsp fsk.c's FSK_FRAME_MODE_FRAMED case, read at bit centres.
          *
          * Sub-sample accuracy is preserved by subtracting (not zeroing)
          * the SR threshold at each bit boundary, carrying the fractional
@@ -4465,7 +4493,7 @@ var SynthModemDSP = (() => {
               this._baudPhase = this._startBitSeed;
               this._framePos = -1;
               this._frameInProg = 0;
-              this._lastBit = -1;
+              this._vote = 0;
             }
             return;
           }
@@ -4477,34 +4505,27 @@ var SynthModemDSP = (() => {
             this._baudPhase += this._baudInc;
             if (this._baudPhase >= this._spsThresh) {
               this._framePos = 0;
-              this._lastBit = -1;
+              this._vote = 0;
               this._baudPhase -= this._spsThresh;
             }
             return;
           }
           this._baudPhase += this._baudInc;
-          if (this._baudPhase >= this._sixtyThresh) {
-            if (this._lastBit < 0) this._lastBit = baudstate;
-            if (this._lastBit !== baudstate) {
-              this._framePos = -2;
-              return;
-            }
-            if (this._baudPhase >= this._spsThresh) {
-              if (this._framePos > 7) {
-                if (baudstate === 1) {
-                  this.emit("data", Buffer.from([this._frameInProg & 255]));
-                }
-                this._framePos = -2;
-                this._frameInProg = 0;
-              } else {
-                this._frameInProg |= (baudstate & 1) << this._framePos;
-                this.emit("bit", baudstate);
-                this._framePos++;
-              }
-              this._baudPhase -= this._spsThresh;
-              this._lastBit = -1;
-            }
+          if (this._baudPhase < this._voteThresh) return;
+          this._vote += baudstate ? 1 : -1;
+          if (this._baudPhase < this._spsThresh) return;
+          const bit = this._vote > 0 ? 1 : this._vote < 0 ? 0 : baudstate;
+          if (this._framePos > 7) {
+            if (bit === 1) this.emit("data", Buffer.from([this._frameInProg & 255]));
+            this._framePos = -2;
+            this._frameInProg = 0;
+          } else {
+            this._frameInProg |= bit << this._framePos;
+            this.emit("bit", bit);
+            this._framePos++;
           }
+          this._baudPhase -= this._spsThresh;
+          this._vote = 0;
         }
       };
       module.exports = { FskModulator, FskDemodulator, CoherentFskDemodulator, SR };
@@ -4618,6 +4639,10 @@ var SynthModemDSP = (() => {
         get carrierDetected() {
           return this.demodulator.carrierDetected;
         }
+        /** Circuit 109 in data mode, for the lost-carrier hangup. */
+        get carrierOn() {
+          return this.demodulator.carrierDetected;
+        }
         /**
          * Read-only, for the status line. Like Bell 103, V.21 has NO training
          * sequence — 300 baud on two tones has nothing to equalise — so both ends
@@ -4689,6 +4714,7 @@ var SynthModemDSP = (() => {
       var ANSAM_PEAK = TONE_AMP * 1.2 / Math.sqrt(1.02);
       var ANS_PURITY = 0.5;
       var ANS_FLOOR = 155e-5;
+      var AM_DEPTH_MIN = 0.1;
       var ANSAM_AM_FREQ = 15;
       var ANSAM_REVERSAL_MS = 450;
       var AnsamGenerator = class {
@@ -4831,7 +4857,16 @@ var SynthModemDSP = (() => {
           }
           if (this._state === ST.HEARD_ANSAM) {
             this._stateTimer -= len;
+            this._ansEnvelope(samples);
             if (this._stateTimer <= 0) {
+              const depth = this._amDepth();
+              if (depth < AM_DEPTH_MIN) {
+                log.info(`${this._tag} V.8: plain ANS (15 Hz depth ${depth.toFixed(3)}) \u2014 not V.8`);
+                this._fskTxOn = false;
+                this._setState(ST.PARKED);
+                this.emit("non-v8");
+                return;
+              }
               this._originateStartCm();
             }
           }
@@ -4951,6 +4986,34 @@ var SynthModemDSP = (() => {
           this._setState(ST.WAIT_1S);
           this._initV21Tx("originate");
           this._negTimer = Math.round(CM_WAIT_TIMEOUT_MS * SR / 1e3);
+        }
+        /** The tone's envelope through Te, as 1 ms means of |x|. */
+        _ansEnvelope(samples) {
+          const e = this._env || (this._env = { acc: 0, k: 0, pts: [] });
+          for (let i = 0; i < samples.length; i++) {
+            e.acc += Math.abs(samples[i]);
+            if (++e.k === SR / 1e3) {
+              e.pts.push(e.acc / e.k);
+              e.acc = 0;
+              e.k = 0;
+            }
+          }
+        }
+        /** The envelope's 15 Hz component against its mean: ANSam's is 0.2, plain ANS's 0. */
+        _amDepth() {
+          const pts = this._env && this._env.pts || [];
+          this._env = null;
+          if (pts.length < 200) return 1;
+          let m = 0;
+          for (const v of pts) m += v;
+          m /= pts.length;
+          let re = 0, im = 0;
+          for (let i = 0; i < pts.length; i++) {
+            const a = 2 * Math.PI * ANSAM_AM_FREQ * i / 1e3;
+            re += (pts[i] - m) * Math.cos(a);
+            im -= (pts[i] - m) * Math.sin(a);
+          }
+          return m > 0 ? 2 * Math.hypot(re, im) / pts.length / m : 1;
         }
         _driveOriginateCi(samples) {
           const len = samples.length;
@@ -5334,6 +5397,10 @@ var SynthModemDSP = (() => {
         get carrierDetected() {
           return this.demodulator.carrierDetected;
         }
+        /** Circuit 109 in data mode, for the lost-carrier hangup. */
+        get carrierOn() {
+          return this.demodulator.carrierDetected;
+        }
         /**
          * Read-only, for the status line. Bell 103 has NO training sequence — there is
          * nothing to equalise at 300 baud on two tones — so both ends simply bring up
@@ -5589,6 +5656,8 @@ var SynthModemDSP = (() => {
       } = require_V22RxRRC();
       var RX_AMP_SCALE = 32768;
       var EQUALIZER_LEN = 17;
+      var ERR_LONG_BAUDS = 512;
+      var S1_CLAMP_BAUDS = 24;
       var EQUALIZER_PRE_LEN = 8;
       var EQUALIZER_DELTA = 0.25;
       var LMS_LEAK_RATE = 0.9999;
@@ -5735,6 +5804,11 @@ var SynthModemDSP = (() => {
           this._sixteenWayDecisions = false;
           this._negotiatedBitRate = 1200;
           this._bitRate = bitRate;
+          this._rtHunt = false;
+          this._rtArmed = false;
+          this._s1Repeats = 0;
+          this._prevZ = { re: 0, im: 0 };
+          this._errLong = 0;
           this._uartState = "IDLE";
           this._uartBits = [];
           this._uartCount = 0;
@@ -5776,6 +5850,46 @@ var SynthModemDSP = (() => {
         get symbolLevel() {
           return this._symbolMagLevel;
         }
+        /**
+         * S1 (spandsp lines 555-577): 50+ bauds of 00/11 alternation, at its end, is a
+         * §6.4 retrain; the receiver restarts as from the start-up's S1.
+         */
+        _s1Retrain(rawBits) {
+          if ((this._lastRawBits ^ rawBits) === 3) {
+            this._s1Repeats++;
+            return false;
+          }
+          const hit = this._s1Repeats >= 50 && (this._lastRawBits === 3 || this._lastRawBits === 0);
+          this._s1Repeats = 0;
+          if (!hit) return false;
+          this._patternRepeats = 0;
+          this._trainingCount = this._callingParty ? msToSymbols(100) : 0;
+          this._training = RX_TRAINING.SCRAMBLED_ONES_AT_1200;
+          this._negotiatedBitRate = 2400;
+          this._sixteenWayDecisions = false;
+          this._rtHunt = false;
+          this._errLong = 0;
+          this._equalizerCoefficientReset();
+          this._carrierPhaseRate = this._carrierBaseRate;
+          this._carrierTrackI = this._callingParty ? CARRIER_TRACK_I_CALLER : CARRIER_TRACK_I_ANSWERER;
+          if (this._debugSink) this._debugSink({ type: "retrain", t: this._totalSamples / SR });
+          this.emit("retrain-s1");
+          return true;
+        }
+        /** Mean squared slicer error in data mode; 1 is the squared distance to a decision boundary. */
+        get errLong() {
+          return this._errLong;
+        }
+        /** §6.4: restart the equaliser and decode nothing until the far end's S1. */
+        retrainRx() {
+          this._training = RX_TRAINING.NORMAL_OPERATION;
+          this._carrierTrackI = CARRIER_TRACK_I_NORMAL;
+          this._carrierPhaseRate = this._carrierBaseRate;
+          this._rtHunt = true;
+          this._sixteenWayDecisions = false;
+          this._patternRepeats = 0;
+          this._equalizerCoefficientReset();
+        }
         /** Hard reset. Equivalent of spandsp's v22bis_rx_restart. */
         reset() {
           this._descrambler.reset();
@@ -5801,6 +5915,11 @@ var SynthModemDSP = (() => {
           this._constellationState = 0;
           this._sixteenWayDecisions = false;
           this._negotiatedBitRate = 1200;
+          this._rtHunt = false;
+          this._rtArmed = false;
+          this._s1Repeats = 0;
+          this._prevZ = { re: 0, im: 0 };
+          this._errLong = 0;
           this._uartState = "IDLE";
           this._uartBits = [];
           this._uartCount = 0;
@@ -5981,24 +6100,22 @@ var SynthModemDSP = (() => {
           switch (this._training) {
             case RX_TRAINING.NORMAL_OPERATION: {
               target = V22BIS_CONSTELLATION[nearest];
-              this._trackCarrier(z.re, z.im, target.re, target.im);
-              this._tuneEqualizer(z.re, z.im, target.re, target.im);
-              rawBits = PHASE_STEPS_RX[(nearest >> 2) - (this._constellationState >> 2) & 3];
-              if ((this._lastRawBits ^ rawBits) === 3) {
-                this._patternRepeats++;
-              } else {
-                if (this._patternRepeats >= 50 && (this._lastRawBits === 3 || this._lastRawBits === 0)) {
-                  this._patternRepeats = 0;
-                  this._trainingCount = 0;
-                  this._training = RX_TRAINING.SCRAMBLED_ONES_AT_1200;
-                  this._equalizerCoefficientReset();
-                  if (this._debugSink) {
-                    this._debugSink({ type: "retrain", t: this._totalSamples / SR });
-                  }
-                }
-                this._patternRepeats = 0;
+              if (!this._rtHunt) {
+                this._trackCarrier(z.re, z.im, target.re, target.im);
+                this._tuneEqualizer(z.re, z.im, target.re, target.im);
+                const er = z.re - target.re, ei = z.im - target.im;
+                this._errLong += (er * er + ei * ei - this._errLong) / ERR_LONG_BAUDS;
               }
-              this._decodeBaud(nearest);
+              if (this._rtHunt) {
+                const d = Math.atan2(z.im * this._prevZ.re - z.re * this._prevZ.im, z.re * this._prevZ.re + z.im * this._prevZ.im);
+                rawBits = PHASE_STEPS_RX[Math.round(d / (Math.PI / 2)) & 3];
+              } else {
+                rawBits = PHASE_STEPS_RX[(nearest >> 2) - (this._constellationState >> 2) & 3];
+              }
+              this._prevZ = z;
+              if (this._s1Retrain(rawBits)) break;
+              if (this._rtHunt || this._s1Repeats >= S1_CLAMP_BAUDS) this._constellationState = nearest;
+              else this._decodeBaud(nearest);
               break;
             }
             case RX_TRAINING.SYMBOL_ACQUISITION: {
@@ -6073,6 +6190,8 @@ var SynthModemDSP = (() => {
                     this._trainingCount = 0;
                   }
                 }
+              } else if (this._rtArmed && this._s1Retrain(rawBits)) {
+                break;
               } else {
                 if (this._callingParty) {
                   if (this._trainingCount >= msToSymbols(100 + 450)) {
@@ -6106,7 +6225,10 @@ var SynthModemDSP = (() => {
               target = V22BIS_CONSTELLATION[nearest];
               this._trackCarrier(z.re, z.im, target.re, target.im);
               this._tuneEqualizer(z.re, z.im, target.re, target.im);
-              bitstream = this._decodeBaudx(nearest).outBits;
+              const dx = this._decodeBaudx(nearest);
+              bitstream = dx.outBits;
+              rawBits = dx.rawBits;
+              if (this._rtArmed && this._s1Retrain(rawBits)) break;
               if (bitstream === 15) {
                 if (++this._patternRepeats >= 9) {
                   this._training = RX_TRAINING.NORMAL_OPERATION;
@@ -6274,6 +6396,7 @@ var SynthModemDSP = (() => {
           this._constellationState = 0;
           this._sixteenWayDecisions = false;
           this._negotiatedBitRate = 1200;
+          this._rtHunt = false;
           this._uartState = "IDLE";
           this._uartBits = [];
           this._uartCount = 0;
@@ -6972,6 +7095,10 @@ var SynthModemDSP = (() => {
         get remoteDetected() {
           return this._remoteDetected;
         }
+        /** Circuit 109 in data mode, for the lost-carrier hangup. */
+        get carrierOn() {
+          return this.demodulator.signalPresent;
+        }
         get rxEnergy() {
           return this.demodulator.symbolMag;
         }
@@ -7031,6 +7158,13 @@ var SynthModemDSP = (() => {
       var V22BIS_USB1_MIN = V22_USB1_LINE_AT_43;
       var V22BIS_USB1_RUN_LEN = 8;
       var V22BIS_S1_DETECTOR_RUN_LEN = 4;
+      var RT_ANSWER_MS = 1200;
+      var RT_SYNC_MS = 2e3;
+      var RT_MAX_TRIES = 10;
+      var RT_LOSS_ERR = 0.49;
+      var RT_LOSS_MS = 1e3;
+      var RT_HOLD_MS = 2e3;
+      var ms = (t) => Math.round(t * SR / 1e3);
       var V22bis = class extends EventEmitter {
         constructor(role) {
           super();
@@ -7077,6 +7211,7 @@ var SynthModemDSP = (() => {
               this._enterPhase(HS_PHASE.TIMED_S11);
             }
           });
+          this.demodulator.on("retrain-s1", () => this._onRetrainS1());
           this.demodulator.on("data", (buf) => {
             if (this._phase === HS_PHASE.DATA) this.emit("data", buf);
             else if (this._rxHeld.length < RX_HOLD_MAX) this._rxHeld.push(buf);
@@ -7096,6 +7231,57 @@ var SynthModemDSP = (() => {
           this._s1Detected = false;
           this._usb1RunLen = 0;
           this._c112At = null;
+          this._rtClear();
+          this.retrains = 0;
+        }
+        _rtClear() {
+          this._rt = null;
+          if (this.demodulator) this.demodulator._rtArmed = false;
+          this._rtFailed = false;
+          this._dataSamples = 0;
+          this._lossSamples = 0;
+        }
+        /** §6.4 a): start a retrain from data mode at 2400 bit/s. */
+        retrain() {
+          if (this._phase === HS_PHASE.DATA && this._negotiatedBps === 2400 && !this._rt) this._sendRetrain(false);
+        }
+        _sendRetrain(lost) {
+          const tries = this._rt ? this._rt.tries : 0;
+          if (tries >= RT_MAX_TRIES) {
+            this._rtFailed = true;
+            this.lost = "retrain failed";
+            return;
+          }
+          if (!this._rt) this._rxHeld = [];
+          this._rt = { tries: tries + 1, sentAt: this._totalSamples };
+          this.demodulator._rtArmed = true;
+          this._c112At = null;
+          if (lost || this.demodulator.trainingStage !== RX_TRAINING.NORMAL_OPERATION) this.demodulator.retrainRx();
+          this._enterPhase(HS_PHASE.U0011);
+        }
+        /** §6.4 b): the far end's S1 has ended; the timed part runs from here. */
+        _onRetrainS1() {
+          if (this._negotiatedBps !== 2400 || this._rtFailed) return;
+          if (this._phase !== HS_PHASE.DATA && !this._rt) return;
+          const answered = this._rt && this._totalSamples - this._rt.sentAt <= ms(100 + RT_ANSWER_MS);
+          if (!this._rt) {
+            this._rxHeld = [];
+            this._rt = { tries: 0, sentAt: 0 };
+            this.demodulator._rtArmed = true;
+          }
+          if (!answered) {
+            this._rt.sentAt = this._totalSamples;
+            this._enterPhase(HS_PHASE.U0011);
+          }
+          this._c112At = this._totalSamples;
+        }
+        _watchLoss(n) {
+          this._dataSamples += n;
+          if (this._negotiatedBps !== 2400 || this._dataSamples < ms(RT_HOLD_MS)) return;
+          const d = this.demodulator;
+          if (d.signalPresent && (d.errLong > RT_LOSS_ERR || d.trainingStage !== RX_TRAINING.NORMAL_OPERATION)) {
+            if ((this._lossSamples += n) >= ms(RT_LOSS_MS)) this._sendRetrain(true);
+          } else this._lossSamples = 0;
         }
         /**
          * Called when S1 has been detected (either by the demod's symbol-
@@ -7162,6 +7348,8 @@ var SynthModemDSP = (() => {
         _enterPhase(phase) {
           this._phase = phase;
           this._phaseSamples = 0;
+          this._phaseFresh = !this._advancing;
+          const held = this._rt ? this.modulator._bitQueue : null;
           switch (phase) {
             case HS_PHASE.CALL_SILENT:
               this.modulator.setBitsPerSymbol(2);
@@ -7204,22 +7392,38 @@ var SynthModemDSP = (() => {
             case HS_PHASE.DATA:
               this.modulator.setBitsPerSymbol(this._negotiatedBps === 2400 ? 4 : 2);
               this.modulator.setMode("data");
-              this.emit("ready", {
-                bps: this._negotiatedBps,
-                remoteDetected: this._remoteDetected
-              });
+              if (held) this.modulator._bitQueue = held;
+              if (this._rt) {
+                this.retrains++;
+                this._rtClear();
+                this.emit("retrained", { bps: this._negotiatedBps });
+              } else {
+                this.emit("ready", {
+                  bps: this._negotiatedBps,
+                  remoteDetected: this._remoteDetected
+                });
+              }
               for (const b of this._rxHeld.splice(0)) this.emit("data", b);
-              break;
+              return;
           }
+          if (held) this.modulator._bitQueue = held;
         }
         _advanceHandshake(n) {
           if (this._phase === HS_PHASE.INIT) {
             this._enterPhase(this._role === "answer" ? HS_PHASE.INITIAL_TIMED_SILENCE : HS_PHASE.CALL_SILENT);
             return;
           }
-          if (this._phase === HS_PHASE.DATA) return;
-          this._phaseSamples += n;
+          if (this._phase === HS_PHASE.DATA || this._rtFailed) return;
+          if (this._phaseFresh) this._phaseFresh = false;
+          else this._phaseSamples += n;
           this._totalSamples += n;
+          if (this._rt) {
+            const since = this._totalSamples - (this._c112At == null ? this._rt.sentAt : this._c112At);
+            if (since > ms(this._c112At == null ? 100 + RT_ANSWER_MS : RT_SYNC_MS)) {
+              this._sendRetrain(false);
+              return;
+            }
+          }
           const totalMs = this._totalSamples * 1e3 / SR;
           if (!this._remoteDetected && totalMs >= Math.max(V22BIS_HANDSHAKE_TIMEOUT_MS, handshakeTimeoutMs(this._role))) {
             this._negotiatedBps = 1200;
@@ -7252,7 +7456,7 @@ var SynthModemDSP = (() => {
             case HS_PHASE.U0011: {
               const durSamples = Math.round(HS_DURATION.U0011 * SR / 1e3);
               if (this._phaseSamples >= durSamples) {
-                this._enterPhase(this._role === "answer" ? HS_PHASE.TIMED_S11 : HS_PHASE.CALL_S11);
+                this._enterPhase(this._role === "answer" && !this._rt ? HS_PHASE.TIMED_S11 : HS_PHASE.CALL_S11);
               }
               return;
             }
@@ -7270,7 +7474,8 @@ var SynthModemDSP = (() => {
             }
             case HS_PHASE.S1111: {
               const durSamples = Math.round(HS_DURATION.S1111 * SR / 1e3);
-              if (this._phaseSamples >= durSamples) {
+              const rxDone = !this._rt || this.demodulator.trainingStage === RX_TRAINING.NORMAL_OPERATION && !this.demodulator._rtHunt;
+              if (this._phaseSamples >= durSamples && rxDone) {
                 this._enterPhase(HS_PHASE.DATA);
               }
               return;
@@ -7423,7 +7628,9 @@ var SynthModemDSP = (() => {
           return this.modulator.txPending;
         }
         generateAudio(n) {
+          this._advancing = true;
           this._advanceHandshake(n);
+          this._advancing = false;
           if (this._phase === HS_PHASE.INITIAL_TIMED_SILENCE || this._phase === HS_PHASE.CALL_SILENT || this._phase === HS_PHASE.CALL_PAUSE) {
             const out = this.modulator.generate(n);
             out.fill(0);
@@ -7433,6 +7640,7 @@ var SynthModemDSP = (() => {
         }
         receiveAudio(samples) {
           this.demodulator.process(samples);
+          if (this._phase === HS_PHASE.DATA && !this._rt) this._watchLoss(samples.length);
           this._trackRxDetection(samples);
           this._runS1Detector(samples);
           this._runUsb1Detector(samples);
@@ -7483,6 +7691,7 @@ var SynthModemDSP = (() => {
           this._usb1RunLen = 0;
           this._c112At = null;
           this._rxHeld = [];
+          this._rtClear();
         }
         /** Read-only, for the status line: which of §6.3.1's steps this end is in. */
         describe() {
@@ -7501,8 +7710,15 @@ var SynthModemDSP = (() => {
         get ready() {
           return this._phase === HS_PHASE.DATA;
         }
+        get carrying() {
+          return this._phase === HS_PHASE.DATA;
+        }
         get remoteDetected() {
           return this._remoteDetected;
+        }
+        /** Circuit 109 in data mode, for the lost-carrier hangup. */
+        get carrierOn() {
+          return this.demodulator.signalPresent;
         }
         get rxEnergy() {
           return this.demodulator.symbolMag;
@@ -7634,6 +7850,10 @@ var SynthModemDSP = (() => {
         }
         /** True if RX carrier is currently detected. */
         get carrierDetected() {
+          return this.demodulator.carrierDetected;
+        }
+        /** Circuit 109 in data mode, for the lost-carrier hangup. */
+        get carrierOn() {
           return this.demodulator.carrierDetected;
         }
         get name() {
@@ -8178,6 +8398,96 @@ var SynthModemDSP = (() => {
         }
       };
       module.exports = { ClockPair };
+    }
+  });
+
+  // vendor/src/dsp/AutomodeListen.js
+  var require_AutomodeListen = __commonJS({
+    "vendor/src/dsp/AutomodeListen.js"(exports, module) {
+      "use strict";
+      var SR = 8e3;
+      var WIN = 800;
+      var HOLD = 2;
+      var FLOOR = 1e-6;
+      var FREQS = [600, 1800, 3e3, 1300, 1650, 2225, 2250, 390, 450, 980, 1070, 1180, 1270];
+      var ANSWER_HOLD = 3;
+      function goertzel(x, f) {
+        const w = 2 * Math.PI * f / SR, c = 2 * Math.cos(w);
+        let s1 = 0, s2 = 0;
+        for (let i = 0; i < x.length; i++) {
+          const s = x[i] + c * s1 - s2;
+          s2 = s1;
+          s1 = s;
+        }
+        return (s1 * s1 + s2 * s2 - c * s1 * s2) / (x.length * x.length);
+      }
+      function powers(x) {
+        let e = 0;
+        for (let i = 0; i < x.length; i++) e += x[i] * x[i];
+        const mean = e / x.length;
+        if (mean < FLOOR) return null;
+        const g = {};
+        for (const f of FREQS) g[f] = 2 * goertzel(x, f) / mean;
+        return g;
+      }
+      function classifyCaller(x) {
+        const g = powers(x);
+        if (!g) return null;
+        if (g[1800] > 0.6) return "AA";
+        if (g[980] > 0.5 && g[1180] < 0.1) return "V21";
+        if (g[1270] > 0.5 && g[1070] < 0.1) return "B103";
+        if (g[390] > 0.5 && g[450] < 0.1) return "V23";
+        return null;
+      }
+      function classify(x) {
+        const g = powers(x);
+        if (!g) return null;
+        if (g[600] + g[3e3] > 0.6 && g[1800] < 0.1) return "AC";
+        if (g[2250] > 0.5 && g[2225] < 0.3 * g[2250]) return "USB1";
+        if (g[2225] > 0.5 && g[2250] < 0.3 * g[2225]) return "B103";
+        if (g[1650] > 0.5) return "V21";
+        if (g[1300] > 0.5) return "V23";
+        return null;
+      }
+      var WHO = { AC: ["V32bis", "V32"], AA: ["V32bis", "V32"], USB1: ["V22bis", "V22"], B103: ["Bell103"], V21: ["V21"], V23: ["V23"] };
+      var AutomodeListen = class {
+        /** @param {string[]} offered  what this modem may start, best first; role 'answer' hears callers */
+        constructor(offered, role = "originate") {
+          this.offered = offered;
+          this.answer = role === "answer";
+          this.buf = new Float32Array(WIN);
+          this.n = 0;
+          this.last = null;
+          this.run = 0;
+          this.heard = 0;
+        }
+        /** Received samples; returns the protocol to start once one is heard, else null. */
+        process(samples) {
+          for (let i = 0; i < samples.length; i++) {
+            this.buf[this.n++] = samples[i];
+            if (this.n < WIN) continue;
+            this.n = 0;
+            this.heard += WIN;
+            const c = (this.answer ? classifyCaller : classify)(this.buf);
+            this.run = c && c === this.last ? this.run + 1 : c ? 1 : 0;
+            this.last = c;
+            if (c && this.run >= (this.answer ? ANSWER_HOLD : HOLD)) {
+              const p = WHO[c].find((m) => this.offered.includes(m));
+              if (p) return p;
+            }
+          }
+          return null;
+        }
+        get ms() {
+          return this.heard * 1e3 / SR;
+        }
+        /** Samples until a run under way would decide, or 0 with none under way. */
+        get pending() {
+          if (!this.run) return 0;
+          return Math.max(1, (this.answer ? ANSWER_HOLD : HOLD) - this.run) * WIN + (WIN - this.n);
+        }
+      };
+      module.exports = { AutomodeListen, classify, classifyCaller };
     }
   });
 
@@ -10944,6 +11254,7 @@ var SynthModemDSP = (() => {
           this.xidMs = 0;
           this.xidRetries = 0;
           this.roundTripMs = 0;
+          this.farLateMs = 0;
           this.heardText = false;
           this.unclaimed = [];
           this.watch = null;
@@ -10992,8 +11303,14 @@ var SynthModemDSP = (() => {
           if (this.watch) this.watch = new Answerer(this._t400Ms(), Answer.ErrorControl);
           return this;
         }
+        /** A far end whose data mode begins this much after ours (a V.22 caller): T400 waits for it too. */
+        farEndLater(ms) {
+          this.farLateMs = ms;
+          if (this.detect) this.detect = startDetect(this._role, this._t400Ms(), this._declining, this.lateFarEnd);
+          return this;
+        }
         _t400Ms() {
-          return D.DEFAULT_T400_MS + this.roundTripMs;
+          return D.DEFAULT_T400_MS + this.roundTripMs + this.farLateMs;
         }
         _xidLastWaitMs() {
           return Math.min(this.roundTripMs === 0 ? XID_LAST_WAIT_MS : this.roundTripMs, this.lapm.t401Ms());
@@ -11447,11 +11764,12 @@ var SynthModemDSP = (() => {
          * @param {number} o.bps       the line rate, for T401 (V.42 Appendix IV)
          * @param {string} [o.compression='both']  'both' | 'v44' | 'v42bis' | 'none'
          */
-        constructor({ role, protocol, bps, compression = "both", declaredLapm = false }) {
+        constructor({ role, protocol, bps, compression = "both", declaredLapm = false, farLateMs = 0 }) {
           super();
           this.protocol = protocol;
           this.stack = new Stack(role === "originate" ? ORIGINATOR : ANSWERER, new L.Params({ t401Ms: L.t401For(bps || 2400) }));
           if (declaredLapm) this.stack.declaredLapm();
+          if (farLateMs) this.stack.farEndLater(farLateMs);
           if (compression in COMPRESSION && COMPRESSION[compression] !== null) {
             this.stack.offerCompression(Compression.Both);
             if (compression === "v44") this.stack.withoutV42bis();
@@ -11626,6 +11944,28 @@ var SynthModemDSP = (() => {
         const b2 = nextBit() & 1;
         if (index < TRN_ABS_SYMBOLS) return b1 ? C : A;
         return TRN_TABLE[b1 << 1 | b2];
+      }
+      function trnAxis(sIQ) {
+        let p = 0, zr = 0, zi = 0, flips = 0, neg = 0;
+        for (const [i, q] of sIQ) {
+          p += i * i + q * q;
+          zr += i * i - q * q;
+          zi += 2 * i * q;
+        }
+        if (p < 1e-12 || Math.hypot(zr, zi) < 0.8 * p) return null;
+        const th = Math.atan2(zi, zr) / 2, u = [Math.cos(th), Math.sin(th)];
+        const proj = sIQ.map(([i, q]) => i * u[0] + q * u[1]);
+        let m = 0;
+        for (let j = 0; j < proj.length; j++) {
+          m += Math.abs(proj[j]);
+          if (proj[j] < 0) neg++;
+          if (j && proj[j] < 0 !== proj[j - 1] < 0) flips++;
+        }
+        m /= proj.length;
+        if (neg < 2 || neg > proj.length - 2 || flips >= proj.length - 2) return null;
+        if (proj.some((v) => Math.abs(v) < 0.4 * m)) return null;
+        const sg = proj[0] < 0 ? -1 : 1;
+        return [sg * m * u[0], sg * m * u[1]];
       }
       var DiffEncoder = class {
         constructor(rot0 = A) {
@@ -11836,6 +12176,7 @@ var SynthModemDSP = (() => {
         TRN_MAX_SYMBOLS,
         TRN_TABLE,
         trnRotation,
+        trnAxis,
         DiffEncoder,
         DiffDecoder,
         RATE_BITS,
@@ -11876,6 +12217,8 @@ var SynthModemDSP = (() => {
       var AA_HEARD = 192;
       var MIN_AC = 128;
       var ANSWER_TONE_S = 1;
+      var ANSWER_GAP = 160;
+      var TONE_GONE = 8;
       var REFRACTORY = 16;
       var DROP = 4;
       var DROP_HOLD = 8;
@@ -12005,7 +12348,9 @@ var SynthModemDSP = (() => {
           this.state = "listen";
           this.wantsTx = false;
           this._answerHeld = 0;
+          this._answerGap = 0;
           this._toneHeld = 0;
+          this._toneGone = 0;
           this._tonesHeard = false;
           this._r1 = null;
           this._ccAt = null;
@@ -12028,7 +12373,10 @@ var SynthModemDSP = (() => {
           if (this._toneHeld >= HEARD * this.sps) this._tonesHeard = true;
           switch (this.state) {
             case "listen": {
-              this._answerHeld = this._stands(this.answer, TONE_STAND) ? this._answerHeld + 1 : 0;
+              if (this._stands(this.answer, TONE_STAND)) {
+                this._answerHeld++;
+                this._answerGap = 0;
+              } else if (++this._answerGap > ANSWER_GAP) this._answerHeld = 0;
               if (this._answerHeld >= ANSWER_TONE_S * SR || this._toneHeld >= HEARD * this.sps) {
                 this.state = "AA";
                 this.wantsTx = true;
@@ -12057,10 +12405,11 @@ var SynthModemDSP = (() => {
               break;
             }
             case "wait":
-              if (this._stands(this.carrier)) {
+              this._toneGone = this._toneHeld ? 0 : this._toneGone + 1;
+              if (this._stands(this.carrier) || this._toneGone >= TONE_GONE * this.sps) {
                 this.state = "done";
                 this.huntArmed = true;
-                this._note("S \u2014 hunting");
+                this._note(this._toneGone ? "AC ended \u2014 hunting" : "S \u2014 hunting");
               }
               break;
             default:
@@ -12161,6 +12510,7 @@ var SynthModemDSP = (() => {
           this.high = new ToneWatch(3e3);
           this.carrier = new ToneWatch(1800);
           this.held = 0;
+          this.ended = 0;
         }
         /** One received sample; true once the cue has been held for RETRAIN_HELD symbols. */
         push(x, n) {
@@ -12168,6 +12518,7 @@ var SynthModemDSP = (() => {
           for (const w of [this.low, this.high, this.carrier]) w.push(x, n);
           const side = Math.min(this.low.amp, this.high.amp), mid = this.carrier.amp;
           const cue = this.level > FLOOR && (this.role === "originate" ? side > SIDE_STAND * this.level && mid < RETRAIN_CLEAR * side : mid > TONE_STAND * this.level && Math.max(this.low.amp, this.high.amp) < RETRAIN_CLEAR * mid);
+          this.ended = cue ? 0 : this.held;
           this.held = cue ? this.held + 1 : 0;
           return this.held > RETRAIN_HELD * this.sps;
         }
@@ -12185,6 +12536,7 @@ var SynthModemDSP = (() => {
       var NEAR_TAPS = 64;
       var FAR_TAPS = 64;
       var MAX_LAG = 2048;
+      var REACH_MAX = 8e3;
       var FIND_SAMPLES = 800;
       var SETTLE_SAMPLES = 400;
       var REPLAYS = 6;
@@ -12211,10 +12563,15 @@ var SynthModemDSP = (() => {
           this._settled = 0;
           this.trainedDb = null;
           this.kept = false;
+          this.maxLag = MAX_LAG;
           this.farLag = null;
           this.farScore = null;
           this._found = null;
           this._job = null;
+        }
+        /** The far end is `samples` away and back: search at least that far for its echo. */
+        setReach(samples) {
+          this.maxLag = Math.min(REACH_MAX, Math.max(MAX_LAG, Math.ceil(samples || 0) + 4 * FAR_TAPS));
         }
         /** Transmit sample n is x. Samples must be recorded in order. */
         sent(n, x) {
@@ -12330,7 +12687,7 @@ var SynthModemDSP = (() => {
           for (const v of f.e) rxE += v * v;
           let best = -1, bestS = 0;
           const ce = [0, 0];
-          for (let L = NEAR_TAPS; L < MAX_LAG; L++) {
+          for (let L = NEAR_TAPS; L < this.maxLag; L++) {
             this._corrAt(f.e, n0, N, L, ce);
             const c = ce[0], te = ce[1];
             const sc = te > 1e-12 && rxE > 1e-12 ? c * c / (te * rxE) : 0;
@@ -12495,7 +12852,7 @@ var SynthModemDSP = (() => {
           this._kept = null;
         }
       };
-      module.exports = { EchoCanceller, KEEP_DB, NEAR_TAPS, FAR_TAPS, MAX_LAG, FIND_SAMPLES, SETTLE_SAMPLES };
+      module.exports = { EchoCanceller, REACH_MAX, KEEP_DB, NEAR_TAPS, FAR_TAPS, MAX_LAG, FIND_SAMPLES, SETTLE_SAMPLES };
     }
   });
 
@@ -12561,7 +12918,7 @@ var SynthModemDSP = (() => {
       var { EventEmitter } = require_events();
       var V32S = require_V32Startup();
       var V32P = require_V32Preface();
-      var { EchoCanceller } = require_EchoCanceller();
+      var { EchoCanceller, FIND_SAMPLES: EC_FIND, SETTLE_SAMPLES: EC_SETTLE } = require_EchoCanceller();
       var { SymbolEqualizer } = require_SymbolEqualizer();
       var SR = 8e3;
       var BAUD = 2400;
@@ -13210,18 +13567,26 @@ var SynthModemDSP = (() => {
       var RX_HI = 28e-4;
       var RX_LO = 157e-5;
       var RX_HANG = 48;
+      var DROP_LEVEL = 2e-3;
+      var DROP_MIN = 12;
+      var DROP_MAX = 320;
       var ONSET_FRAC = 0.5;
       var RATE_SET = [4800, 7200, 9600, 12e3, 14400];
       var SU_GAIN = V32S.gainFor(41);
       var STATE_R = Math.sqrt(V32S.STATE_MEAN_E) * SU_GAIN;
       var SPACING = { 4800: closest(V32S.ROT.map((p) => ({ i: p.i * SU_GAIN, q: p.q * SU_GAIN }))) };
       for (const r in CODED) SPACING[r] = closest(CODED[r].pts);
+      SPACING.nr = 2 * SU_GAIN;
+      var V32NR = null;
+      var v32nr = () => V32NR || (V32NR = require_V32());
       var EC_GUARD = 160;
       var RETRAIN_MUTE = 16;
       var UNSAT_AVG = 100;
       var UNSAT_GAP = 0.3;
       var UNSAT_HOLD = 2400;
       var RETRAIN_PATIENCE = 5;
+      var RETRAIN_HOLD = 15;
+      var R1_PATIENCE = 6;
       var R1_ENDED = 8;
       var SU_MEASURE_FROM = 512;
       var TRN_MARGIN = 0.85;
@@ -13291,6 +13656,11 @@ var SynthModemDSP = (() => {
       var RATE_MIN_REPEATS = 6;
       var E_TO_DATA_SYMBOLS = 128;
       var RUN_CONFIRM = 12;
+      var RN_PRE = 64;
+      var RN_SEQS = 8;
+      var RN_ONES = 24;
+      var RN_MIN = 32;
+      var RN_PATIENCE = 3;
       var GATE_TIMEOUT = Math.round(6 * SR);
       var ANS_TONE_FREQ = 2100;
       var ANS_TONE_AMP = TONE_AMP;
@@ -13312,6 +13682,9 @@ var SynthModemDSP = (() => {
           }
           this._rate = 14400;
           this._rates = RATE_SET;
+          this._ratesCfg = RATE_SET;
+          this._txHold = E_TO_DATA_SYMBOLS;
+          this.renegotiations = 0;
           this.txByteQ = [];
           this.scr = new Array(23).fill(0);
           this.txState = "idle";
@@ -13339,6 +13712,9 @@ var SynthModemDSP = (() => {
           this._sawR3 = false;
           this._sawPeerE = false;
           this._rxStage = this.role === "originate" ? "r1" : "r2";
+          this._dropVal = NaN;
+          this._dropRun = 0;
+          this.dropouts = 0;
           this._resetRx();
         }
         /**
@@ -13359,8 +13735,26 @@ var SynthModemDSP = (() => {
         setMaxRate(bps) {
           const rates = RATE_SET.filter((r) => r <= bps);
           if (!rates.length) throw new Error(`V.32bis has no rate at or below ${bps}`);
-          this._rates = rates;
+          this._rates = this._ratesCfg = rates;
           this._rate = rates[rates.length - 1];
+        }
+        /** §7: this end asks for a retrain from data mode. */
+        retrain() {
+          if (!this._ready || !this._rxOpen || this._rn || this._retrainAt != null) return false;
+          this._beginRetrain("asked");
+          return true;
+        }
+        /**
+         * §8.1: ask the far end for `bps` (and every enabled rate below it) without a
+         * retrain. False when not in data mode, mid-retrain, or the call is V.32's.
+         */
+        renegotiate(bps) {
+          const rates = this._ratesCfg.filter((r) => r <= bps);
+          if (!this._ready || !this._rxOpen || this._rn || this._suActive || this._v32 || this._retrainAt != null || !rates.length) return false;
+          this._rn = { at: this._clockRx };
+          this._rnPeer = null;
+          this._rnTx("r4", rates);
+          return true;
         }
         /**
          * Handshake tells us a genuine V.8 exchange (ANSam/CM/JM/CJ) already ran.
@@ -13380,6 +13774,10 @@ var SynthModemDSP = (() => {
         get carrierDetected() {
           return this.rxOn || this.acq;
         }
+        /** Circuit 109 in data mode (acq latches), for the lost-carrier hangup. */
+        get carrierOn() {
+          return this.rxOn || this._retrainSince != null && this._clockRx - this._retrainSince < RETRAIN_HOLD * SR;
+        }
         get bps() {
           return this._rate;
         }
@@ -13393,7 +13791,7 @@ var SynthModemDSP = (() => {
         }
         /** Whether data bits are crossing the line now: not during a retrain (V.42 7.10 suspends then). */
         get carrying() {
-          return !!this._rxOpen && this._dataSyms >= E_TO_DATA_SYMBOLS;
+          return !!this._rxOpen && this._dataSyms >= this._txHold;
         }
         write(bytes) {
           for (const by of bytes) this.txByteQ.push(by & 255);
@@ -13457,6 +13855,10 @@ var SynthModemDSP = (() => {
         _buildConditioning(rateWhich, preS = 0) {
           const first = !this._condTagged;
           this._condTagged = true;
+          if (first) {
+            this._ec.setReach(this.roundTrip * SPS);
+            this._ecTrnSymbols = TRN_SYMBOLS;
+          }
           let tag = first ? 1 : 0;
           const push = (p) => this.txSyms.push(tag ? { i: p.i * SU_GAIN, q: p.q * SU_GAIN, cond: tag } : { i: p.i * SU_GAIN, q: p.q * SU_GAIN });
           if (preS > 0) for (const p of V32S.buildS(preS + (preS & 1))) push(p);
@@ -13494,7 +13896,7 @@ var SynthModemDSP = (() => {
           }
           if (this._su) {
             const st = this._su.stage;
-            if (st === "rate") return { phase: 3, signal: { r1: "R1", r2: "R2", r3: "R3" }[this._su.which] || "R" };
+            if (st === "rate") return { phase: 3, signal: { r1: "R1", r2: "R2", r3: "R3", r4: "R4", r5: "R5" }[this._su.which] || "R" };
             if (st === "e") return { phase: 3, signal: "E" };
             if (st === "cease") return { phase: 3, signal: "cease" };
             return { phase: 5, signal: "data" };
@@ -13519,6 +13921,12 @@ var SynthModemDSP = (() => {
             case "r2":
               return this._sawR3;
             // §6.1 "until R3 is detected"
+            case "r4":
+              return !!(this._rn && this._rnPeer);
+            // §8.1, once R5 is detected
+            case "r5":
+              return true;
+            // §8.2, for 64T
             default:
               return this._sawPeerE;
           }
@@ -13537,7 +13945,7 @@ var SynthModemDSP = (() => {
         _suAdvance(su) {
           switch (su.stage) {
             case "rate":
-              if (su.reps >= RATE_MIN_REPEATS && this._suRateGateOpen()) {
+              if (su.reps >= (su.rn ? RN_SEQS : RATE_MIN_REPEATS) && this._suRateGateOpen()) {
                 su.stage = su.which === "r1" ? "cease" : "e";
                 return true;
               }
@@ -13563,6 +13971,7 @@ var SynthModemDSP = (() => {
          */
         _rateWord(which) {
           let rates = this._rates;
+          if (which === "r4" || which === "r5") return V32S.V32BIS_RATES.build(this._rnRates);
           if (which !== "r1") {
             const peer = this._peerRates || [];
             rates = this._rates.filter((r) => peer.includes(r));
@@ -13573,7 +13982,17 @@ var SynthModemDSP = (() => {
             rates = rates.filter((r) => this._lineRoom(r));
           }
           if (which === "r3") rates = rates.slice(-1);
+          if (which !== "r1" && this._v32) return this._v32Word(rates.filter((r) => r === 4800 || r === 9600), "rate");
           return V32S.V32BIS_RATES.build(rates);
+        }
+        /** Table 6 or 7/V.32: B4 (2400) clear, B8 only for the trellis both ends offered. */
+        _v32Word(rates, sequence) {
+          const bits = V32S.V32_RATES.build(rates, { sequence });
+          if (this._v32.tcm && rates.includes(9600)) bits[8] = 1;
+          return bits;
+        }
+        _key(r) {
+          return r === 9600 && this._v32 && !this._v32.tcm ? "nr" : r;
         }
         /**
          * Table 6/V.32bis's sequence E: B4-B12 as Table 5 "except the only data rate to
@@ -13581,7 +14000,8 @@ var SynthModemDSP = (() => {
          * immediately following signal E".
          */
         _eWord() {
-          return V32S.V32BIS_RATES.build([this._selectedRate()], { sequence: "e" });
+          const r = this._selectedRate();
+          return this._v32 && r <= 9600 ? this._v32Word([r], "e") : V32S.V32BIS_RATES.build([r], { sequence: "e" });
         }
         /**
          * §6.1/§6.2 (as §5.4/V.32): the rate signals "take account of the likely
@@ -13591,11 +14011,11 @@ var SynthModemDSP = (() => {
         _lineRoom(r) {
           if (r === 4800 || this._lineErr == null) return true;
           if (this._lineWas != null && this._lineWas > TREND_FALL * this._lineErr) return true;
-          return this._lineErr < TRN_MARGIN * UNSAT_GAP * SPACING[r];
+          return this._lineErr < TRN_MARGIN * UNSAT_GAP * SPACING[this._key(r)];
         }
         _selectedRate() {
           const peer = this._peerRates || [];
-          const common = this._rates.filter((r) => peer.includes(r) && this._lineRoom(r));
+          const common = (this._rnRates || this._rates).filter((r) => peer.includes(r) && this._lineRoom(r));
           return common.length ? common[common.length - 1] : this._rates[this._rates.length - 1];
         }
         _startBurst(step) {
@@ -13648,8 +14068,33 @@ var SynthModemDSP = (() => {
           this.txRot = this._su.lastRot;
           this.txConv = { a: 0, b: 0, c: 0 };
           this._rate = this._selectedRate();
-          this._txCoded = CODED[this._rate] || null;
+          this._txNR = this._key(this._rate) === "nr";
+          this._txCoded = this._txNR ? null : CODED[this._rate] || null;
+          this.txQuad = v32nr().QUAD_OF_ROT[this._su.lastRot];
           this._dataSyms = 0;
+        }
+        /**
+         * §8's burst from data mode: the preamble (call AA then CC, answer AC then CA),
+         * then R4 or R5 with the scrambler from zero and the differential encoder from
+         * the preamble's last symbol, then E and 24T of ones at the new rate.
+         */
+        _rnTx(which, rates) {
+          if (this.txFrame && this._txByte != null) this.txByteQ.unshift(this._txByte);
+          this.txFrame = null;
+          this._rnRates = rates;
+          this._lineErr = null;
+          const call = this.role === "originate", pre = [];
+          for (let k = 0; k < RN_PRE; k++) {
+            const late = k >= RN_PRE - 8 ? 1 : 0;
+            pre.push(call ? late ? V32S.C : V32S.A : k & 1 ^ late ? V32S.C : V32S.A);
+          }
+          const last = pre[pre.length - 1];
+          this.scr.fill(0);
+          this._suHeadRemaining = 0;
+          this._su = { enc: new V32S.DiffEncoder(last), stage: "rate", which, pending: pre, reps: 0, lastRot: last, rn: true };
+          this._suActive = true;
+          this._txHold = RN_ONES;
+          this._rn.tx = true;
         }
         // §6's 128 symbol intervals of scrambled binary ones after E come out of the
         // idle-mark branch, which is what they already are on the wire.
@@ -13659,9 +14104,9 @@ var SynthModemDSP = (() => {
             if (this.txFramePos >= this.txFrame.length) this.txFrame = null;
             return this._scramble(b);
           }
-          if (this._link) return this._scramble(this._rxOpen && this._dataSyms >= E_TO_DATA_SYMBOLS ? this._link.nextBit() : 1);
+          if (this._link) return this._scramble(this._rxOpen && this._dataSyms >= this._txHold ? this._link.nextBit() : 1);
           let by = null;
-          if (this._rxOpen && this._dataSyms >= E_TO_DATA_SYMBOLS && this.txByteQ.length) by = this.txByteQ.shift();
+          if (this._rxOpen && this._dataSyms >= this._txHold && this.txByteQ.length) by = this.txByteQ.shift();
           if (by !== null) {
             this._txByte = by;
             this.txFrame = [
@@ -13686,6 +14131,11 @@ var SynthModemDSP = (() => {
           const Q1 = this._txBit(), Q2 = this._txBit();
           const din = Q1 << 1 | Q2;
           const t = this._txCoded;
+          if (this._txNR) {
+            this.txQuad = this.txQuad + V32S.PHASE_CHANGE[din] & 3;
+            const p = v32nr().dataPoint(this.txQuad, this._txBit(), this._txBit());
+            return { i: p.i * SU_GAIN, q: p.q * SU_GAIN };
+          }
           if (!t) {
             this.txRot = this.txRot + V32S.PHASE_CHANGE[din] & 3;
             const p = V32S.ROT[this.txRot];
@@ -13767,7 +14217,10 @@ var SynthModemDSP = (() => {
           const tag = sym && sym.cond || 0;
           if (tag && e.start == null) e.start = n;
           if (tag >= 2 && e.trnStart == null) e.trnStart = n;
-          if (tag === 3 && e.searchFrom == null) e.searchFrom = n;
+          if (tag === 3 && e.searchFrom == null) {
+            const room = Math.floor((this._ecTrnSymbols || 0) * SPS) - EC_FIND - EC_SETTLE;
+            e.searchFrom = n + Math.max(0, Math.min(this._ec.maxLag, room));
+          }
           if (!tag && e.start != null) {
             e.end = n;
             if (e.trnEnd == null) e.trnEnd = n;
@@ -13818,6 +14271,7 @@ var SynthModemDSP = (() => {
           this.rxI = [];
           this.rxQ = [];
           this.rxBase = 0;
+          this._drops = [];
           this.acq = false;
           this.base = 0;
           this.symIdx = 0;
@@ -13881,11 +14335,25 @@ var SynthModemDSP = (() => {
           }
           return [ai, aq];
         }
+        /** Whether the symbol at `pos` reads a dropout, through its filter or equaliser. */
+        _inDrop(pos) {
+          const d = this._drops;
+          while (d.length && d[0][1] < this.rxBase) d.shift();
+          const w = (SPAN / 2 + EQ_L + 1) * SPS;
+          for (let k = 0; k < d.length; k++) if (d[k][1] >= pos - w && d[k][0] <= pos + w) return true;
+          return false;
+        }
         receiveAudio(f32) {
           const e = this._ecSpan;
           for (let i = 0; i < f32.length; i++) {
             const n = this._clockRx++;
             let s = f32[i];
+            if (s === this._dropVal && Math.abs(s) < DROP_LEVEL) this._dropRun++;
+            else {
+              this._dropVal = s;
+              this._dropRun = 1;
+            }
+            const run = this._dropRun;
             if (this._ecOn) {
               if (this._ecState === "before" && e.trnStart != null && n >= e.trnStart) {
                 this._ec.beginTraining(() => e.searchFrom);
@@ -13907,12 +14375,26 @@ var SynthModemDSP = (() => {
               this.rxLow = 0;
               this._resetRx();
             }
-            if (this._rtWatch && this.rxPhase === "data" && this._rtWatch.push(s, n)) {
-              this._beginRetrain("far end");
-              continue;
+            if (this._rtWatch && this.rxPhase === "data") {
+              if (this._rtWatch.push(s, n)) {
+                this._beginRetrain("far end");
+                continue;
+              }
+              if (this._rtWatch.ended >= RN_MIN * SPS) this._rnHeard();
             }
-            this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
-            if (this.rxLevel > RX_HI) {
+            const drop = this.rxOn && run >= DROP_MIN;
+            if (drop && run > DROP_MAX) {
+              this.rxLevel = 0;
+              this.rxLow = RX_HANG + 1;
+            } else if (drop) {
+              const at = this.rxBase + this.rx.length, d = this._drops, last = d[d.length - 1];
+              if (run === DROP_MIN || !last) {
+                d.push([at - (run - 1), at]);
+                this.dropouts++;
+              } else last[1] = at;
+            } else this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
+            if (drop) {
+            } else if (this.rxLevel > RX_HI) {
               this.rxOn = true;
               this.rxLow = 0;
             } else if (this.rxLevel < RX_LO && this.rxOn) {
@@ -13933,6 +14415,11 @@ var SynthModemDSP = (() => {
           }
           if (this.rxOn) this._process();
           if (this._retrainAt != null && this._clockRx - this._retrainAt > RETRAIN_PATIENCE * SR) this._beginRetrain("stalled");
+          if (this._rn && this._clockRx - this._rn.at > RN_PATIENCE * SR) this._beginRetrain("renegotiation");
+          const su = this._su, inR1 = this.role === "answer" && su && su.which === "r1" && su.stage === "rate" && !this._sawPeerS;
+          if (!inR1) this._r1At = null;
+          else if (this._r1At == null) this._r1At = this._clockRx;
+          else if (this._retrainAt == null && this._clockRx - this._r1At > R1_PATIENCE * SR) this._beginRetrain("no S after R1");
         }
         /**
          * §5.2's conditioning signal, received. The whole method — the S confirmation,
@@ -13946,7 +14433,7 @@ var SynthModemDSP = (() => {
           const CONFIRM = 16;
           if (!this._sRef) {
             const edge = Math.ceil(SPAN / 2 * SPS);
-            let sIQ = null, best = 0;
+            let sIQ = null, best = 0, trnA = null;
             let tries = 0;
             while (!sIQ) {
               if (++tries > HUNT_TRIES) return;
@@ -13994,18 +14481,20 @@ var SynthModemDSP = (() => {
                 }
               }
               sIQ = this._confirmS(best, CONFIRM);
+              if (!sIQ) trnA = V32S.trnAxis(Array.from({ length: CONFIRM }, (_, j) => this._sym(best + j * SPS)));
+              if (trnA) break;
               if (!sIQ) this._huntFrom = Math.ceil(onset + 4 * SPS);
             }
             const acc = [[0, 0], [0, 0]], cnt = [0, 0];
-            for (let j = 0; j < CONFIRM; j++) {
+            if (!trnA) for (let j = 0; j < CONFIRM; j++) {
               const pp = j & 1;
               acc[pp][0] += sIQ[j][0];
               acc[pp][1] += sIQ[j][1];
               cnt[pp]++;
             }
-            let a = [acc[0][0] / cnt[0], acc[0][1] / cnt[0]];
+            let a = trnA || [acc[0][0] / cnt[0], acc[0][1] / cnt[0]];
             let b = [acc[1][0] / cnt[1], acc[1][1] / cnt[1]];
-            if (a[0] * b[1] - a[1] * b[0] < 0) {
+            if (!trnA && a[0] * b[1] - a[1] * b[0] < 0) {
               const t = a;
               a = b;
               b = t;
@@ -14105,7 +14594,10 @@ var SynthModemDSP = (() => {
             p.runLen = 1;
           }
           p.lastRot = rot;
-          if (p.runLen === RUN_CONFIRM && p.runKind === "s") this._sawPeerS = true;
+          if (p.runLen === RUN_CONFIRM && p.runKind === "s") {
+            this._sawPeerS = true;
+            this._retrainProgress();
+          }
           const ib = p.dec.bits(rot);
           if (!ib) return;
           for (const bit of ib) {
@@ -14118,6 +14610,7 @@ var SynthModemDSP = (() => {
           }
         }
         _suSequenceSeen(hit, lastRot) {
+          this._retrainProgress();
           if (hit.kind === "e") {
             const exchanged = this.role === "originate" ? this._sawR3 : this._sawR2;
             if (!exchanged || hit.best !== this._selectedRate()) {
@@ -14125,9 +14618,10 @@ var SynthModemDSP = (() => {
               return;
             }
             this._sawPeerE = true;
-            this._enterRxData(lastRot, hit.best);
+            this._enterRxData(lastRot, hit.best, hit.bits[8]);
             return;
           }
+          this._v32 = hit.bits[4] === 0 || hit.bits[8] === 0 ? { tcm: hit.bits[8] === 1 } : null;
           this._peerRates = hit.advertised;
           this.peerRate = hit.best;
           if (!this._lineFrozen && this._suResid != null) {
@@ -14147,7 +14641,7 @@ var SynthModemDSP = (() => {
          * presented it, which is what makes the data burst's invented 72-symbol preamble
          * unnecessary — it is gone.
          */
-        _enterRxData(lastRot, eRate) {
+        _enterRxData(lastRot, eRate, eB8) {
           const r = this._sRef;
           const a = r.refs[V32S.A];
           const A0 = V32S.ROT[V32S.A];
@@ -14161,7 +14655,9 @@ var SynthModemDSP = (() => {
           this.rxPrevY = V32S.Y_OF_ROT[lastRot];
           this.rxRot = lastRot;
           this._rate = eRate && RATE_SET.includes(eRate) ? eRate : this._selectedRate();
-          this._rxCoded = CODED[this._rate] || null;
+          this._rxNR = this._rate === 9600 && eB8 === 0;
+          this._rxCoded = this._rxNR ? null : CODED[this._rate] || null;
+          this.rxQuad = v32nr().QUAD_OF_ROT[lastRot];
           this._vit = this._rxCoded ? new V32bisViterbi(this.rxPrevY, this._rxCoded) : null;
           this.acq = true;
           this.rxPhase = "data";
@@ -14180,9 +14676,16 @@ var SynthModemDSP = (() => {
          * modem was still in its own 128, which BinModem drops.
          */
         _rxDataSymbol() {
-          if (this._rxOpen || ++this._rxDataSyms < E_TO_DATA_SYMBOLS) return;
+          if (this._rxOpen || this._rnRx || ++this._rxDataSyms < E_TO_DATA_SYMBOLS) return;
           this._rxOpen = true;
           this._retrainAt = null;
+          this._retrainSince = null;
+          if (this._rn) {
+            this._rn = null;
+            this.renegotiations++;
+            this.emit("retrained", { bps: this._rate, renegotiated: true });
+            return;
+          }
           if (this._ready) {
             this.emit("retrained", { bps: this._rate });
             return;
@@ -14190,8 +14693,50 @@ var SynthModemDSP = (() => {
           this._ready = true;
           this.emit("ready", { bps: this._rate, remoteDetected: true });
         }
+        /** §8: the far end's preamble, heard in data mode. 104 is clamped and its rate signal sought. */
+        _rnHeard() {
+          if (this._rnRx || this._rn && this._rn.heard) return;
+          if (!this._rn) this._rn = { at: this._clockRx };
+          this._rn.heard = true;
+          this._rnPeer = null;
+          this._rxOpen = false;
+          this._rnRx = { dec: new V32S.DiffDecoder(), framer: new V32S.RateFramer(V32S.V32BIS_RATES) };
+        }
+        /** One four-state decision while the rate signal and E are read. */
+        _rnSymbol(rot) {
+          const ib = this._rnRx.dec.bits(rot);
+          if (!ib) return;
+          for (const bit of ib) {
+            const reg = this.des;
+            const ob = bit ^ reg[this._rxTap] ^ reg[22];
+            reg.unshift(bit);
+            reg.pop();
+            const hit = this._rnRx.framer.push(ob);
+            if (!hit) continue;
+            if (hit.kind === "rate") {
+              if (this._rnPeer) continue;
+              this._rnPeer = this._peerRates = hit.advertised;
+              this.peerRate = hit.best;
+              if (!this._rn.tx) this._rnTx("r5", this._rates);
+            } else if (!this._rnPeer || hit.best !== this._selectedRate()) this.falseE = (this.falseE || 0) + 1;
+            else return this._rnEnterRx(rot, hit.best);
+          }
+        }
+        /** §8: the far E; data at its rate, 104 unclamped 24T on. */
+        _rnEnterRx(lastRot, rate) {
+          this._rate = rate;
+          this.rxPrevY = V32S.Y_OF_ROT[lastRot];
+          this.rxRot = lastRot;
+          this._rxNR = false;
+          this._rxCoded = CODED[rate] || null;
+          this._vit = this._rxCoded ? new V32bisViterbi(this.rxPrevY, this._rxCoded) : null;
+          this._rnRx = null;
+          this._rxDataSyms = E_TO_DATA_SYMBOLS - RN_ONES;
+          this._resid = 0;
+          this._unsat = 0;
+        }
         _spacingNow() {
-          return SPACING[this._rate];
+          return SPACING[this._rxNR ? "nr" : this._rate];
         }
         /**
          * One data symbol's distance from the NEAREST point, which is BinModem's measure
@@ -14206,10 +14751,10 @@ var SynthModemDSP = (() => {
             if (e < d) d = e;
           }
           this._resid += (d - this._resid) / UNSAT_AVG;
-          this._unsat = this._resid > UNSAT_GAP * SPACING[this._rate] ? this._unsat + 1 : 0;
+          this._unsat = this._resid > UNSAT_GAP * this._spacingNow() ? this._unsat + 1 : 0;
           if (this._unsat <= UNSAT_HOLD) return false;
           const err = this._resid;
-          this._rates = this._rates.filter((r) => r === 4800 || r < this._rate && err < UNSAT_GAP * SPACING[r]);
+          this._rates = this._rates.filter((r) => r === 4800 || r < this._rate && err < UNSAT_GAP * SPACING[this._key(r)]);
           if (!this._rates.includes(4800)) this._rates = [4800, ...this._rates];
           this._beginRetrain("unsatisfactory");
           return true;
@@ -14219,9 +14764,14 @@ var SynthModemDSP = (() => {
          * and 109 stay ON (V.32 §5.5.2's note), so this class stays ready and bytes
          * written meanwhile wait. See V32.js, whose procedure this is.
          */
+        /** The far end is moving through a retrain: its stall clock starts again. */
+        _retrainProgress() {
+          if (this._retrainAt != null) this._retrainAt = this._clockRx;
+        }
         _beginRetrain(why) {
           this.retrains = (this.retrains || 0) + 1;
           this._retrainAt = this._clockRx;
+          if (this._retrainSince == null) this._retrainSince = this._clockRx;
           this.emit("retrain", { why });
           if (this.txFrame && this._txByte != null) this.txByteQ.unshift(this._txByte);
           this.txState = "idle";
@@ -14239,12 +14789,15 @@ var SynthModemDSP = (() => {
           this._lineFrozen = false;
           this._rxStage = this.role === "originate" ? "r1" : "r2";
           this._rxOpen = false;
+          this._rn = null;
+          this._rnRx = null;
+          this._rnRates = null;
+          this._txHold = E_TO_DATA_SYMBOLS;
           this._rtWatch = null;
           this.rxOn = false;
           this.rxLow = 0;
           this._resetRx();
-          this._ec.reset();
-          this._ecState = "before";
+          this._ecState = this._ec.kept ? "held" : "before";
           this._ecSpan = { start: null, trnStart: null, searchFrom: null, trnEnd: null, end: null };
         }
         _process() {
@@ -14261,12 +14814,22 @@ var SynthModemDSP = (() => {
             const xI = (s[0] * this.gr + s[1] * this.gi) / this.g2;
             const xQ = (s[1] * this.gr - s[0] * this.gi) / this.g2;
             let bits, p;
-            if (this._vit) {
+            if (this._rnRx) [bits, p] = this._slice4800(xI, xQ);
+            else if (this._vit) {
               bits = this._vit.push(xI, xQ);
               p = this._vit.tentative;
-            } else [bits, p] = this._slice4800(xI, xQ);
-            if (this._unsatisfactory(xI, xQ, this._rxCoded ? this._rxCoded.pts : null, p)) return;
-            {
+            } else if (this._rxNR) [bits, p] = this._sliceNR(xI, xQ);
+            else [bits, p] = this._slice4800(xI, xQ);
+            const lost = this._inDrop(pos);
+            if (lost) {
+              const c = Math.cos(this._dphi), sn = Math.sin(this._dphi);
+              const gr = this.gr * c - this.gi * sn;
+              this.gi = this.gr * sn + this.gi * c;
+              this.gr = gr;
+              this.base += Math.max(-0.1, Math.min(0.1, this._tDrift));
+              this._tPrev = null;
+            } else if (!this._rnRx && this._unsatisfactory(xI, xQ, this._rxCoded ? this._rxCoded.pts : null, p)) return;
+            else {
               const dI = p.i, dQ = p.q;
               const eI = s[0] - (this.gr * dI - this.gi * dQ), eQ = s[1] - (this.gr * dQ + this.gi * dI);
               const k = TRK_GAIN / (dI * dI + dQ * dQ);
@@ -14282,6 +14845,15 @@ var SynthModemDSP = (() => {
               const gear = Math.min(EQ_GEAR_MAX, Math.max(1, (this._resid || 0) / (EQ_GEAR_FROM * this._spacingNow())));
               this._eq.update(this.gr * dI - this.gi * dQ, this.gr * dQ + this.gi * dI, EQ_MU_DATA * gear);
               this.base += this._timing(pos, raw);
+            }
+            if (this._rnRx) {
+              const rn = this._rnRx;
+              bits = null;
+              this._rnSymbol(this.rxRot);
+              if (rn === this._rnRx) {
+                this.symIdx++;
+                continue;
+              }
             }
             if (bits) for (const bit of bits) {
               const r = this.des;
@@ -14321,6 +14893,15 @@ var SynthModemDSP = (() => {
           this.rxRot = r;
           const q = V32S.ROT[r];
           return [[d >> 1 & 1, d & 1], { i: q.i * SU_GAIN, q: q.q * SU_GAIN }];
+        }
+        /** V.32's non-redundant 9600: the nearest of Figure 1's points and its four bits. */
+        _sliceNR(xI, xQ) {
+          const lv = (v) => v >= 2 ? 3 : v >= 0 ? 1 : v >= -2 ? -1 : -3;
+          const dI = lv(xI / SU_GAIN), dQ = lv(xQ / SU_GAIN);
+          const { rot, Q3, Q4 } = v32nr().dataBits(dI, dQ);
+          const d = V32S.CHANGE_TO_DIBIT[rot - this.rxQuad & 3];
+          this.rxQuad = rot;
+          return [[d >> 1 & 1, d & 1, Q3, Q4], { i: dI * SU_GAIN, q: dQ * SU_GAIN }];
         }
         _uartConsume() {
           if (this._link) {
@@ -14371,7 +14952,7 @@ var SynthModemDSP = (() => {
       var { EventEmitter } = require_events();
       var V32S = require_V32Startup();
       var V32P = require_V32Preface();
-      var { EchoCanceller } = require_EchoCanceller();
+      var { EchoCanceller, FIND_SAMPLES: EC_FIND, SETTLE_SAMPLES: EC_SETTLE } = require_EchoCanceller();
       var { SymbolEqualizer } = require_SymbolEqualizer();
       var { CODED, TAB1, convEncode, V32bisViterbi } = require_V32bis();
       var TCM_9600 = { bits: 4, pts: CODED[9600].figure };
@@ -14447,6 +15028,9 @@ var SynthModemDSP = (() => {
       var RX_HI = 28e-4;
       var RX_LO = 157e-5;
       var RX_HANG = 48;
+      var DROP_LEVEL = 2e-3;
+      var DROP_MIN = 12;
+      var DROP_MAX = 320;
       var ONSET_FRAC = 0.5;
       var TRN_SYMBOLS = V32S.TRN_MAX_SYMBOLS;
       var TRN_RETRAIN_SYMBOLS = V32S.TRN_MIN_SYMBOLS;
@@ -14481,6 +15065,8 @@ var SynthModemDSP = (() => {
       var RETRAIN_MUTE = 16;
       var UNSAT_AVG = 100;
       var RETRAIN_PATIENCE = 5;
+      var RETRAIN_HOLD = 15;
+      var R1_PATIENCE = 6;
       var R1_ENDED = 8;
       var SU_MEASURE_FROM = 512;
       var TRN_MARGIN = 0.85;
@@ -14543,6 +15129,9 @@ var SynthModemDSP = (() => {
           this._sawR2 = false;
           this._sawPeerE = false;
           this._rxStage = this.role === "originate" ? "r1" : "r2";
+          this._dropVal = NaN;
+          this._dropRun = 0;
+          this.dropouts = 0;
           this._resetRx();
         }
         /**
@@ -14572,6 +15161,10 @@ var SynthModemDSP = (() => {
         }
         get carrierDetected() {
           return this.rxOn || this.acq;
+        }
+        /** Circuit 109 in data mode (acq latches), for the lost-carrier hangup. */
+        get carrierOn() {
+          return this.rxOn || this._retrainSince != null && this._clockRx - this._retrainSince < RETRAIN_HOLD * SR;
         }
         get bps() {
           return this._dataRate;
@@ -14678,6 +15271,10 @@ var SynthModemDSP = (() => {
         _buildConditioning(rateWhich, preS = 0) {
           const first = !this._condTagged;
           this._condTagged = true;
+          if (first) {
+            this._ec.setReach(this.roundTrip * SPS);
+            this._ecTrnSymbols = TRN_SYMBOLS;
+          }
           let tag = first ? 1 : 0;
           const push = (p) => this.txSyms.push(tag ? { i: p.i * SU_GAIN, q: p.q * SU_GAIN, cond: tag } : { i: p.i * SU_GAIN, q: p.q * SU_GAIN });
           if (preS > 0) for (const p of V32S.buildS(preS + (preS & 1))) push(p);
@@ -15022,7 +15619,10 @@ var SynthModemDSP = (() => {
           const tag = sym && sym.cond || 0;
           if (tag && e.start == null) e.start = n;
           if (tag >= 2 && e.trnStart == null) e.trnStart = n;
-          if (tag === 3 && e.searchFrom == null) e.searchFrom = n;
+          if (tag === 3 && e.searchFrom == null) {
+            const room = Math.floor((this._ecTrnSymbols || 0) * SPS) - EC_FIND - EC_SETTLE;
+            e.searchFrom = n + Math.max(0, Math.min(this._ec.maxLag, room));
+          }
           if (!tag && e.start != null) {
             e.end = n;
             if (e.trnEnd == null) e.trnEnd = n;
@@ -15073,6 +15673,7 @@ var SynthModemDSP = (() => {
           this.rxI = [];
           this.rxQ = [];
           this.rxBase = 0;
+          this._drops = [];
           this.acq = false;
           this.base = 0;
           this.symIdx = 0;
@@ -15141,11 +15742,25 @@ var SynthModemDSP = (() => {
           }
           return [ai, aq];
         }
+        /** Whether the symbol at `pos` reads a dropout, through its filter or equaliser. */
+        _inDrop(pos) {
+          const d = this._drops;
+          while (d.length && d[0][1] < this.rxBase) d.shift();
+          const w = (SPAN / 2 + EQ_L + 1) * SPS;
+          for (let k = 0; k < d.length; k++) if (d[k][1] >= pos - w && d[k][0] <= pos + w) return true;
+          return false;
+        }
         receiveAudio(f32) {
           const e = this._ecSpan;
           for (let i = 0; i < f32.length; i++) {
             const n = this._clockRx++;
             let s = f32[i];
+            if (s === this._dropVal && Math.abs(s) < DROP_LEVEL) this._dropRun++;
+            else {
+              this._dropVal = s;
+              this._dropRun = 1;
+            }
+            const run = this._dropRun;
             if (this._ecOn) {
               if (this._ecState === "before" && e.trnStart != null && n >= e.trnStart) {
                 this._ec.beginTraining(() => e.searchFrom);
@@ -15171,8 +15786,19 @@ var SynthModemDSP = (() => {
               this._beginRetrain("far end");
               continue;
             }
-            this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
-            if (this.rxLevel > RX_HI) {
+            const drop = this.rxOn && run >= DROP_MIN;
+            if (drop && run > DROP_MAX) {
+              this.rxLevel = 0;
+              this.rxLow = RX_HANG + 1;
+            } else if (drop) {
+              const at = this.rxBase + this.rx.length, d = this._drops, last = d[d.length - 1];
+              if (run === DROP_MIN || !last) {
+                d.push([at - (run - 1), at]);
+                this.dropouts++;
+              } else last[1] = at;
+            } else this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
+            if (drop) {
+            } else if (this.rxLevel > RX_HI) {
               this.rxOn = true;
               this.rxLow = 0;
             } else if (this.rxLevel < RX_LO && this.rxOn) {
@@ -15193,6 +15819,10 @@ var SynthModemDSP = (() => {
           }
           if (this.rxOn) this._process();
           if (this._retrainAt != null && this._clockRx - this._retrainAt > RETRAIN_PATIENCE * SR) this._beginRetrain("stalled");
+          const su = this._su, inR1 = this.role === "answer" && su && su.which === "r1" && su.stage === "rate" && !this._sawPeerS;
+          if (!inR1) this._r1At = null;
+          else if (this._r1At == null) this._r1At = this._clockRx;
+          else if (this._retrainAt == null && this._clockRx - this._r1At > R1_PATIENCE * SR) this._beginRetrain("no S after R1");
         }
         /**
          * §5.2's conditioning signal, received.
@@ -15218,7 +15848,7 @@ var SynthModemDSP = (() => {
           const CONFIRM = 16;
           if (!this._sRef) {
             const edge = Math.ceil(SPAN / 2 * SPS);
-            let sIQ = null, best = 0;
+            let sIQ = null, best = 0, trnA = null;
             let tries = 0;
             while (!sIQ) {
               if (++tries > HUNT_TRIES) return;
@@ -15266,18 +15896,20 @@ var SynthModemDSP = (() => {
                 }
               }
               sIQ = this._confirmS(best, CONFIRM);
+              if (!sIQ) trnA = V32S.trnAxis(Array.from({ length: CONFIRM }, (_, j) => this._sym(best + j * SPS)));
+              if (trnA) break;
               if (!sIQ) this._huntFrom = Math.ceil(onset + 4 * SPS);
             }
             const acc = [[0, 0], [0, 0]], cnt = [0, 0];
-            for (let j = 0; j < CONFIRM; j++) {
+            if (!trnA) for (let j = 0; j < CONFIRM; j++) {
               const p = j & 1;
               acc[p][0] += sIQ[j][0];
               acc[p][1] += sIQ[j][1];
               cnt[p]++;
             }
-            let a = [acc[0][0] / cnt[0], acc[0][1] / cnt[0]];
+            let a = trnA || [acc[0][0] / cnt[0], acc[0][1] / cnt[0]];
             let b = [acc[1][0] / cnt[1], acc[1][1] / cnt[1]];
-            if (a[0] * b[1] - a[1] * b[0] < 0) {
+            if (!trnA && a[0] * b[1] - a[1] * b[0] < 0) {
               const t = a;
               a = b;
               b = t;
@@ -15402,7 +16034,10 @@ var SynthModemDSP = (() => {
             p.runLen = 1;
           }
           p.lastRot = rot;
-          if (p.runLen === RUN_CONFIRM && p.runKind === "s") this._sawPeerS = true;
+          if (p.runLen === RUN_CONFIRM && p.runKind === "s") {
+            this._sawPeerS = true;
+            this._retrainProgress();
+          }
           const ib = p.dec.bits(rot);
           if (!ib) return;
           for (const bit of ib) {
@@ -15416,6 +16051,7 @@ var SynthModemDSP = (() => {
         }
         /** A conforming 16-bit sequence: §5.4's own dispatch, by which one is due. */
         _suSequenceSeen(hit, lastRot) {
+          this._retrainProgress();
           if (hit.kind === "e") {
             const exchanged = this.role === "originate" ? this._sawR3 : this._sawR2;
             if (!exchanged || hit.best !== this._rate()) {
@@ -15484,6 +16120,7 @@ var SynthModemDSP = (() => {
           if (this._rxOpen || ++this._rxDataSyms < E_TO_DATA_SYMBOLS) return;
           this._rxOpen = true;
           this._retrainAt = null;
+          this._retrainSince = null;
           if (this._ready) {
             this.emit("retrained", { bps: this.bps });
             return;
@@ -15524,9 +16161,14 @@ var SynthModemDSP = (() => {
          * modem to AC, each then proceeding "in accordance with § 5.4.x beginning with
          * the third paragraph", which is where V32Preface's two machines start.
          */
+        /** The far end is moving through a retrain: its stall clock starts again. */
+        _retrainProgress() {
+          if (this._retrainAt != null) this._retrainAt = this._clockRx;
+        }
         _beginRetrain(why) {
           this.retrains = (this.retrains || 0) + 1;
           this._retrainAt = this._clockRx;
+          if (this._retrainSince == null) this._retrainSince = this._clockRx;
           this.emit("retrain", { why });
           if (this.txFrame && this._txByte != null) this.txByteQ.unshift(this._txByte);
           this.txState = "idle";
@@ -15548,8 +16190,7 @@ var SynthModemDSP = (() => {
           this.rxOn = false;
           this.rxLow = 0;
           this._resetRx();
-          this._ec.reset();
-          this._ecState = "before";
+          this._ecState = this._ec.kept ? "held" : "before";
           this._ecSpan = { start: null, trnStart: null, searchFrom: null, trnEnd: null, end: null };
         }
         _process() {
@@ -15588,8 +16229,16 @@ var SynthModemDSP = (() => {
               dI = level(xI);
               dQ = level(xQ);
             }
-            if (this._unsatisfactory(xI, xQ, this._vit ? TCM_9600.pts : null, dI, dQ)) return;
-            {
+            const lost = this._inDrop(pos);
+            if (lost) {
+              const c = Math.cos(this._dphi), sn = Math.sin(this._dphi);
+              const gr = this.gr * c - this.gi * sn;
+              this.gi = this.gr * sn + this.gi * c;
+              this.gr = gr;
+              this.base += Math.max(-0.1, Math.min(0.1, this._tDrift));
+              this._tPrev = null;
+            } else if (this._unsatisfactory(xI, xQ, this._vit ? TCM_9600.pts : null, dI, dQ)) return;
+            else {
               const eI = s[0] - (this.gr * dI - this.gi * dQ), eQ = s[1] - (this.gr * dQ + this.gi * dI);
               const k = TRK_GAIN / (dI * dI + dQ * dQ);
               this.gr += k * (eI * dI + eQ * dQ);
@@ -15669,7 +16318,7 @@ var SynthModemDSP = (() => {
           this.emit("data", Buffer.from([b]));
         }
       };
-      module.exports = { V32, BASE, dataPoint, dataBits };
+      module.exports = { V32, BASE, dataPoint, dataBits, QUAD_OF_ROT };
     }
   });
 
@@ -17405,7 +18054,7 @@ var SynthModemDSP = (() => {
       var { V34Coder, V34Viterbi, makeConfig, CONFIGS, RATE_CONFIGS, meanEnergy, sliceOdd, invRot, expandedFraming, exactEnergies } = require_V34Mapper();
       var V34Phase4 = require_V34Phase4();
       var P3 = require_V34Phase3();
-      var { EchoCanceller, MAX_LAG: EC_MAX_LAG, FIND_SAMPLES: EC_FIND, SETTLE_SAMPLES: EC_SETTLE } = require_EchoCanceller();
+      var { EchoCanceller, FIND_SAMPLES: EC_FIND, SETTLE_SAMPLES: EC_SETTLE } = require_EchoCanceller();
       var P2 = require_V34Phase2();
       var config = require_config();
       var RF = {
@@ -17424,6 +18073,9 @@ var SynthModemDSP = (() => {
         if (typeof sel === "string" && RATE_CONFIGS[sel]) return sel;
         if (typeof sel === "number" && RATE_ALIASES[sel]) return RATE_ALIASES[sel];
         if (typeof sel === "string" && RATE_ALIASES[+sel]) return RATE_ALIASES[+sel];
+        const n = Math.floor(+sel / 2400) * 2400;
+        if (n >= 4800 && n < 33600) return `${n}/3200`;
+        if (n === 2400) return "2400/2400";
         return DEFAULT_RATE;
       }
       var SR = 8e3;
@@ -17435,6 +18087,9 @@ var SynthModemDSP = (() => {
       var RX_HANG = 48;
       var RX_LO_REL = 0.15;
       var RX_PEAK_DECAY = Math.exp(-1 / (0.5 * 8e3));
+      var DROP_LEVEL = 2e-3;
+      var DROP_MIN = 12;
+      var DROP_MAX = 320;
       var AGC_TARGET = LINE_RMS;
       var AGC_FLOOR = 196e-5;
       var AGC_A = 1 / 80;
@@ -17515,6 +18170,7 @@ var SynthModemDSP = (() => {
       var RX_UNSAT_N = 512;
       var RX_UNSAT = 0.29;
       var RX_FALLBACK = 0.16;
+      var RX_DOWN_MARGIN = 0.5;
       var RX_FORWARD_S = 5;
       var RX_CHANGE_GAP_S = 10;
       var RX_FORWARD_EVERY = 64;
@@ -17525,6 +18181,7 @@ var SynthModemDSP = (() => {
       var RN_S_TURN = 1;
       var RN_REWIND = RN_S_N + RN_S_HELD + 16;
       var RN_TIMEOUT = Math.round(6 * SR);
+      var RN_S_ANSWER = Math.round(0.3 * SR);
       var P3_RUN_CONFIRM = 12;
       var SBAR_TOL_WIN = 14;
       var SBAR_TOL_MIN = 11;
@@ -17534,6 +18191,7 @@ var SynthModemDSP = (() => {
       var PP_SEARCH = 4;
       var PP_ENOUGH = 0.01;
       var PP_TIE = 2;
+      var PP_NOISY = 0.03;
       var P3_SOLVE_STEP = 1;
       var P3_CATCHUP = 192;
       var PP_WIDE = 40;
@@ -17702,6 +18360,7 @@ var SynthModemDSP = (() => {
       var ROLLOFF;
       var SPAN;
       var RRC_G = 1;
+      var TX_LOPSIDED = 0.75;
       var SPS_P = 1;
       var SPS_Q = 1;
       var CAR_R = 0;
@@ -17942,6 +18601,9 @@ var SynthModemDSP = (() => {
           this.rxLevel = 0;
           this.rxOn = false;
           this.rxLow = 0;
+          this._dropVal = NaN;
+          this._dropRun = 0;
+          this.dropouts = 0;
           this.peerRate = 0;
           this.peerMP = null;
           this.peerMPPrime = null;
@@ -18254,7 +18916,8 @@ var SynthModemDSP = (() => {
          */
         _beginRetrain(why) {
           this.retrains = (this.retrains || 0) + 1;
-          if (!this._ready && this._p4Reached && !this._v90Up) {
+          const lopsided = this._ready && this.txBps && this.txBps < TX_LOPSIDED * this.rxBps;
+          if ((!this._ready || lopsided) && this._p4Reached && !this._v90Up) {
             const lower = Object.values(CONFIGS).map((c) => c.sRate).filter((r) => r < CFG.sRate).sort((a, b) => b - a)[0];
             if (lower) {
               this._symCeil = Math.min(this._symCeil, lower);
@@ -18314,6 +18977,7 @@ var SynthModemDSP = (() => {
         _startupTimeout(what) {
           if (this._pendingRetrain) return true;
           (this.startupTimeouts = this.startupTimeouts || []).push(what);
+          if (this._noRetrain && this._onStartupTimeout) return this._onStartupTimeout(what);
           if (this._noRetrain || !(this._p2 && this._p2.peerInfo0) || (this._startupRetrains || 0) >= START_RETRAINS) return false;
           if (!this._pendingRetrain) {
             this._startupRetrains = (this._startupRetrains || 0) + 1;
@@ -19715,6 +20379,7 @@ var SynthModemDSP = (() => {
           if (!p2 || p2.settled) return;
           p2.settled = true;
           this.rtdSamples = p2.rtd;
+          this._ec.setReach(p2.rtd);
           this.phase2TimedOut = p2.timedOut.slice();
           this.phase2Recoveries = p2.recoveries;
           const info1 = p2.peerInfo1;
@@ -19726,18 +20391,10 @@ var SynthModemDSP = (() => {
             const idx2 = this.role === "answer" ? P2.SYMBOL_RATES.indexOf(p2.chosenRate) : info1.answerToCallSymbolRate;
             this._useSymbolRate(P2.SYMBOL_RATES[idx2]);
             const rate2 = P2.SYMBOL_RATES[idx2];
-            const pre = this.role === "answer" ? info1[`preEmphasis${rate2}`] : info1.preEmphasis;
-            const red = info1.minPowerReduction || 0;
-            const off = config.modem && config.modem.native && config.modem.native.v34PreEmphasis === false;
-            const taps = off ? null : emphasisFilter(pre | 0, BAUD, FC);
-            this._txEmph = taps || red ? {
-              taps: taps || Float64Array.of(1),
-              hist: new Float64Array(taps ? taps.length : 1),
-              gain: Math.pow(10, -red / 20),
-              index: pre | 0,
-              reductionDb: red,
-              armed: false
-            } : null;
+            this._setTxShaping(
+              this.role === "answer" ? info1[`preEmphasis${rate2}`] : info1.preEmphasis,
+              info1.minPowerReduction || 0
+            );
           }
           this._mdSymbols = Math.round((p2.myMdLength || 0) * 0.035 * BAUD);
           this.peerMdSymbols = Math.round((info1.mdLength || 0) * 0.035 * BAUD);
@@ -19751,6 +20408,22 @@ var SynthModemDSP = (() => {
           if (rate !== void 0 && rate !== CFG.sRate) {
             this.rateMismatch = `INFO1 selected ${rate} baud; this build has no front end for it`;
           }
+        }
+        /**
+         * The pre-emphasis filter (index) and power reduction (dB) the far receiver asked
+         * of this transmitter, for the symbol rate it now runs at.
+         */
+        _setTxShaping(pre, red) {
+          const off = config.modem && config.modem.native && config.modem.native.v34PreEmphasis === false;
+          const taps = off ? null : emphasisFilter(pre | 0, BAUD, FC);
+          this._txEmph = taps || red ? {
+            taps: taps || Float64Array.of(1),
+            hist: new Float64Array(taps ? taps.length : 1),
+            gain: Math.pow(10, -red / 20),
+            index: pre | 0,
+            reductionDb: red,
+            armed: false
+          } : null;
         }
         /**
          * Run the call at symbol rate `S` (from INFO1, Table 16 bits 34:39): this call's
@@ -19881,7 +20554,7 @@ var SynthModemDSP = (() => {
           const step = this._connectQ[0];
           if (this._idleSamples < step.gap) return;
           if (step.gate === "j" && !this._peerJ) {
-            if (this._idleSamples < S_GATE_TIMEOUT) return;
+            if (this._idleSamples < S_GATE_TIMEOUT + 2 * (this.rtdSamples || 0)) return;
             if (this._startupTimeout("J")) return;
             this._sGateTimedOut = true;
           }
@@ -20001,7 +20674,7 @@ var SynthModemDSP = (() => {
           if (tag >= 2 && e.trnStart == null) e.trnStart = n;
           if (tag === 3 && e.searchFrom == null) {
             const room = Math.floor((this._ecTrnSymbols || 0) * SPS) - EC_FIND - EC_SETTLE;
-            e.searchFrom = n + Math.max(0, Math.min(EC_MAX_LAG, room));
+            e.searchFrom = n + Math.max(0, Math.min(this._ec.maxLag, room));
           }
           if (!tag && e.start != null) {
             e.end = n;
@@ -20081,6 +20754,7 @@ var SynthModemDSP = (() => {
           this._onsetPos = 0;
           this._onsetE = 0;
           this._onsetHit = -1;
+          this._drops = [];
           this.rxBase = 0;
           this.acq = false;
           this.base = 0;
@@ -20270,6 +20944,18 @@ var SynthModemDSP = (() => {
           eq.y[1] = yq;
           return eq.y;
         }
+        /**
+         * Whether symbol idx of the burst at `base` reads a dropout (DROP_MIN): through
+         * its matched filter, or anywhere in the equaliser's span around it.
+         */
+        _inDrop(base, idx) {
+          const d = this._drops;
+          if (!d.length) return false;
+          while (d.length && d[0][1] < this.rxBase) d.shift();
+          const pos = this._symPos(base, idx), w = (SPAN / 2 + EQ_L + 1) * SPS;
+          for (let k = 0; k < d.length; k++) if (d[k][1] >= pos - w && d[k][0] <= pos + w) return true;
+          return false;
+        }
         /** The tracking state for this call: the carrier and clock offsets outlive a burst. */
         _trk() {
           return this._trkS || (this._trkS = { th: 0, dth: 0, c: 1, s: 0, acc: 0, drift: 0, pow: 0 });
@@ -20389,7 +21075,8 @@ var SynthModemDSP = (() => {
          */
         _rawSbar(r, idx) {
           const p = this.p3;
-          if (!p || p.ppAt != null || p.sbarCount !== this._ppSbar() - 1 || this.peerMdSymbols > 0 && !p.inS) return;
+          const md = this.peerMdSymbols > 0;
+          if (!p || p.ppAt != null || p.sbarCount > this._ppSbar() - 1 || !md && p.sbarCount !== 0 || md && !p.inS && !p.mdRehunt) return;
           const x = this._symInto(r.base, idx, [0, 0]);
           const h = p.rawHist || (p.rawHist = []);
           h.push(x);
@@ -20405,8 +21092,12 @@ var SynthModemDSP = (() => {
             }
             p.rawSeen++;
             if (c > 0.5) p.rawUp++;
-            if (p.rawUp >= RAW_SBAR_RUN) {
+            if (p.rawUp >= RAW_SBAR_RUN && p.sbarCount === this._ppSbar() - 1) {
               p.ppAt = p.rawDip + P3.SBAR_SYMBOLS;
+              return;
+            }
+            if (p.rawUp >= RAW_SBAR_RUN) {
+              Object.assign(p, { sbarCount: 1, inS: false, sEnd: null, lastSbarEnd: p.rawDip + P3.SBAR_SYMBOLS, rawDip: null, rawS: 0, rawHist: [] });
               return;
             }
             if (p.rawSeen >= RAW_SBAR_OF) {
@@ -20509,14 +21200,14 @@ var SynthModemDSP = (() => {
           return [...out];
         }
         /** PP's solve at once (the steps below, run to their end). */
-        _p3Solve(r, ppAt, deltas) {
-          const g = this._p3SolveSteps(r, ppAt, deltas);
+        _p3Solve(r, ppAt, deltas, bound) {
+          const g = this._p3SolveSteps(r, ppAt, deltas, bound);
           for (; ; ) {
             const st = g.next();
             if (st.done) return st.value;
           }
         }
-        *_p3SolveSteps(r, ppAt, deltas) {
+        *_p3SolveSteps(r, ppAt, deltas, bound = PP_ENOUGH) {
           const t = this._trk();
           const k0 = PP_SKIPPED, k1 = PP_SKIPPED + PP_SOLVED, end = ppAt + k1;
           const fits = [];
@@ -20580,7 +21271,7 @@ var SynthModemDSP = (() => {
             yield;
           }
           this._ppFit = best && { mse: best.mse, d: best.d, delay: best.delay };
-          if (!best || best.mse > PP_ENOUGH) return false;
+          if (!best || best.mse > bound) return false;
           const eq = this._eq;
           eq.w.set(best.w);
           this._ppTaps = Float64Array.from(best.w);
@@ -20763,10 +21454,30 @@ var SynthModemDSP = (() => {
           }
           return out;
         }
+        /**
+         * For each sample of a block, how long the run of one constant tiny value it ends
+         * has been (DROP_MIN): a dropout is where this reaches DROP_MIN. Carried across
+         * blocks.
+         */
+        _dropRuns(f32) {
+          const runs = new Int32Array(f32.length);
+          for (let i = 0; i < f32.length; i++) {
+            const x = f32[i];
+            if (x === this._dropVal && Math.abs(x) < DROP_LEVEL) this._dropRun++;
+            else {
+              this._dropVal = x;
+              this._dropRun = 1;
+            }
+            runs[i] = this._dropRun;
+          }
+          return runs;
+        }
         receiveAudio(f32) {
+          const runs = this._dropRuns(f32);
           f32 = this._agc(f32);
           if (this._p2 && !this._p2.settled) this._p2Receive(f32);
           if (this._reneg && !this._renegInData && this._ecRx - this._reneg.at > RN_TIMEOUT) this._beginRetrain("renegotiation failed");
+          else if (this._reneg && !this._renegInData && !this._reneg.initiating && this._reneg.rxStarted && !this._reneg.txStarted && this._ecRx - this._reneg.at > RN_S_ANSWER) this._renegTx();
           for (let i = 0; i < f32.length; i++) {
             const en = this._ecRx++;
             let s = f32[i];
@@ -20788,11 +21499,23 @@ var SynthModemDSP = (() => {
               this._beginRetrain("far end");
               if (this._p2 && !this._p2.settled) this._p2Receive(f32.subarray(i + 1));
             }
-            this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
+            const run = runs[i];
+            const drop = this.rxOn && run >= DROP_MIN;
+            if (drop && run > DROP_MAX) {
+              this.rxLevel = 0;
+              this.rxLow = RX_HANG + 1;
+            } else if (drop) {
+              const at = this.rxBase + this.rxLen, d = this._drops, last = d[d.length - 1];
+              if (run === DROP_MIN || !last) {
+                d.push([at - (run - 1), at]);
+                this.dropouts++;
+              } else last[1] = at;
+            } else this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
             const p3 = this.rxPhase === "phase3";
             if (p3 && this.rxOn) this.rxPeak = Math.max(this.rxLevel, (this.rxPeak || 0) * RX_PEAK_DECAY);
             const lo = p3 && this.rxOn ? Math.max(RX_LO, RX_LO_REL * this.rxPeak) : RX_LO;
-            if (this.rxLevel > RX_HI && !(p3 && this.rxOn && this.rxLevel < lo)) {
+            if (drop) {
+            } else if (this.rxLevel > RX_HI && !(p3 && this.rxOn && this.rxLevel < lo)) {
               this.rxOn = true;
               this.rxLow = 0;
             } else if (this.rxLevel < lo && this.rxOn) {
@@ -20956,7 +21679,8 @@ var SynthModemDSP = (() => {
               const ei = t[0] - s[0], eq = t[1] - s[1];
               const r2 = t[0] * t[0] + t[1] * t[1];
               const e2 = ei * ei + eq * eq;
-              if (e2 < EQ_GATE * r2) {
+              const lost = this._inDrop(r.base, r.idx - 1);
+              if (e2 < EQ_GATE * r2 && !lost) {
                 const eqs = this._eq;
                 const tf = this._trkRotate(t[0], t[1]);
                 this._eqUpdate(tf[0], tf[1], eqs.trained < EQ_COARSE ? EQ_MU_TRAIN : EQ_MU_FINE);
@@ -20967,7 +21691,7 @@ var SynthModemDSP = (() => {
               }
               const pa = Math.atan2(t[0] * s[1] - t[1] * s[0], t[0] * s[0] + t[1] * s[1]);
               const rr = (s[0] * s[0] + s[1] * s[1]) / r2;
-              const near = Math.abs(pa) < TRK_GATE && rr > 0.4 && rr < 2.5;
+              const near = !lost && Math.abs(pa) < TRK_GATE && rr > 0.4 && rr < 2.5;
               if (near) this._trkPhase(pa);
               r.nb = this._trkTiming(r.base, s, near ? t : null);
             }
@@ -20987,6 +21711,9 @@ var SynthModemDSP = (() => {
               p3.runLen = 0;
               p3.lastRot = -1;
               p3.parityKnown = false;
+              p3.rawHist = [];
+              p3.rawS = 0;
+              p3.rawDip = null;
               return;
             }
             this._rawSbar(r, r.idx - 1);
@@ -21002,7 +21729,9 @@ var SynthModemDSP = (() => {
             }
             if (pp != null && this.p3.ppWide && r.idx >= pp + PP_SKIPPED + PP_SOLVED + PP_WIDE + 2) {
               this.p3.ppWide = false;
-              this._p3Job = { p3: this.p3, gen: this._p3SolveSteps(r, pp, this._ppWideCandidates(r, pp)), done: () => {
+              const d = this._ppWideCandidates(r, pp);
+              if (this._ppFit && !d.includes(this._ppFit.d)) d.push(this._ppFit.d);
+              this._p3Job = { p3: this.p3, gen: this._p3SolveSteps(r, pp, d, PP_NOISY), done: () => {
               } };
             }
           }
@@ -21163,6 +21892,8 @@ var SynthModemDSP = (() => {
           this.rxCoder.reset();
           this._vit = new V34Viterbi(this._rxD.cfg.J, this._rxD.cfg.P);
           this._vitHard = [];
+          this._vitLost = [];
+          this._frameLost = false;
           this.des.fill(0);
           this.outbits = [];
           this._rxHold = [];
@@ -21246,7 +21977,9 @@ var SynthModemDSP = (() => {
             const xI = (s[0] * this.gr + s[1] * this.gi) / this.g2;
             const xQ = (s[1] * this.gr - s[0] * this.gi) / this.g2;
             const pt = { i: sliceOdd(xI), q: sliceOdd(xQ) };
-            {
+            const lost = this._inDrop(this.base, this.symIdx);
+            if (lost) this.base = this._trkTiming(this.base, null, null);
+            else {
               const pp = pt.i * pt.i + pt.q * pt.q;
               const k = 1 + RX_GAIN_MU * ((xI * pt.i + xQ * pt.q) / pp - 1);
               this.gr *= k;
@@ -21265,12 +21998,7 @@ var SynthModemDSP = (() => {
               this._marginal = this._rxErrSlow > RX_FALLBACK ? (this._marginal || 0) + 1 : 0;
               if (this._marginal > BAUD && !this._retraining && !this._noRetrain && this._unsat < this._marginal - BAUD / 2) {
                 this._marginal = 0;
-                const to = this._dataCap();
-                if (to < this._rxD.bitRate) {
-                  this._ownStepDown = true;
-                  this._beginReneg(true, to);
-                  this._renegTx();
-                }
+                if (this._stepDown()) return;
               }
               if ((this.symIdx & RX_FORWARD_EVERY - 1) === 0 && this._ownStepDown && this._rxD.bitRate < this._configuredRate && !this._retraining && !this._noRetrain && this._unsat === 0 && this._marginal === 0) {
                 const to = this._dataCap(RX_FORWARD_MARGIN);
@@ -21288,6 +22016,8 @@ var SynthModemDSP = (() => {
                 this._beginRetrain("unsatisfactory");
                 return;
               }
+            }
+            {
               if ((!this._noRetrain || this._renegInData) && !(this._reneg && this._reneg.rxStarted) && this._sInData(xI, xQ)) {
                 if (!this._reneg) {
                   this._beginReneg(false);
@@ -21301,10 +22031,25 @@ var SynthModemDSP = (() => {
             this.symIdx++;
             this._vit.push([xI, xQ]);
             this._vitHard.push(pt);
-            while (this._vit.out.length) this._rxPoint(this._vit.out.shift(), this._vitHard.shift());
+            this._vitLost.push(lost);
+            while (this._vit.out.length) this._rxPoint(this._vit.out.shift(), this._vitHard.shift(), this._vitLost.shift());
             const drop = Math.floor(this.base + (this.symIdx - SPAN - RN_REWIND) * SPS) - this.rxBase;
             if (drop > 512) this._dropRx(drop);
           }
+        }
+        /** A rate the line holds with margin, a rung down at least; none left is a retrain. True if retraining. */
+        _stepDown() {
+          const cur = this._rxD.bitRate;
+          let to = this._dataCap(RX_DOWN_MARGIN);
+          if (to >= cur) to = ladder().filter((r) => r < cur && r <= this._configuredRate).pop();
+          this._ownStepDown = true;
+          if (to == null) {
+            this._beginRetrain("unsatisfactory");
+            return true;
+          }
+          this._beginReneg(true, to);
+          this._renegTx();
+          return false;
         }
         /** Whether the last RN_S_HELD data-mode points have been S's alternation. */
         _sInData(xI, xQ) {
@@ -21320,12 +22065,13 @@ var SynthModemDSP = (() => {
           return w.held >= RN_S_HELD;
         }
         /** One decided data-mode point into the frame decoder (`hard` if it fell off the constellation). */
-        _rxPoint(decided, hard) {
+        _rxPoint(decided, hard, lost) {
+          if (lost) this._frameLost = true;
           let pt = decided;
           if (this._rxD.cfg.labelOf(invRot(pt).rep) < 0) pt = hard;
           if (this._rxD.cfg.labelOf(invRot(pt).rep) < 0) {
-            this.rxPts = [];
-            return;
+            pt = P3.rotCW(this._rxD.cfg.quarter[0], invRot(pt).rot);
+            this.strayPoints = (this.strayPoints || 0) + 1;
           }
           this.rxPts.push(pt);
           if (this.rxPts.length === SYMS_PER_FRAME) {
@@ -21341,8 +22087,9 @@ var SynthModemDSP = (() => {
               const ob = bit ^ r[this._rxTap] ^ r[22];
               r.unshift(bit);
               r.pop();
-              if (!inB1) held.push(this._clamp104 ? 1 : ob);
+              if (!inB1) held.push(this._clamp104 || this._frameLost ? 1 : ob);
             }
+            this._frameLost = false;
             if (held.length) this._rxHold.push({ sym: this.symIdx, bits: held });
             this._rxRelease(false);
             if (inB1 && this.rxFrameIdx === rcfg.P) {
@@ -21584,6 +22331,9 @@ var SynthModemDSP = (() => {
         const byUcode = new Int32Array(UCODES).fill(-1);
         for (let l = 0; l < members.length; l++) byUcode[members[l]] = l;
         const magOf = (u) => arrived ? arrived[u] : MAG[u];
+        const ascMag = members.map((u, l) => ({ u, l, mag: magOf(u) })).sort((a, b) => a.mag - b.mag);
+        let dmin = ascMag.length ? 2 * ascMag[0].mag : 0;
+        for (let i = 1; i < ascMag.length; i++) dmin = Math.min(dmin, ascMag[i].mag - ascMag[i - 1].mag);
         return {
           mask,
           members,
@@ -21591,7 +22341,8 @@ var SynthModemDSP = (() => {
           labelToUcode: members,
           ucodeToLabel: byUcode,
           // magnitudes in ascending order with their labels, for nearest-level slicing
-          ascMag: members.map((u, l) => ({ u, l, mag: magOf(u) })).sort((a, b) => a.mag - b.mag)
+          ascMag,
+          dmin
         };
       }
       function sliceLevel(C, signedValue) {
@@ -21606,7 +22357,7 @@ var SynthModemDSP = (() => {
         }
         let best = lo;
         if (lo > 0 && Math.abs(a[lo - 1].mag - mag) <= Math.abs(a[lo].mag - mag)) best = lo - 1;
-        return { label: a[best].l, positive };
+        return { label: a[best].l, positive, err: mag - a[best].mag };
       }
       var DEFAULT_UCODE_MIN = 37;
       function defaultMask() {
@@ -21906,11 +22657,14 @@ var SynthModemDSP = (() => {
           const { K, S, Sr, layout } = this.cfg;
           const labels = new Array(6);
           const signs = new Array(6);
+          let e = 0;
           for (let i = 0; i < 6; i++) {
             const s = sliceLevel(this.C[i], values[i]);
             labels[i] = s.label;
             signs[i] = s.positive;
+            e += s.err * s.err;
           }
+          this.frameErr = e;
           const bits = new Array(this.cfg.D).fill(0);
           if (Sr === 0) {
             let prev = this.rxSign;
@@ -22905,7 +23659,6 @@ var SynthModemDSP = (() => {
       var SR = 8e3;
       var SYMS_PER_FRAME = 6;
       var UPSTREAM_RATE = 33600;
-      var UPSTREAM_SR_INDEX = P2.SYMBOL_RATES.indexOf(3429);
       var U_INFO = 111;
       var SD_W_UCODE = P3.sdWUcode(U_INFO);
       var SD_NORMAL_REPS = 64;
@@ -22913,6 +23666,7 @@ var SynthModemDSP = (() => {
       var SD_ZERO_TOL = 60;
       var TRN1D_SYMBOLS = P3.TRN1D_MIN_SYMBOLS;
       var JPRIME_BITS = 12;
+      var S_REPLY_SYMBOLS = 32;
       var DIL_SEGMENTS = 32;
       var DIL_H = new Array(8).fill(127);
       var DIL_REF_UCODE = 120;
@@ -22947,6 +23701,19 @@ var SynthModemDSP = (() => {
       var EC_TRAIN_MAX = 4 * 8e3;
       var EC_FAR_SETTLE = 2400;
       var EC_SEARCH_AFTER = 2048;
+      var P34_DEADLINE = 15 * SR;
+      var DIL_MISSES = 2;
+      var DIL_GAP_MAX = 54;
+      var R_MATCH = 5;
+      var START_RETRAINS = 2;
+      var W_DEG = 1333;
+      var W_COL = 333;
+      var W_UP = 6667;
+      var W_GRACE = 6667;
+      var W_FORGET = 8e4;
+      var W_SMOOTH = 32;
+      var W_SETTLE = 64;
+      var W_RETRAINS = 3;
       var WARMUP_BITS = 48;
       var UART_ARM_MARKS = 8;
       var RX_HI = 0.02;
@@ -22982,6 +23749,7 @@ var SynthModemDSP = (() => {
           if (this.isDigital) this.up.setScramblers("GPC", "GPA");
           else this.up.setScramblers("GPA", "GPC");
           this.up.setPhase2Profile(this._phase2Profile());
+          if (this.isDigital) this.up._onStartupTimeout = (what) => this._startupRetrain(what);
           if (this.isDigital) {
             this.up.setPhase2Only(true);
             this.up.setV8Complete(true);
@@ -23188,8 +23956,8 @@ var SynthModemDSP = (() => {
             uinfo: this._uInfo,
             reserved32: 0,
             // Bits 34:36 — the upstream V.34's symbol rate, as an index into V.34's own
-            // labelling. 33600 runs at 3429, which is index 5.
-            upstreamSymbolRate: UPSTREAM_SR_INDEX,
+            // labelling (3 = 3000, 4 = 3200, 5 = 3429).
+            upstreamSymbolRate: P2.SYMBOL_RATES.indexOf(this._upRate = this._upstreamSymbolRate()),
             // Bits 37:39 — the integer 6: "V.90 operation is desired". This is the field
             // §9.2.1.1.8 branches the whole Recommendation on.
             mode: V90P2.MODE_V90,
@@ -23220,6 +23988,11 @@ var SynthModemDSP = (() => {
             this.phase2ModeMismatch = `INFO1a asked for UINFO ${info1.uinfo}, outside Table 10's range`;
           }
           this.peerUpstreamSr = info1.upstreamSymbolRate;
+          const S = P2.SYMBOL_RATES[info1.upstreamSymbolRate];
+          if (S === 3e3 || S === 3200 || S === 3429) {
+            this.up._useSymbolRate(S);
+            this.up.negotiatedSymbolRate = S;
+          }
         }
         /**
          * The signal on the wire now, named as §8/§9 name it. Read-only, like V34's.
@@ -23235,8 +24008,26 @@ var SynthModemDSP = (() => {
           if (!(st in PHASE)) return null;
           return { phase: PHASE[st], signal: st };
         }
+        /**
+         * Table 10 bits 34:36 — the upstream symbol rate, 3000, 3200 or 3429. 3429 only
+         * where INFO0d bit 40 says the digital modem can receive it (Table 7); otherwise
+         * 3200, or 3000 where INFO1d gives 3200 no data rate and 3000 one.
+         */
+        _upstreamSymbolRate() {
+          const p2 = this.up._p2 || {};
+          const i0 = p2.peerInfo0, i1 = p2.peerInfo1;
+          if (i0 && i0.upstream3429) return 3429;
+          if (i1 && !(i1.maxDataRate3200 > 0) && i1.maxDataRate3000 > 0) return 3e3;
+          return 3200;
+        }
         /** The analogue modem chose all of it, so there is nothing to read back. */
         _settlePhase2Analogue() {
+          if (this._upRate) {
+            this.up._useSymbolRate(this._upRate);
+            this.up.negotiatedSymbolRate = this._upRate;
+          }
+          const i1 = this.up._p2 && this.up._p2.peerInfo1;
+          if (i1 && this._upRate) this.up._setTxShaping(i1[`preEmphasis${this._upRate}`], i1.minPowerReduction || 0);
           this.phase2Mode = V90P2.MODE_V90;
           const i0 = this.up._p2 && this.up._p2.peerInfo0;
           if (i0) {
@@ -23427,6 +24218,16 @@ var SynthModemDSP = (() => {
           this.emit("retrain", { why: "asked" });
           return true;
         }
+        /** A retrain from the start-up, at most START_RETRAINS a call. */
+        _startupRetrain(what) {
+          if (this._retraining && !this._resumed) return true;
+          if (!(this.up._p2 && this.up._p2.peerInfo0) || (this._startupRetrains || 0) >= START_RETRAINS) return false;
+          this._startupRetrains = (this._startupRetrains || 0) + 1;
+          this._retraining = true;
+          this._resumed = false;
+          this.emit("retrain", { why: `no ${what}` });
+          return true;
+        }
         /**
          * This instance continues a call `prev` was carrying: §9.5's silence, then
          * this modem's tone and Phase 2 from §9.2.1.1.3 (digital, tone B) or
@@ -23438,6 +24239,10 @@ var SynthModemDSP = (() => {
           this.up._p2Retrain = true;
           this.up._p2.peerInfo0 = was && was.peerInfo0;
           this._retraining = true;
+          this._resumed = true;
+          this._startupRetrains = prev._startupRetrains || 0;
+          this._watchRetrains = prev._watchRetrains || 0;
+          this._bestRate = prev._bestRate;
           if (this.isDigital) this.txByteQ = prev.txByteQ;
           else this.up.txByteQ = prev.up.txByteQ;
         }
@@ -23632,7 +24437,7 @@ var SynthModemDSP = (() => {
           const e = up._ecSpan;
           if (e.trnStart == null && (this.txStage === "trn1d" || this.txStage === "jd")) {
             e.trnStart = before;
-            e.searchFrom = before + EC_SEARCH_AFTER;
+            e.searchFrom = before + Math.max(EC_SEARCH_AFTER, up._ec.maxLag);
             this._ecFar = null;
           } else if (e.trnStart != null && e.trnEnd == null && (this.txStage !== "trn1d" && this.txStage !== "jd")) e.trnEnd = up._ecTx;
           return out;
@@ -23640,7 +24445,7 @@ var SynthModemDSP = (() => {
         /** The far end's next burst, during the canceller's training: where training ends. */
         _ecWatchFar(f32) {
           const up = this.up, e = up._ecSpan;
-          if (e.trnStart == null || e.trnEnd != null || up._ecRx < e.trnStart + EC_FAR_SETTLE) return;
+          if (e.trnStart == null || e.trnEnd != null || up._ecRx < e.trnStart + Math.max(EC_FAR_SETTLE, up.rtdSamples + 400)) return;
           let p = 0;
           for (let i = 0; i < f32.length; i++) p += f32[i] * f32[i];
           p /= f32.length || 1;
@@ -23703,6 +24508,7 @@ var SynthModemDSP = (() => {
                   this.txStage = "jd";
                   this.txJdRep = 0;
                   this.txJdBits = null;
+                  this._sAtJd = this.up && this.up.p3 ? this.up.p3.sCount : 0;
                   c--;
                   continue;
                 }
@@ -23915,14 +24721,16 @@ var SynthModemDSP = (() => {
          * faster than `maxBps` (on the ladder, and offered in the digital modem's Jd) and
          * sends S, S̄ and CP at once; as responder it waits for Rd's turn to R̄d.
          */
-        _renegotiateAnalogue(maxBps) {
+        _renegotiateAnalogue(maxBps, noise) {
           if (!this._ready || this._retraining || this._reneg) return false;
           const offered = this._peerDownstreamRates && this._peerDownstreamRates.length ? this._peerDownstreamRates : legalRates();
           const rates = legalRates().filter((r) => r <= (maxBps || this._rate) + 1 && offered.some((o) => Math.abs(o - r) < 1));
           let cfg = null;
           if (this._route) {
+            let route = this._route;
+            if (noise) route = new DIL.Route(route.levels, route.spread.map((x) => Math.max(x, noise)), route.readings);
             const ch = DIL.choose(
-              this._route,
+              route,
               this._law || "mu",
               this._maxPower || 0,
               (drn) => rates.some((r) => Math.abs(r - (drn + 20) * 8e3 / 6) < 1)
@@ -23973,6 +24781,7 @@ var SynthModemDSP = (() => {
           this._p4Stage = "r";
           this._rPolarity = pol;
           this._rbarSeen = false;
+          this._rUnits = 1;
           this._rxRn = true;
         }
         /** Ed has passed: B1d and data, at the rate this end's CP asked for. */
@@ -23998,7 +24807,66 @@ var SynthModemDSP = (() => {
           this.uArmed = false;
           this.uMarks = 0;
           this._reneg = null;
+          if (this._watch) this._watchData(this._watch.forLine ? 0 : W_GRACE);
           this.emit("renegotiated", { bps: this._rate, bpsUpstream: this._rateUp });
+        }
+        /** Data (again) on the downstream: the watch starts over on its constellations. */
+        _watchData(sinceAuto) {
+          const w = this._watch || (this._watch = { autoDown: false, clock: 0 });
+          w.d = this.C.reduce((t, c) => t + (c.dmin / DIL.SPACING) ** 2, 0);
+          w.e = 0;
+          w.p = 0;
+          w.pRef = 0;
+          w.n = 0;
+          w.deg = 0;
+          w.col = 0;
+          w.good = 0;
+          w.sinceAuto = sinceAuto;
+          w.forLine = false;
+          if (!(this._bestRate >= this._rate)) this._bestRate = this._rate;
+        }
+        /** Once a data frame (libv90modem's line_watch). True when a retrain has begun. */
+        _lineWatch(v) {
+          if (this.isDigital || !this._ready || this._retraining || this._reneg || this.lineWatch === false) return false;
+          if (!this._watch || this._watch.d == null) this._watchData(W_GRACE);
+          const w = this._watch;
+          if (++w.clock >= W_FORGET) {
+            w.clock = 0;
+            if (this._watchRetrains > 0) this._watchRetrains--;
+          }
+          if (w.sinceAuto < W_GRACE) w.sinceAuto++;
+          let p = 0;
+          for (let k = 0; k < SYMS_PER_FRAME; k++) p += v[k] * v[k];
+          const n = Math.min(++w.n, W_SMOOTH);
+          w.e += (this.coder.frameErr - w.e) / n;
+          w.p += (p - w.p) / n;
+          if (w.n === W_SETTLE) w.pRef = w.p;
+          if (w.n < W_SMOOTH || !w.d) return false;
+          w.deg = w.e > 2 * w.d ? w.deg + 1 : 0;
+          w.good = 4 * w.e < w.d ? w.good + 1 : 0;
+          w.col = w.e > 16 * w.d ? w.col + 1 : 0;
+          if (w.deg >= W_DEG || w.col >= W_COL) {
+            const moved = w.pRef > 0 && (w.p > 2 * w.pRef || 2 * w.p < w.pRef);
+            const why = w.col >= W_COL ? "collapsed" : moved ? "level moved" : w.sinceAuto < W_GRACE ? "still degraded" : null;
+            w.deg = 0;
+            w.autoDown = true;
+            if (why && (this._watchRetrains || 0) < W_RETRAINS) {
+              this._watchRetrains = (this._watchRetrains || 0) + 1;
+              this._retraining = true;
+              this.emit("retrain", { why: `line ${why}` });
+              return true;
+            }
+            const lower = legalRates().filter((r) => r < this._rate - 1).pop();
+            const noise = Math.sqrt(w.e / SYMS_PER_FRAME) * PCM_TO_LEVEL;
+            if (lower && this._renegotiateAnalogue(lower, noise)) w.forLine = true;
+          } else if (w.good >= W_UP && w.autoDown && w.sinceAuto >= W_GRACE && this._rate < this._bestRate) {
+            w.good = 0;
+            if (this._renegotiateAnalogue(this._bestRate)) {
+              w.autoDown = false;
+              w.forLine = true;
+            }
+          }
+          return false;
         }
         /** Both directions back in data: the renegotiation is over. */
         _renegDone() {
@@ -24236,16 +25104,16 @@ var SynthModemDSP = (() => {
         // ═══ RX ═══════════════════════════════════════════════════════════════════
         receiveAudio(f32) {
           const p3on = this.up._p2Started && this.up._p2 && this.up._p2.settled;
-          if ((this._ready || p3on) && !this._retraining) {
+          if ((this._ready || p3on) && (!this._retraining || this._resumed)) {
             if (!this._rtw) this._rtw = retrainWatch(this.isDigital ? P2V34.TONE_A_HZ : P2V34.TONE_B_HZ);
             for (let i = 0; i < f32.length; i++) {
               if (this._rtw(f32[i])) {
                 this._retraining = true;
+                this._resumed = false;
                 this.emit("retrain", { why: "far end" });
-                break;
+                return;
               }
             }
-            if (this._retraining) return;
           }
           if (this.isDigital) {
             this._rxSamples = (this._rxSamples || 0) + f32.length;
@@ -24266,6 +25134,11 @@ var SynthModemDSP = (() => {
             return;
           }
           this._rxSamples = (this._rxSamples || 0) + f32.length;
+          if (this._p34At == null) this._p34At = this._rxSamples;
+          if (!this._ready && (!this._retraining || this._resumed) && this._rxSamples - this._p34At > P34_DEADLINE + 5 * (this.up.rtdSamples || 0)) {
+            this._p34At = this._rxSamples;
+            if (this._startupRetrain("data mode")) return;
+          }
           const rn = this._reneg;
           if (rn && rn.sbarAt != null && this._rxSamples - rn.sbarAt > RENEG_E_SAMPLES) {
             this._reneg = null;
@@ -24361,6 +25234,7 @@ var SynthModemDSP = (() => {
                   continue;
                 }
                 this._p3Stage = "trn1d";
+                if (this._sdGroups > 0) this._sbarDSeen = true;
               }
               if (this._p3Stage !== "dil" && this._p3Stage !== "p4") {
                 this._p3Downstream(v);
@@ -24407,6 +25281,7 @@ var SynthModemDSP = (() => {
             }
             const bits = this.coder.decodeFrame(v);
             this._framesDone++;
+            if (this._lineWatch(v)) return;
             for (const bit of bits) {
               const r = this.des;
               const ob = bit ^ r[this._rxTap] ^ r[22];
@@ -24458,11 +25333,16 @@ var SynthModemDSP = (() => {
         _p4Downstream(v) {
           if (this._p4Stage === "r") {
             const pol = rPolarityOf(v, this._rMags || this._riMags || MAG[this._uInfo]);
-            if (pol !== null) {
-              if (this._rPolarity === null) this._rPolarity = pol;
-              else if (pol !== this._rPolarity) {
+            if (this._rbarSeen) {
+              if (++this._rbarGroups <= P4.RBAR_SYMBOLS / SYMS_PER_FRAME) return false;
+            } else if (pol !== null) {
+              if (this._rPolarity === null || pol === this._rPolarity || this._rUnits < 2) {
+                this._rUnits = pol === this._rPolarity ? (this._rUnits || 0) + 1 : 1;
+                this._rPolarity = pol;
+              } else {
                 this._rPolarity = pol;
                 this._rbarSeen = true;
+                this._rbarGroups = 1;
                 const r = this._reneg;
                 if (r && !r.txStarted) {
                   r.txStarted = true;
@@ -24472,6 +25352,7 @@ var SynthModemDSP = (() => {
               }
               return false;
             }
+            if (!this._rbarSeen) return false;
             this._p4Stage = "mp";
             this._p4StageSyms = 0;
             this._p4Bits.length = 0;
@@ -24551,6 +25432,7 @@ var SynthModemDSP = (() => {
             const jd = P3.parseJd(b.slice(i, i + P3.JD_BITS));
             if (!jd.sync || !jd.crcOk) continue;
             this._jdReceived = true;
+            this._sbarDSeen = true;
             this._peerDownstreamRates = jd.rates;
             this._p3Stage = "jd";
             b.splice(0, i + P3.JD_BITS);
@@ -24576,6 +25458,9 @@ var SynthModemDSP = (() => {
               this._dilFedN = 0;
               this._dilCand = null;
               this._dilChosen = false;
+              this._dilMiss = 0;
+              this._dilGap = 0;
+              this._dilOver = false;
               this._dilPos = null;
               b.length = 0;
               return;
@@ -24660,9 +25545,21 @@ var SynthModemDSP = (() => {
             this._dilCand = null;
             return true;
           }
+          if (this._dilOver) return false;
           const p = this._dilPos;
           const f = fit(p, 2 * Math.exp(this._dilGain));
-          if (!f || f.n && Math.abs(f.g - this._dilGain) > 0.3) return false;
+          if (!f || f.n && Math.abs(f.g - this._dilGain) > 0.3) {
+            let silent = true;
+            for (let k = 0; k < SYMS_PER_FRAME && silent; k++) if (Math.abs(v[k]) > 2) silent = false;
+            if (silent ? ++this._dilGap <= DIL_GAP_MAX : ++this._dilMiss < DIL_MISSES) {
+              this._dilPos = (p + SYMS_PER_FRAME) % L;
+              return true;
+            }
+            this._dilOver = true;
+            return false;
+          }
+          this._dilMiss = 0;
+          this._dilGap = 0;
           for (let k = 0; k < SYMS_PER_FRAME; k++) {
             const e = exp[(p + k) % L];
             this._dilAn.feed(e.ucode, e.sign > 0, k, v[k] * PCM_TO_LEVEL);
@@ -24745,6 +25642,7 @@ var SynthModemDSP = (() => {
           this._p4Stage = null;
           this._rPolarity = null;
           this._rbarSeen = false;
+          this._rUnits = 0;
           this._mpPrimeSeen = false;
           this._desSettle = 0;
           this._cpPrimeSeen = false;
@@ -24803,7 +25701,7 @@ var SynthModemDSP = (() => {
         }
         _analogueSSeen() {
           const p3 = this.up && this.up.p3;
-          return !!p3 && p3.sCount >= 2;
+          return !!p3 && p3.sCount > (this._sAtJd || 0) && p3.runKind === "s" && p3.runLen >= S_REPLY_SYMBOLS;
         }
         /**
          * §9.3.1.6's "subsequent S-to-S̄ transition": §9.3.2.10's, which is the THIRD the
@@ -24896,14 +25794,14 @@ var SynthModemDSP = (() => {
       function rPolarityOf(v, mags) {
         const magOf = (k) => typeof mags === "number" ? mags : mags[k];
         const near = (a, b, mag) => Math.abs(a - b) <= Math.max(mag * 0.15, 32);
-        let ok = true, inv = true;
+        let ok = 0, inv = 0;
         for (let k = 0; k < SYMS_PER_FRAME; k++) {
           const mag = magOf(k);
           const want = P4.R_SIGNS[k] ? mag : -mag;
-          if (!near(v[k], want, mag)) ok = false;
-          if (!near(v[k], -want, mag)) inv = false;
+          if (near(v[k], want, mag)) ok++;
+          if (near(v[k], -want, mag)) inv++;
         }
-        return ok ? 1 : inv ? 0 : null;
+        return ok >= R_MATCH ? 1 : inv >= R_MATCH ? 0 : null;
       }
       function isSdGroup(v) {
         return Math.abs(v[1]) <= SD_ZERO_TOL && Math.abs(v[4]) <= SD_ZERO_TOL;
@@ -24931,8 +25829,11 @@ var SynthModemDSP = (() => {
       var { V23 } = require_V23();
       var { V29 } = require_V29();
       var { ClockPair } = require_ClockPair();
+      var { AutomodeListen } = require_AutomodeListen();
       var { ErrorControl } = require_ErrorControl();
       var V42_PUMPS = /* @__PURE__ */ new Set(["V22", "V22bis", "V32", "V32bis", "V34", "V90"]);
+      var V22_FAMILY = /* @__PURE__ */ new Set(["V22", "V22bis"]);
+      var V22_FAR_LATE_MS = 750;
       var V8_REQUIRED = /* @__PURE__ */ new Set(["V34", "V90"]);
       var OWN_ANSWER_TONE = /* @__PURE__ */ new Set(["V32", "V32bis"]);
       var POST_CJ_MS = 75;
@@ -24960,6 +25861,7 @@ var SynthModemDSP = (() => {
       var ANS_FREQ = 2100;
       var B103_ANS_MS = 2400;
       var TE_MS = 1e3;
+      var AUTOMODE_MS = 8e3;
       var HS_STATE = {
         IDLE: "IDLE",
         ANS_SEND: "ANS_SEND",
@@ -24968,6 +25870,8 @@ var SynthModemDSP = (() => {
         // Delegating audio TX/RX to V8Sequencer
         TRAINING: "TRAINING",
         // Protocol-specific training
+        AUTOMODE: "AUTOMODE",
+        // Calling, after plain ANS: listening for the answerer's modulation
         DATA: "DATA",
         FAILED: "FAILED"
       };
@@ -25050,6 +25954,7 @@ var SynthModemDSP = (() => {
           opts = opts || {};
           this._state = HS_STATE.IDLE;
           this._ecfg = { ...cfg.errorControl || {} };
+          this._prefs = (cfg.protocolPreference || []).slice();
           const single = (cfg.v8ModulationModes || cfg.protocolPreference || [])[0];
           if (!this._forced && cfg.enableV8 === false && single) {
             if (V8_REQUIRED.has(single)) log.info(`V.8 off for this call, but ${single} starts with V.8 \u2014 keeping it`);
@@ -25058,11 +25963,7 @@ var SynthModemDSP = (() => {
           log.info(`Handshake starting (${this._role})${opts.skipV8 ? " [skipV8]" : ""}${opts.skipAnsam ? " [skipAnsam]" : ""}`);
           if (opts.skipV8) {
             log.info("Skipping V.8 / ANSam \u2014 entering V.25 legacy automode probe directly");
-            this._probeQueue = [
-              { protocol: "V22bis", listenMs: 5e3 },
-              { protocol: "V21", listenMs: 3e3 },
-              { protocol: "Bell103", listenMs: 5e3 }
-            ];
+            this._probeQueue = this._legacyProbes();
             this._advanceProbe();
             return;
           }
@@ -25117,6 +26018,8 @@ var SynthModemDSP = (() => {
           log.debug(`V.8 enabled \u2014 starting sequencer (advertising ${advertised.join(",")})`);
           this._state = HS_STATE.V8_NEGOTIATE;
           this._v8Lapm = false;
+          const legacy = (this._prefs || []).filter((p) => !V8_REQUIRED.has(p));
+          this._callerListen = this._role === "answer" && legacy.length ? new AutomodeListen(legacy, "answer") : null;
           this._v8seq = new V8Sequencer({
             role: this._role,
             parms: {
@@ -25147,26 +26050,43 @@ var SynthModemDSP = (() => {
           this._v8seq.on("failed", (reason) => {
             this._v8seq = null;
             if (reason === "timeout-no-cm" || reason === "timeout-no-ansam") {
+              if (this._callerListen && this._callerListen.pending) {
+                this._callerGraceEnd = this._callerListen.heard + this._callerListen.pending;
+                log.info(`V.8 timed out (${reason}) with a caller's tone under way \u2014 listening on`);
+                return;
+              }
+              this._callerListen = null;
               log.info(`V.8 timed out (${reason}) \u2014 entering V.25 legacy automode probe`);
-              this._probeQueue = [
-                { protocol: "V22bis", listenMs: 5e3 },
-                { protocol: "V21", listenMs: 3e3 },
-                { protocol: "Bell103", listenMs: 5e3 }
-              ];
+              this._probeQueue = this._legacyProbes();
               this._advanceProbe();
+            } else if (reason === "no-deal") {
+              log.warn("V.8: no modulation in common \u2014 clearing down");
+              this.emit("handshake-failed", { protocol: null, reason: "no-deal" });
             } else {
-              const fallback = cfg.protocolPreference[cfg.protocolPreference.length - 1];
+              const fallback = this._prefs[this._prefs.length - 1];
+              if (V8_REQUIRED.has(fallback)) return this._needsV8(fallback, reason);
               log.warn(`V.8 handshake failed (${reason}) \u2014 falling back to ${fallback}`);
               this._selectProtocol(fallback);
             }
           });
           this._v8seq.on("non-v8", () => {
             this._v8seq = null;
-            const fallback = cfg.protocolPreference[cfg.protocolPreference.length - 1];
-            log.info(`V.8: peer not V.8-capable \u2014 falling back to ${fallback}`);
-            this._selectProtocol(fallback);
+            const offered = this._prefs.filter((p) => !V8_REQUIRED.has(p));
+            if (!offered.length) return this._needsV8(this._prefs[this._prefs.length - 1], "plain ANS");
+            if (offered.length === 1) {
+              log.info(`V.8: peer not V.8-capable \u2014 starting ${offered[0]}`);
+              return this._selectProtocol(offered[0]);
+            }
+            log.info(`V.8: peer not V.8-capable \u2014 listening for its modulation among ${offered.join(",")}`);
+            this._automode = new AutomodeListen(offered);
+            this._state = HS_STATE.AUTOMODE;
           });
           this._v8seq.start();
+        }
+        /** V.34 and V.90 start only through V.8: without it, a modem held to one clears down. */
+        _needsV8(protocol, why) {
+          log.warn(`V.8 failed (${why}): ${protocol} cannot start without it \u2014 clearing down`);
+          this.emit("handshake-failed", { protocol: null, reason: "needs-v8" });
         }
         /**
          * What this modem is doing on the wire right now, for the UI. Read-only: it
@@ -25191,6 +26111,7 @@ var SynthModemDSP = (() => {
             return d ? { ...d, protocol: proto } : null;
           }
           if (this._state === HS_STATE.ANS_SEND) return { phase: 1, signal: "ANS", protocol: proto };
+          if (this._state === HS_STATE.AUTOMODE) return { phase: 1, signal: "automode", protocol: proto };
           if (this._protocol && typeof this._protocol.describe === "function") {
             const d = this._protocol.describe();
             if (d && d.signal === "data") return null;
@@ -25340,8 +26261,35 @@ var SynthModemDSP = (() => {
             if (this._fskDiscriminator) this._fskDiscriminator.process(samples);
             return;
           }
-          if (this._state === HS_STATE.V8_NEGOTIATE && this._v8seq) {
-            this._v8seq.receiveAudio(samples);
+          if (this._state === HS_STATE.AUTOMODE && this._automode) {
+            const a = this._automode;
+            const pick = a.process(samples) || (a.ms >= AUTOMODE_MS ? a.offered[a.offered.length - 1] : null);
+            if (pick) {
+              this._automode = null;
+              log.info(`Automode: ${pick} (after ${Math.round(a.ms)} ms)`);
+              this._selectProtocol(pick);
+            }
+            return;
+          }
+          const grace = this._callerGraceEnd != null;
+          if (this._state === HS_STATE.V8_NEGOTIATE && (this._v8seq || grace)) {
+            if (this._v8seq) this._v8seq.receiveAudio(samples);
+            const L = this._callerListen;
+            const pick = L && (this._v8seq || this._callerGraceEnd != null) && L.process(samples);
+            if (pick) {
+              log.info(`Caller without V.8: ${pick} (after ${Math.round(L.ms)} ms)`);
+              this._v8seq = null;
+              this._callerListen = null;
+              this._callerGraceEnd = null;
+              this._cameFromV8 = true;
+              this._selectProtocol(pick);
+            } else if (grace && L.heard >= this._callerGraceEnd) {
+              this._callerListen = null;
+              this._callerGraceEnd = null;
+              log.info("V.8 timed out \u2014 entering V.25 legacy automode probe");
+              this._probeQueue = this._legacyProbes();
+              this._advanceProbe();
+            }
           }
         }
         // ─── Protocol selection and training ────────────────────────────────────
@@ -25359,6 +26307,22 @@ var SynthModemDSP = (() => {
          * probe's TX signal leaking into its passband, producing false
          * positives that lock us onto the wrong protocol.
          */
+        /**
+         * V.25 automode's probes, the answerer's training each in turn: V.22bis first
+         * (highest rate, and its V.22 fallback), V.21, Bell 103, then V.23, whose caller
+         * may stay silent until it hears our forward channel. Only what this modem
+         * offers, unless it offers none of them.
+         */
+        _legacyProbes() {
+          const all = [
+            { protocol: "V22bis", listenMs: 5e3 },
+            { protocol: "V21", listenMs: 3e3 },
+            { protocol: "Bell103", listenMs: 5e3 },
+            { protocol: "V23", listenMs: 3e3 }
+          ];
+          const mine = all.filter((p) => (this._prefs || []).includes(p.protocol));
+          return mine.length ? mine : all;
+        }
         _advanceProbe() {
           if (this._protocol) {
             this._protocol.removeAllListeners();
@@ -25450,6 +26414,8 @@ var SynthModemDSP = (() => {
               this._fskDiscriminator = new FskDiscriminator(980, 1270);
             } else if (name === "Bell103") {
               this._fskDiscriminator = new FskDiscriminator(1270, 980);
+            } else if (name === "V23") {
+              this._fskDiscriminator = new FskDiscriminator(390, 980);
             }
           }
           const trainEndMs = trainMs + 100;
@@ -25602,12 +26568,14 @@ var SynthModemDSP = (() => {
             this.emit("connected", { ...info, errorControl: "NONE", compression: null });
             return;
           }
+          const farLateMs = this._role === "answer" && V22_FAMILY.has(info.protocol) ? V22_FAR_LATE_MS : 0;
           const ec = new ErrorControl({
             role: this._role,
             protocol: p,
             bps: info.bps,
             compression: ecfg.compression || "both",
-            declaredLapm: !!this._v8Lapm
+            declaredLapm: !!this._v8Lapm,
+            farLateMs
           });
           this._ec = ec;
           ec.on("data", (buf) => this.emit("data", buf));
@@ -25704,6 +26672,8 @@ var SynthModemDSP = (() => {
           this._line = ncfg.twoWire && ncfg.twoWire.enabled ? new TwoWireLine(ncfg.twoWire) : null;
           this._connected = false;
           this._silentPkts = 0;
+          this._cdOff = 0;
+          this._lost = false;
           this._txTimer = null;
           this._started = false;
           this._rxBuf = [];
@@ -25850,6 +26820,18 @@ var SynthModemDSP = (() => {
             const heard = this._line.received(samples);
             if (heard.length) this._handshake.receiveAudio(heard);
           } else this._handshake.receiveAudio(samples);
+          this._watchCarrier(samples.length);
+        }
+        /** Lost carrier: the protocol's circuit 109 off for carrierLossMs in data mode, or a call it gave up. */
+        _watchCarrier(n) {
+          const p = this._connected && !this._lost ? this._handshake._protocol : null;
+          if (!p || p.carrierOn === void 0) return;
+          this._cdOff = p.carrierOn ? 0 : this._cdOff + n;
+          const why = p.lost || (this._cdOff >= ncfg.carrierLossMs * SR / 1e3 ? "no carrier" : null);
+          if (!why) return;
+          this._lost = true;
+          log.warn(`lost carrier (${why}) \u2014 emitting carrierLost`);
+          this.emit("carrierLost", { why });
         }
         // ─── Status ───────────────────────────────────────────────────────────────────
         get connected() {

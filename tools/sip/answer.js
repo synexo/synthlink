@@ -12,7 +12,7 @@
 // UDP+TCP, as synthmodem does; stop synthmodem first). Each call answers with the
 // one protocol named, offered alone in V.8 so the modem must train it, and is then
 // a line to type on: what the modem sends comes back, with a few commands
-// (/stats, /flood, /bye). --telnet host:port puts a BBS there instead.
+// (/stats, /flood, /retrain, /reneg, /bye). --telnet host:port puts a BBS there instead.
 //
 // The modem is ModemDSP exactly as server.js runs it, with one difference of
 // transport: its sample clock is the gateway's (--clock network, the default). Each
@@ -43,6 +43,10 @@
 //   --tx-gain dB    scale what the modem sends before G.711, as extra line loss
 //                   (diagnostic; default 0). Not for V.90: its downstream is
 //                   exact codewords, which any gain but 0 destroys.
+//   --rx-gain dB    scale what the modem receives, as line loss toward us
+//   --noise dBm0    white noise on what the modem receives, and on what it sends
+//                   but for V.90/auto (whose downstream is codewords); seeded, and
+//                   recorded in call.log so replay.js hears the same line
 //   --tx-lead ms    what we send is held this far ahead, on its own thread, so a
 //                   slow receive never makes a reply late (default 0: from the
 //                   modem's thread, no lead). m63: every ms of round trip it added
@@ -56,6 +60,18 @@
 //   --v34-emph off  no pre-emphasis on our transmitter, whatever INFO1 asks (diagnostic)
 //   --stall ms@secs hold the main thread that long, once, at that line time
 //                   (diagnostic: what --tx-lead absorbs)
+//   --jitter ms     the product's playout buffer (lib/sip/JitterBuffer.js) in front
+//                   of the modem, as a SIP call in server.js runs it: one steady tick
+//                   slaved to the gateway's clock drives both directions. rx.wav is
+//                   then what the modem heard (fill included). 0 (default): each
+//                   packet played and answered as it arrives, as before
+//   --sim delay=60,jitter=40,loss=0.5[,burst=N][,reorder=1][,dir=rx|tx]
+//                   a simulated internet between the gateway and the modem
+//                   (lib/sip/netsim.js, as server.js's sipSimulateInternet): each
+//                   packet late by delay + a jitter of up to jitter ms that wanders
+//                   packet to packet, in order; loss % dropped. reorder=1: each
+//                   packet its own jitter, so reordered; dir=rx|tx: one way only
+//                   (rx: toward answer.js); burst=N: losses N packets at a time
 //   --clock network|host                    --no-capture   --capture-dir D
 //   --dsp-log L     ModemDSP log level (info)   --verbose (SIP and DSP at debug)
 //   --once          exit after the first call
@@ -93,12 +109,22 @@ const txLeadMs = +opt('--tx-lead', 0);
 const txPtime = opt('--ptime', '20') === 'mirror' ? 'mirror' : +opt('--ptime', '20');
 if (txPtime !== 'mirror' && !(txPtime >= 10 && txPtime <= 60)) { console.error('--ptime: 10 to 60 ms, or mirror'); process.exit(2); }
 if (!(txLeadMs >= 0)) { console.error('--tx-lead: milliseconds, 0 or more'); process.exit(2); }
+const jitterMs = +opt('--jitter', 0);
+if (!(jitterMs >= 0 && jitterMs <= 500)) { console.error('--jitter: 0 to 500 ms'); process.exit(2); }
+const simSpec = opt('--sim', '');
+const sim = simSpec ? require('../../lib/site').parseSimSpec(simSpec.replace(/,/g, ' ')) : null;
+if (simSpec && !sim) { console.error('--sim: like delay=60,jitter=40,loss=0.5'); process.exit(2); }
+if ((jitterMs || sim) && txLeadMs) { console.error('--jitter and --sim run on the modem thread: not with --tx-lead'); process.exit(2); }
 // --stall ms@secs: hold the main thread that long, once, at that line time — a slow
 // receive on demand, for sip-loop-check to show what the lead absorbs and what it
 // reports. Diagnostic only.
 const stallAt = (() => { const m = /^(\d+)@([\d.]+)$/.exec(opt('--stall', '')); return m ? { ms: +m[1], at: +m[2], done: false } : null; })();
 if (!Number.isFinite(txGainDb)) { console.error('--tx-gain: a number of dB'); process.exit(2); }
 const txGain = Math.pow(10, txGainDb / 20);
+const rxGainDb = +opt('--rx-gain', 0), noiseDbm0 = opt('--noise', null);
+const { impairment } = require('./impair');
+const rxImpair = impairment(rxGainDb, noiseDbm0, 1);
+const txNoise = proto === 'V90' || proto === 'auto' ? null : impairment(0, noiseDbm0, 2);
 if (txGainDb && (proto === 'V90' || proto === 'auto')) console.error(`warning: --tx-gain ${txGainDb} breaks V.90's downstream codewords`);
 if (!['network', 'host'].includes(clock)) { console.error('--clock: network or host'); process.exit(2); }
 
@@ -193,6 +219,8 @@ const banner = (info) => [
   'What you type comes back. Commands, each on a line of its own:',
   '  /stats       this call\'s figures',
   '  /flood [kB]  numbered test lines downstream (default 16 kB)',
+  '  /retrain     this end asks for a retrain',
+  '  /reneg bps   this end asks for a rate renegotiation (V.32bis, V.34, V.90)',
   '  /bye         hang up', '', '',
 ].join(CRLF);
 
@@ -212,6 +240,19 @@ class Call {
     const codecInfo = this.dlg.negotiatedCodec;
     if (!codecInfo) throw new Error('caller offered neither PCMU nor PCMA');
     this.rtp = await openRtp(codecInfo);
+    if (sim) this.simulate(this.rtp);
+    if (jitterMs) {
+      // Raw packets into the buffer by RTP timestamp; the tick in start() plays them.
+      const { JitterBuffer } = require('../../lib/sip/JitterBuffer');
+      this.jb = new JitterBuffer({ depthMs: jitterMs, silence: this.rtp._codec.encode(new Float32Array(1))[0] });
+      const on = this.rtp._onPacket.bind(this.rtp);
+      this.rtp._onPacket = (m, r) => {
+        if (m.length >= 12 && (m[1] & 0x7f) === codecInfo.payloadType && this.dsp) {
+          const cc = m[0] & 0x0f; this.jb.push(m.readUInt32BE(4), Buffer.from(m.subarray(12 + cc * 4)));
+        }
+        on(m, r);                                    // its own stats, and the remote's latch
+      };
+    }
     this.rtp.setRemote(this.dlg.remoteRtpAddr, this.dlg.remoteRtpPort);
     if (captureOn) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
@@ -233,6 +274,7 @@ class Call {
       const tm = this.timing;
       if (tm.last !== null) tm.gapMax = Math.max(tm.gapMax, Number(t0 - tm.last) / 1e6);
       tm.last = t0;
+      if (this.jb) return;                           // the tick in start() feeds the modem
       if (this.rxWav) this.rxWav.write(octets);
       if (!this.dsp) return;
       if (stallAt && !stallAt.done && this.rtp.stats.rxSamples / 8000 >= stallAt.at) {
@@ -248,7 +290,7 @@ class Call {
       // the Conexant its view of our training. replay.js reads the order from
       // call.log ("tx first").
       if (clock === 'network') this.dsp.clockTx(f32.length);
-      this.dsp.receiveAudio(f32);
+      this.dsp.receiveAudio(rxImpair ? rxImpair(Float32Array.from(f32)) : f32);
       this.traceV34();
       const ms = Number(process.hrtime.bigint() - t0) / 1e6;
       tm.n++; tm.workSum += ms; if (ms > tm.workMax) tm.workMax = ms;
@@ -307,12 +349,26 @@ class Call {
     this.rtp.setRemote(this.dlg.remoteRtpAddr, this.dlg.remoteRtpPort);
   }
 
+  /** --sim: packets through a simulated internet (lib/sip/netsim.js), as server.js does. */
+  simulate(rtp) {
+    const p = this.simPaths = require('../../lib/sip/netsim').paths(sim);
+    if (p.rx) {
+      const on = rtp._onPacket.bind(rtp);
+      rtp._onPacket = (m, r) => { const c = Buffer.from(m); p.rx.send(() => { if (!this.ended) on(c, r); }); };
+    }
+    if (p.tx) {
+      const sock = rtp._sock, send = sock.send.bind(sock);
+      sock.send = (...a) => p.tx.send(() => { if (!this.ended) try { send(...a); } catch (_) {} });
+    }
+  }
+
   start() {
     if (this.dsp || this.ended) return;
     nat.v90Law = this.rtp.law;           // the digital modem's codewords follow the call's law
     const dsp = this.dsp = new ModemDSP('answer');
     dsp.on('audioOut', (f32) => {
       if (txGain !== 1) { const g = new Float32Array(f32.length); for (let i = 0; i < g.length; i++) g[i] = f32[i] * txGain; f32 = g; }
+      if (txNoise) f32 = txNoise(Float32Array.from(f32));
       this.rtp.send(f32); this.pump();
     });
     if (flag('--v32-trellis')) {
@@ -323,9 +379,31 @@ class Call {
     dsp.on('connected', (info) => this.connected(info));
     dsp.on('data', (buf) => this.fromModem(buf));
     dsp.on('silenceHangup', () => { this.note('silence: hanging up'); this.hangup('silence'); });
+    dsp.on('carrierLost', (e) => { this.note(`lost carrier (${e.why}): hanging up`); this.hangup('no-carrier'); });
     dsp._handshake.on('handshake-failed', (e) => { this.note(`handshake failed: ${e && (e.reason || e.message) || ''}`); this.hangup('handshake-failed'); });
-    dsp.start(clock === 'network' ? { txClock: 'external' } : undefined);
-    this.note(`ACK: modem started (${clock} clock${clock === 'network' ? ', tx first' : ''}${txGainDb ? `, tx gain ${txGainDb} dB` : ''}` +
+    dsp.start(clock === 'network' || this.jb ? { txClock: 'external' } : undefined);
+    if (this.jb) {
+      // As lib/sip/ModemLeg's buffered mode: each block due, our reply then what was heard.
+      const jb = this.jb; let last = process.hrtime.bigint(), credit = 0;
+      this._tick = setInterval(() => {
+        const now = process.hrtime.bigint();
+        credit = Math.min(8000, credit + Number(now - last) / 125000 * jb.rate); last = now;
+        setImmediate(() => {                // after the packets a stall left queued
+          while (credit >= jb.block && this.dsp) {
+            credit -= jb.block;
+            const { octets } = jb.pull();
+            if (this.rxWav) this.rxWav.write(octets);
+            this.dsp.clockTx(jb.block);
+            const f = this.rtp._codec.decode(octets);
+            this.dsp.receiveAudio(rxImpair ? rxImpair(f) : f);
+            this.traceV34();
+          }
+        });
+      }, 5);
+      this.note(`jitter buffer ${jitterMs} ms; first rx after 0 tx samples; rx packets of ${jb.block} samples`);
+    }
+    if (sim) this.note(`simulated internet: ${require('../../lib/sip/netsim').describe(sim)}`);
+    this.note(`ACK: modem started (${clock} clock${clock === 'network' ? ', tx first' : ''}${txGainDb ? `, tx gain ${txGainDb} dB` : ''}${rxGainDb ? `, rx gain ${rxGainDb} dB` : ''}${noiseDbm0 != null ? `, noise ${noiseDbm0} dBm0` : ''}` +
               `${this.rtp.lead ? `, tx lead ${txLeadMs} ms` : ''}, tx packets ${txPtime === 'mirror' ? 'mirrored' : txPtime + ' ms'})`);
     if (typeof nat.v34Phase4TrnS === 'number') this.note(`V.34 Phase 4 TRN ${nat.v34Phase4TrnS} s`);
     if (proto === 'V34' || proto === 'auto') this.note(`V.34 rate ceiling ${nat.v34Rate}`);
@@ -341,7 +419,7 @@ class Call {
     const p = info.instance;
     if (p && typeof p.on === 'function') {
       p.on('retrain', (e) => this.note(`retrain (${e && e.why || ''})`));
-      p.on('retrained', (e) => this.note(`retrained at ${bpsText(e && e.bps)} bps`));
+      p.on('retrained', (e) => this.note(`${e && e.renegotiated ? 'renegotiated' : 'retrained'} at ${bpsText(e && e.bps)} bps`));
       p.on('renegotiate', (e) => this.note(`rate renegotiation (${e && e.why || ''})`));
     }
     if (telnetTarget) this.openTelnet();
@@ -397,6 +475,13 @@ class Call {
       this.send(Buffer.from(lines.join('') + `-- end of flood: ${n} lines --${CRLF}`, 'latin1'));
       return;
     }
+    if (verb === '/retrain' || verb === '/reneg') {
+      const hs = this.dsp && this.dsp._handshake, p = (hs && hs._protocol) || (this.info && this.info.instance), fn = verb === '/retrain' ? 'retrain' : 'renegotiate';
+      const ok = !!(p && typeof p[fn] === 'function' && p[fn](+arg) !== false);
+      this.note(`${verb}${arg ? ' ' + arg : ''}: ${ok ? 'asked' : 'refused'}`);
+      this.send(Buffer.from(`${verb} ${ok ? 'asked' : 'refused'}${CRLF}`));
+      return;
+    }
     this.send(Buffer.from(`? ${cmd}${CRLF}`));
   }
 
@@ -437,6 +522,9 @@ class Call {
     this.ended = true;
     this.note(`call ended: ${why}`);
     for (const l of this.stats()) log.info(`[${this.id}] ${l}`);
+    if (this._tick) { clearInterval(this._tick); this._tick = null; }
+    if (this.jb) { const st = this.jb.stats; this.note(`jitter buffer: ${st.gaps} gaps (${st.gapSamples} samples), ${st.late} late, ${st.slips} slips, ${st.reprimes} reprimes, depth ${(st.minDepth || 0) / 8}..${st.maxDepth / 8} ms, far clock ${this.jb.ppm.toFixed(0)} ppm`); }
+    if (sim) { const p = this.simPaths || {}; this.note(`simulated internet dropped ${(p.rx ? p.rx.lost : 0) + (p.tx ? p.tx.lost : 0)} packets`); }
     if (this.dsp) { try { this.dsp.stop(); } catch (_) {} this.dsp = null; }
     if (this.sock) { try { this.sock.destroy(); } catch (_) {} this.sock = null; }
     const finish = (tx) => {

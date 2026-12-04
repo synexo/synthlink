@@ -45,6 +45,9 @@ const { Pacer } = require('./lib/throttle');
 const { RxJitter } = require('./public/rxjitter');
 const netguard = require('./lib/netguard');
 const { TelnetFilter, escapeIAC } = require('./lib/telnet');
+const sipdial = require('./public/sipdial');
+const sip = require('./lib/sip');
+const { callOffer } = require('./lib/sip/ModemLeg');
 
 // Apply the shared V.21 pin BEFORE loading the DSP.
 const config = require('./vendor/synthlink-config');
@@ -641,6 +644,13 @@ wss.on('connection', (ws, req) => {
   let connected = false;
   let dialed = false;
   let direct = false;      // true = modem bypassed, payload rides raw WS frames
+  // An inbound SIP caller (lib/sip/inbound.js) arrives here as a VirtualSocket whose
+  // binary frames are its modem's payload. A SIP board is a dial string; either
+  // way the client side of the call is bytes, carried with no pacer.
+  const sipCaller = ws.sipCaller === true;
+  let sipDest = null;
+  let sipOffer = null;            // what our calling modem offers: the page's speed menu
+  let dataLink = false;
   const pending = [];      // payload bytes waiting for carrier
   let pendingBytes = 0;
   // Bypass rate pacing, one per direction, built only in direct mode. → the
@@ -849,8 +859,8 @@ wss.on('connection', (ws, req) => {
   // the high-water is the pacer's own hysteresis: five seconds of carrier
   // between a pause and a resume, so neither end of the speed range churns.
   function modemFlow() {
-    if (!dsp || !modemHigh) return;
-    const q = dsp.txPending;
+    const q = dsp ? dsp.txPending : (sipCaller ? ws.txPending : null);
+    if (q === null || !modemHigh) return;
     if (!modemFull && q >= modemHigh) {
       modemFull = true;
       if (sock && !sock.destroyed) sock.pause();
@@ -882,6 +892,7 @@ wss.on('connection', (ws, req) => {
   // The swap point. In direct mode there is no DSP at all: binary frames on this
   // socket carry payload bytes rather than PCM audio, in both directions.
   function transportWrite(buf) {
+    if (dataLink) { if (ws.readyState === ws.OPEN) ws.send(buf); modemFlow(); return; }
     if (direct || simulated) { if (downPace) downPace.push(buf); else if (ws.readyState === ws.OPEN) ws.send(buf); return; }
     if (dsp) { dsp.write(buf); modemFlow(); }
   }
@@ -913,7 +924,7 @@ wss.on('connection', (ws, req) => {
   // 0xFFs doubled, or the board reads them as IAC. Escaping happens here, at
   // the one place both transports meet, rather than inside toBBS(): toBBS also
   // carries filter.onSend's negotiation replies, and those ARE commands.
-  function toBBSPayload(buf) { toBBS(escapeIAC(buf)); }
+  function toBBSPayload(buf) { toBBS(sipDest ? Buffer.from(buf) : escapeIAC(buf)); }
 
   filter.onData = (bytes) => toClient(bytes);
   filter.onSend = (bytes) => toBBS(Buffer.from(bytes));   // never via the modem
@@ -951,7 +962,7 @@ wss.on('connection', (ws, req) => {
     bbsstats.record(dest.host, dest.port, { perBoard: isListed(dest.host, dest.port) });
     logger.connect(peer, id, dest.host, dest.port, what);
     log(`link up: ${what}`);
-    filter.negotiate();
+    if (!sipDest) filter.negotiate();     // a SIP board is a modem, not telnet
     let flushed = 0;
     while (pending.length) { const b = pending.shift(); flushed += b.length; transportWrite(b); }
     pendingBytes = 0;
@@ -988,12 +999,34 @@ wss.on('connection', (ws, req) => {
     else { const t = setTimeout(go, wait); if (t.unref) t.unref(); }
   }
 
-  function dial(host, port, protocol, v34Rate, link, cols, rows, v8, v42) {
+  function dial(host, port, protocol, v34Rate, link, cols, rows, v8, v42, minBps) {
     if (dialed) return;
     dialed = true;
     if (noDialTimer) { clearTimeout(noDialTimer); noDialTimer = null; }
     direct = link === 'direct';
     port = parseInt(port, 10) || 23;
+
+    // A SIP dial string. From here on `host` is just the board's address
+    // (sip:number@server), which is all the logs, the counts and the sysop page
+    // ever see; the account stays in sipDest for the call and nowhere else.
+    if (sipdial.isSipDial(host)) {
+      sipDest = sipdial.parse(host);
+      if (!sipDest || !sip.dialsAllowed()) {
+        logger.warn('dial', `id=${id} ${peer} SIP dial refused (${sipDest ? 'SIP dials are off' : 'malformed'})`);
+        return noConnect('sip-refused');
+      }
+      host = `sip:${sipDest.target}@${sipDest.host}`;
+      port = sipDest.port;
+      // The menu's modulation as a ceiling (AT+MS), V.8 and V.42 as the dial or the
+      // site's lists say; or (Telnet, max speed) everything this modem has.
+      if (PROTOS_OK.includes(protocol)) {
+        const d = site.webCallDefaults(protocol);
+        sipOffer = callOffer(protocol, { v8: typeof v8 === 'boolean' ? v8 : d.v8, v42: typeof v42 === 'boolean' ? v42 : d.v42,
+                                         minBps: +minBps || 0, maxBps: protocol === 'V34' ? +v34Rate || null : null });
+      }
+      dest = { host, port };
+      live.host = host; live.port = port;
+    }
 
     // The host is a string off the wire and nothing has looked at it yet. It is
     // about to reach dns.lookup(), net.createConnection() and — the reason the
@@ -1001,7 +1034,7 @@ wss.on('connection', (ws, req) => {
     // where a newline in it would forge whole records in the operator's only
     // account of what happened. Checked before it is assigned to `dest`, so
     // nothing downstream can see an unvalidated one.
-    if (!netguard.isValidHost(host)) {
+    if (!sipDest && !netguard.isValidHost(host)) {
       logger.warn('dial', `id=${id} ${peer} rejected a malformed host (${String(host).length} chars)`);
       return noConnect('bad-host');
     }
@@ -1045,6 +1078,27 @@ wss.on('connection', (ws, req) => {
       logger.warn('dial', `id=${id} ${peer} port refused: ${host}:${port} (${portCheck.why})`);
       return noConnect('port-not-allowed');
     }
+    // ── A byte link: an inbound SIP caller, or a board reached by SIP ─────────
+    // No modem here and no pacer: a SIP caller's own modem paces the call, and
+    // modemFlow() holds the board to it; a SIP board's modem paces itself.
+    if (sipCaller || sipDest) {
+      if (!sipCaller && link !== 'data') return noConnect('sip-needs-data-link');
+      dataLink = true; direct = false;
+      if (sipCaller) {
+        setModemWindow(ws.bps || 2400);
+        ws.on('txblock', modemFlow);
+        live.proto = 'SIP'; live.bps = ws.bps || 0;
+      }
+      logger.dial(peer, id, host, port, `${sipCaller ? 'sip-caller' : 'web'}${sipDest ? ` to SIP, ${sipOffer ? sipOffer.protocols.join('/') + (sipOffer.protocols[0] === 'V34' ? '@' + sipOffer.v34Rate : '') + (sipOffer.v8 ? '' : ' noV8') + (sipOffer.v42 ? '' : ' noV42') : 'any'}` : ''}`);
+      openSocket(host, port, () => {
+        const info = sipDest && sock && sock.info;
+        if (info) { live.proto = info.protocol; live.bps = info.bps; }
+        linkUp(info ? `sip ${info.protocol} @ ${info.bps} bps` : 'sip-caller');
+        sendJSON({ type: 'connected', protocol: info ? info.protocol : 'DATA', bps: info ? info.bps : 0, data: true });
+      });
+      return;
+    }
+
     // ── Direct mode: no modem at all ────────────────────────────────────────
     // The DSP is skipped entirely; payload rides binary WS frames both ways.
     // Everything else — the telnet filter, the pending queue, teardown — is
@@ -1116,11 +1170,8 @@ wss.on('connection', (ws, req) => {
     live.proto = proto;          // what was asked for; replaced by what agreed
     config.modem.native.protocolPreference = [proto];
     config.modem.native.v8ModulationModes  = [proto];
-    // V.34 sub-rate (28800/31200/33600); default to the max when unspecified.
-    if (proto === 'V34') {
-      const V34_RATES = [28800, 31200, 33600];
-      config.modem.native.v34Rate = V34_RATES.includes(v34Rate) ? v34Rate : 33600;
-    }
+    // V.34's ceiling (AT+MS's <max>, 2400 to 33 600); the max when unspecified.
+    if (proto === 'V34') config.modem.native.v34Rate = Number.isInteger(v34Rate) && v34Rate % 2400 === 0 && v34Rate >= 2400 && v34Rate <= 33600 ? v34Rate : 33600;
     // V.90 is asymmetric and single-rate: 56000 downstream (PCM codewords) and
     // 33600 upstream (genuine V.34, set by the protocol class itself).
     if (proto === 'V90') config.modem.native.v90Rate = 56000;
@@ -1179,6 +1230,7 @@ wss.on('connection', (ws, req) => {
       toBBSPayload(buf);
     });
     dsp.on('silenceHangup', () => { log('silence hangup'); teardown('silence'); });
+    dsp.on('carrierLost', (e) => { log(`lost carrier (${e.why})`); teardown('no-carrier'); });
     dsp.start();
 
   }
@@ -1220,6 +1272,7 @@ wss.on('connection', (ws, req) => {
   }
 
   function openSocket(host, port, onConnect) {
+    if (sipDest) return openSip(host, port, onConnect);
     // One lookup, and everything downstream uses its answer.
     lookupWithDeadline(host, (err, addr, family) => {
       if (torndown || ws.readyState !== ws.OPEN) return;
@@ -1259,6 +1312,33 @@ wss.on('connection', (ws, req) => {
       heldBoard = key;
 
       connectTo(addr, host, port, family, onConnect);
+    });
+  }
+
+  // A board reached by SIP: lib/sip resolves it through the same address policy,
+  // and hands back something shaped like the telnet socket, minus telnet.
+  function openSip(host, port, onConnect) {
+    const key = sipdial.boardKey(sipDest);
+    if (!boardAcquire(key)) {
+      logger.warn('dial', `id=${id} ${peer} ${host} at the per-board limit`);
+      return noConnect('board-busy');
+    }
+    heldBoard = key;
+    sock = sip.dial(sipDest, {
+      onStatus: (text) => sendJSON({ type: 'status', level: 'info', text }),
+      ...(sipOffer || {}),
+    });
+    sock.on('connect', () => {
+      sendJSON({ type: 'status', level: 'info', text: `connected to ${host}` });
+      if (onConnect) onConnect();
+    });
+    sock.on('data', (buf) => toClient(buf));
+    sock.on('drain', () => { try { ws.resume(); } catch (_) {} });
+    sock.on('close', () => { log('sip board closed'); teardown('remote-closed'); });
+    sock.on('error', (e) => {
+      if (!connected) { noteFail(host, port, e.code || e.message); return noConnect('sip-failed'); }
+      logger.warn('sip', `id=${id} ${host} ${e.code || e.message} (mid-session)`);
+      teardown('sip-error');
     });
   }
 
@@ -1347,7 +1427,7 @@ wss.on('connection', (ws, req) => {
       // any, and only the last one does anything: the board is dialled there.
       if (msg.type === 'step') return simStep(msg.step);
       if (msg.type === 'dial') dial(msg.host, msg.port, msg.protocol, msg.v34Rate, msg.link,
-                                    msg.cols, msg.rows, msg.v8, msg.v42);
+                                    msg.cols, msg.rows, msg.v8, msg.v42, msg.minBps);
       return;
     }
     // Binary frames mean different things per transport: PCM audio for the
@@ -1357,6 +1437,13 @@ wss.on('connection', (ws, req) => {
     // decides how many bytes that is. The pacer is therefore handed bytes that
     // are already escaped, which is why its write is toBBS and not
     // toBBSPayload — see the Pacer construction above.
+    if (dataLink) {
+      idlePoke();
+      toBBSPayload(Buffer.from(data));
+      // A browser uploading to a SIP board outruns its modem: hold the socket.
+      if (sock && sock.isSip && sock.writableNeedDrain && !sipCaller) { try { ws.pause(); } catch (_) {} }
+      return;
+    }
     if (direct || simulated) {
       idlePoke();
       const b = escapeIAC(Buffer.from(data));
@@ -1426,6 +1513,13 @@ httpServer.listen(PORT, () => {
   // is scheduled off a persisted timestamp, so restarts don't re-fetch, and it
   // only downloads when a new monthly list is actually published.
   // Set BBSLIST_UPDATE=0 to disable all outbound update traffic.
+  if (sc.sipEnabled) {
+    sip.start({ onCaller: (vws, vreq) => wss.emit('connection', vws, vreq) })
+      .then(() => logger.info('server', `SIP on ${sc.sipBind} (port ${sip.port}); answering ${sc.sipAnswerCalls ? `up to ${sc.sipMaxCalls}, ${sc.sipMaxCallsPerSource} per source` : 'no calls'}; ` +
+                                         `user SIP dials ${sc.sipUserDials ? 'ON' : 'off'}; jitter buffer ${sc.sipJitterBufferMs} ms` +
+                                         (sc.sipSimulateInternet ? `; SIMULATED INTERNET ${sc.sipSimulateInternet}` : '')))
+      .catch((e) => logger.error('server', `SIP did not start: ${e.message}`));
+  }
   if (process.env.BBSLIST_UPDATE !== '0') {
     bbslist.start({
       log: (m) => logger.info('bbslist', m),

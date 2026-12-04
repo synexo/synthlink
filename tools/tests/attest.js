@@ -53,10 +53,10 @@ function extract(name) {
   throw new Error(`attest: unbalanced braces reading ${name}`);
 }
 
-// AT_NOOP_TOKENS and speedFromMSFields are pulled in because parseATCommand
+// AT_NOOP_TOKENS, MS_RATES, MS_LADDER and msFromFields are pulled in because parseATCommand
 // closes over them, not to be asserted against.
 const NAMES = ['MS_COMMANDS', 'V8_REQUIRED', 'msCommandsFor', 'ES_V42', 'ES_NO_V42', 'esFieldsFor',
-               'AT_NOOP_TOKENS', 'speedFromMSFields', 'parseATCommand', 'connectReports'];
+               'AT_NOOP_TOKENS', 'MS_RATES', 'MS_LADDER', 'msFromFields', 'parseATCommand', 'connectReports'];
 const { MS_COMMANDS, msCommandsFor, esFieldsFor, parseATCommand, connectReports } =
   new Function([...NAMES.map(extract), `return { ${NAMES.join(', ')} };`].join('\n'))();
 
@@ -89,31 +89,36 @@ err('ATM');  err('ATS0=1'); err('ATH'); err('ATA'); err('ATI'); err('AT&F');
 err('M1');            // no AT prefix
 err('ATM1 ATQ0');     // one AT per line
 
-// ── +MS: only exact strings and comma-boundary prefixes are honoured ────────
-// Not a prefix of anything: automode on, a rate we don't offer, a rate belonging
-// to another family, a modulation we don't implement.
-err('AT+MS=V32,0,4800');
+// ── +MS: <carrier>,<automode>,<min>,<max>; what is omitted is the site's ─────
+// Rates a carrier does not have, <min> above <max>, a modulation we don't implement.
 err('AT+MS=V32,0,9600,14400');
-err('AT+MS=V34,0,33600,28800');
-err('AT+MS=V34,0,14400,14400');
-err('AT+MS=V32,1,4800');
-err('AT+MS=V32,1,9600,14400');
 err('AT+MS=V34,1,33600,28800');
-err('AT+MS=V34,1,14400,14400');
-
-// Automode is V.8: 1 where the call negotiates through it, 0 where it starts
-// without. Only what this site runs resolves.
+err('AT+MS=V32,1,9600,14400');
+err('AT+MS=V32,0,2400');                        // without V.8, V.32's own rates only
+err('AT+MS=V22B,1,300,2400,2400');              // V.22bis has no rx pair
+err('AT+MS=V34,1,300,30000');                   // not a V.34 rate
+// The site's own strings select the menu entry and change nothing else.
 const speed = (line, want) => eq(P(line), { k: 'speed', speed: want }, `${line} → ${want}`);
-speed('AT+MS=V22B,0,2400,2400', 'V22bis');      // shipped: V.22bis starts without V.8
+speed('AT+MS=V22B,0,1200,2400', 'V22bis');      // shipped: V.22bis starts without V.8
+speed('AT+MS=V22B', 'V22bis');
 speed('AT+MS=V21,0', 'V21');
-speed('AT+MS=V32,1,9600,9600', 'V32');          // shipped: V.32 negotiates through V.8
+speed('AT+MS=V32,1,300,9600', 'V32');           // shipped: V.32 negotiates through V.8
 speed('AT+MS=V34', 'V34');
-speed('AT+MS=V90,1,33600,33600,56000,56000', 'V90');
+speed('AT+MS=V90,1,300,33600,56000,56000', 'V90');
 speed('AT+MS=V23C,0,75,75,1200,1200', 'V23');
 speed('AT+MS=B103,0,300,300', 'Bell103');
-err('AT+MS=V22B,1');
-err('AT+MS=V32,0');
-err('AT+MS=V90,0');                             // V.90's start-up begins with V.8
+// Anything else is the caller's own choice for the calls that follow: V.8 on or
+// off, the lowest rate it may settle at, V.34's ceiling.
+const ms = (line, want, ms_) => eq(P(line), { k: 'speed', speed: want, ms: ms_ }, `${line} → ${want} ${JSON.stringify(ms_)}`);
+ms('AT+MS=V22B,1', 'V22bis', { v8: true, minBps: 300, maxBps: 2400 });
+ms('AT+MS=V32,0', 'V32', { v8: false, minBps: 4800, maxBps: 9600 });
+ms('AT+MS=V32,1,4800', 'V32', { v8: true, minBps: 4800, maxBps: 9600 });
+ms('AT+MS=V34,1,9600,33600', 'V34', { v8: true, minBps: 9600, maxBps: 33600 });
+ms('AT+MS=V34,1,14400,14400', 'V34', { v8: true, minBps: 14400, maxBps: 14400 });
+ms('AT+MS=V21,1', 'V21', { v8: true, minBps: 300, maxBps: 300 });
+err('AT+MS=V34,0,33600,28800');
+err('AT+MS=V34,0');                             // V.34's start-up begins with V.8
+err('AT+MS=V90,0');                             // and V.90's
 err('AT+MS=V90,1,33600,56000');                 // tx pair, not up/down
 err('AT+MS=B103,1');                            // V.8 has no bit for Bell 103
 // With no list at all, every protocol that has V.8 negotiates through it.
@@ -122,7 +127,7 @@ eq(parseATCommand('AT+MS=V22B,1', all), { k: 'speed', speed: 'V22bis' }, 'no lis
 eq(parseATCommand('AT+MS=B103,1', all).k, 'error', 'no list: Bell 103 still has no V.8');
 // A list can never take V.8 from V.34 or V.90.
 const forced = msCommandsFor(['V34', 'V90', 'V22']);
-eq([forced.V34, forced.V90, forced.V22], ['AT+MS=V34,1,33600,33600', 'AT+MS=V90,1,33600,33600,56000,56000', 'AT+MS=V22,0,1200,1200'],
+eq([forced.V34, forced.V90, forced.V22], ['AT+MS=V34,1,300,33600', 'AT+MS=V90,1,300,33600,56000,56000', 'AT+MS=V22,0,1200,1200'],
    'V.34 and V.90 keep automode 1 whatever the list says');
 eq(Object.keys(TABLE), Object.keys(MS_COMMANDS), 'the site table names exactly the menu');
 err('AT+MS=V22BIS');            // the menu's word, not the +MS token
@@ -210,7 +215,7 @@ eq(P('AT+ES?'), { k: 'es', read: true }, 'AT+ES? reads');
 err('AT+ES='); err('AT+ES=1,0,1,0'); err('AT+ES=x'); err('AT+ES=10'); err('AT+ES');
 // What each protocol runs, from the shipped list.
 eq(esFieldsFor('V22bis', SHIPPED.webSkipV42Protocols), '1,0,1', 'shipped: V.22bis without V.42');
-eq(esFieldsFor('V32bis', SHIPPED.webSkipV42Protocols), '1,0,1', 'shipped: V.32bis without V.42');
+eq(esFieldsFor('V32bis', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.32bis with V.42');
 eq(esFieldsFor('V34', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.34 with V.42');
 eq(esFieldsFor('V90', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.90 with V.42');
 eq(esFieldsFor('V22bis', []), '3,0,2', 'no list: V.22bis with V.42');

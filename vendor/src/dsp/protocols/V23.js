@@ -161,6 +161,8 @@ class V23 extends EventEmitter {
 
   /** True if RX carrier is currently detected. */
   get carrierDetected()    { return this.demodulator.carrierDetected; }
+  /** Circuit 109 in data mode, for the lost-carrier hangup. */
+  get carrierOn()          { return this.demodulator.carrierDetected; }
 
   get name() { return 'V23'; }
 

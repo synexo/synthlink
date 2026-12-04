@@ -122,6 +122,8 @@ class V21 extends EventEmitter {
 
   /** True if RX carrier is currently detected. */
   get carrierDetected()    { return this.demodulator.carrierDetected; }
+  /** Circuit 109 in data mode, for the lost-carrier hangup. */
+  get carrierOn()          { return this.demodulator.carrierDetected; }
 
   /**
    * Read-only, for the status line. Like Bell 103, V.21 has NO training

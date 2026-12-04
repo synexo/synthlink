@@ -11,7 +11,10 @@
 // either end asking, and a noise burst that leaves the receivers unable to hold
 // the rate, after which both carry text again. A clean call never retrains. Last,
 // §11.6's renegotiation begun by either end, whose S the other finds in data, and
-// start-up bounds whose expiry is now a retrain.
+// start-up bounds whose expiry is now a retrain; a lopsided call's retrain steps the
+// symbol rate down. Then libv90modem's parity items: a
+// lost S̄ answered all the same, a step down with 3 dB to spare, and a retrain at
+// the ladder's lowest rung.
 
 const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
@@ -136,6 +139,21 @@ for (const [from, to, what, swamp] of [[1.38, 1.6, 'no INFO1a (§11.2.2.1.6)', -
      `${what}: both reach data once, text exact — rates ${JSON.stringify(r.bps)}, ${JSON.stringify(r.rx)}`);
 }
 
+{
+  // §11.3.2.1.1: 2800 ms plus two round trips (a Conexant's J at 433 ms needed them).
+  const m = new V34('answer');
+  m.rtdSamples = Math.round(0.433 * SR);
+  m._p2 = { peerInfo0: {} };
+  m._connectQ = [{ gate: 'j', gap: 0, kind: 'p4' }];
+  m._idleSamples = Math.round(2.9 * SR);
+  m._maybeStartBurst();
+  const early = m._pendingRetrain;
+  m._idleSamples = Math.round((2.8 + 2 * 0.433) * SR) + 1;
+  m._maybeStartBurst();
+  ok(!early && m._pendingRetrain === 'no J' && m._connectQ.length === 1,
+     `no J: at a 433 ms round trip the bound is 3666 ms, not 2800 — ${early || 'waiting'} at 2.9 s, then ${m._pendingRetrain}`);
+}
+
 for (const who of ['o', 'a']) {
   const name = who === 'o' ? 'call' : 'answer';
   console.log(`\n[the ${name} modem renegotiates (§11.6)]`);
@@ -180,6 +198,91 @@ for (const deaf of ['answer', 'originate']) {
      rx.o === 'A HELLO\r\n' && rx.a === 'O HELLO\r\n',
      `the ${deaf === 'answer' ? 'answer' : 'call'} modem cannot hear Phase 4 at 3429: both came up at 3200 ` +
      `(${o.negotiatedSymbolRate}/${a.negotiatedSymbolRate} baud, ${ready.o}/${ready.a} bps; stepped down from ${fell(o) || '-'} / ${fell(a) || '-'}), text exact — ${JSON.stringify(rx)}`);
+}
+
+// A retrain from data at 3429 whose transmit ran under 3/4 of its receive steps down
+// too (a Conexant read us there at 16 800, then 4800, and hung up). CONTROL: the same
+// retrain on a line as bad both ways keeps 3429.
+for (const [label, dbOA, dbAO] of [['noise toward the answer modem only', 37, 60], ['CONTROL: as noisy both ways', 40, 40]]) {
+  console.log(`\n[a retrain from lopsided data: ${label}]`);
+  const o = new V34('originate'), a = new V34('answer'), ends = { o, a }, rx = { o: '', a: '' }, sym = {};
+  for (const k of ['o', 'a']) {
+    ends[k].setV8Complete(true);
+    ends[k].on('ready', () => { sym[k] = [ends[k].negotiatedSymbolRate, ends[k].txBps]; });
+    ends[k].on('retrained', () => { sym[k].push(ends[k].negotiatedSymbolRate); ends[k].write(Buffer.from(`${k.toUpperCase()} AFTER\r\n`)); });
+    ends[k].on('data', (b) => { rx[k] += b.toString('latin1'); });
+  }
+  const L = [lineDirection({ noiseDb: dbOA, seed: 1 }), lineDirection({ noiseDb: dbAO, seed: 2 })];
+  for (let b = 0; b < 24 * 50; b++) {
+    if (b === 10 * 50) o.retrain();
+    const x = o.generateAudio(160), y = a.generateAudio(160);
+    a.receiveAudio(L[0](x)); o.receiveAudio(L[1](y));
+  }
+  const want = dbOA === dbAO ? 3429 : 3200;
+  ok(sym.o && sym.o[0] === 3429 && sym.o[2] === want && sym.a && sym.a[2] === want && rx.o.includes('A AFTER') && rx.a.includes('O AFTER'),
+     `up at 3429 (call modem sending ${sym.o && sym.o[1]}), retrained at ${want} both ends, text after — ${JSON.stringify(sym)}`);
+}
+
+// §11.6 with the initiator's S̄ lost: the responder answers 300 ms after S all the same.
+const P3 = require(path.join(P, 'V34Phase3'));
+for (const [who, hold] of [['o', false], ['a', false], ['o', true]]) {
+  const other = who === 'o' ? 'a' : 'o';
+  console.log(`\n[the ${who === 'o' ? 'call' : 'answer'} modem renegotiates, its S̄ lost${hold ? ': negative control, the responder waits for S̄' : ''}]`);
+  let asked = false;
+  const r = call(22 + LATER, quiet, (t, ends) => {
+    if (!asked && t >= 6 + LATER) {
+      asked = true; ends[who].renegotiate(24000);
+      const sig = P3.buildS(); ends[who]._p3.run = [...sig, ...sig.slice(0, 16)];
+    }
+    const rn = ends[other]._reneg;
+    if (hold && rn && rn.at !== Infinity) rn.at = Infinity;
+  });
+  const inPlace = r.log[who].length === 1 && r.log[other].length === 1 && r.bps.o.slice(-1)[0] === 24000 && r.bps.a.slice(-1)[0] === 24000;
+  if (!hold) {
+    ok(inPlace, `completed in place at 24 000, no retrain — ${JSON.stringify(r.log)} ${JSON.stringify(r.bps)}`);
+    ok(r.rx.o === 'A HELLO\r\nA AFTER\r\n' && r.rx.a === 'O HELLO\r\nO AFTER\r\n', `text exact both ways after — ${JSON.stringify(r.rx)}`);
+  } else ok(!inPlace && r.log[who].length > 1, `waiting for S̄: the initiator timed out into a retrain — ${JSON.stringify(r.log)}`);
+}
+
+// A step down leaves 3 dB under the new rate's bound: a line 3 dB worse later is one step.
+function oldStep() {
+  const to = this._dataCap();
+  if (to < this._rxD.bitRate) { this._ownStepDown = true; this._beginReneg(true, to); this._renegTx(); }
+  return false;
+}
+for (const old of [false, true]) {
+  console.log(`\n[the line worsens in two steps${old ? ': negative control, no margin' : ''}]`);
+  const starts = [];
+  let hooked = false, now = 0;
+  const r = call(45, (t) => (t < 12 ? null : t < 25 ? 46 : 43), (t, ends) => {
+    now = t;
+    if (hooked) return;
+    hooked = true;
+    for (const k of ['o', 'a']) {
+      if (old) ends[k]._stepDown = oldStep;
+      ends[k].on('retrain', (e) => { if (/renegotiate/.test(e.why) && !starts.some((s) => Math.abs(s - now) < 1)) starts.push(now); });
+    }
+  });
+  const err = Math.max(r.ends.o._rxErrSlow, r.ends.a._rxErrSlow);
+  console.log(`  renegotiations at ${starts.join(', ')} s; rates ${JSON.stringify(r.bps)}; error at the end ${err.toFixed(3)}`);
+  if (!old) {
+    ok(starts.length === 1 && starts[0] < 25, 'one step down, none when the line worsened 3 dB more');
+    ok(err <= 0.125, `still under the rate's bound at the end (${err.toFixed(3)} ≤ 0.125)`);
+  } else ok(starts.length >= 2 && starts[1] >= 25, 'no margin: stepped down again when the line worsened');
+}
+
+{
+  // At the lowest rung a receiver that cannot hold it retrains.
+  for (const old of [false, true]) {
+    const m = new V34('answer');
+    m._rxErrSlow = 10; m._rxD = { meanE: 1 }; m._configuredRate = 33600;
+    m._rxD.bitRate = m._dataCap();
+    let why = null, reneg = false;
+    m._beginRetrain = (w) => { why = w; }; m._beginReneg = () => { reneg = true; }; m._renegTx = () => {};
+    (old ? oldStep : m._stepDown).call(m);
+    if (!old) ok(why === 'unsatisfactory' && !reneg, `at the lowest rung (${m._rxD.bitRate}): a retrain, not a renegotiation`);
+    else ok(why === null && !reneg, 'negative control, the old rule: nothing at the lowest rung');
+  }
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);

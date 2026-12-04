@@ -1032,6 +1032,8 @@ class V22 extends EventEmitter {
   get phase()          { return this._phase; }
   get ready()          { return this._phase === V22_HS_PHASE.DATA; }
   get remoteDetected() { return this._remoteDetected; }
+  /** Circuit 109 in data mode, for the lost-carrier hangup. */
+  get carrierOn()      { return this.demodulator.signalPresent; }
   get rxEnergy()       { return this.demodulator.symbolMag; }
 }
 
@@ -1179,7 +1181,14 @@ const RX_HOLD_MAX                     = 64;
 const V22BIS_USB1_RATIO               = 4.0;
 const V22BIS_USB1_MIN                 = V22_USB1_LINE_AT_43;
 const V22BIS_USB1_RUN_LEN             = 8;
-const V22BIS_S1_DETECTOR_RUN_LEN      = 4;        // 4 consecutive 20 ms windows
+const V22BIS_S1_DETECTOR_RUN_LEN      = 4;
+// §6.4 retrain. Unanswered S1 is resent after the 1.2 s two-way delay allowance;
+// one not followed by sync in 2 s likewise; the Recommendation resends for ever.
+const RT_ANSWER_MS = 1200, RT_SYNC_MS = 2000, RT_MAX_TRIES = 10;
+// Loss of equalisation: mean squared error past 0.49 of a boundary for 1 s, not in
+// the first 2 s of data. A receiver still deciding right at 8 dB sits near 0.3.
+const RT_LOSS_ERR = 0.49, RT_LOSS_MS = 1000, RT_HOLD_MS = 2000;
+const ms = (t) => Math.round(t * SR / 1000);        // 4 consecutive 20 ms windows
                                                   //   = 80 ms minimum, fits in
                                                   //   S1's 100 ms window
 
@@ -1346,6 +1355,7 @@ class V22bis extends EventEmitter {
       // sequence. The demod's NORMAL_OPERATION just confirms RX is
       // ready; we'll fire 'ready' when our own TX reaches DATA.
     });
+    this.demodulator.on('retrain-s1', () => this._onRetrainS1());
     this.demodulator.on('data', buf => {
       // Forward bytes once we've declared DATA phase. See gate
       // discussion above. Bytes the demodulator delivers before then are
@@ -1389,6 +1399,53 @@ class V22bis extends EventEmitter {
     this._s1Detected   = false;    // latched once detector fires
     this._usb1RunLen   = 0;        // the caller's USB1 windows (§6.3.1.1.1 b)
     this._c112At       = null;     // the caller's circuit 112 ON, in samples
+    this._rtClear();
+    this.retrains = 0;
+  }
+
+  _rtClear() {
+    this._rt = null;            // { tries, sentAt } while a §6.4 retrain runs
+    if (this.demodulator) this.demodulator._rtArmed = false;
+    this._rtFailed = false;
+    this._dataSamples = 0;
+    this._lossSamples = 0;
+  }
+
+  /** §6.4 a): start a retrain from data mode at 2400 bit/s. */
+  retrain() {
+    if (this._phase === HS_PHASE.DATA && this._negotiatedBps === 2400 && !this._rt) this._sendRetrain(false);
+  }
+
+  _sendRetrain(lost) {
+    const tries = this._rt ? this._rt.tries : 0;
+    if (tries >= RT_MAX_TRIES) { this._rtFailed = true; this.lost = 'retrain failed'; return; }
+    if (!this._rt) this._rxHeld = [];
+    this._rt = { tries: tries + 1, sentAt: this._totalSamples };
+    this.demodulator._rtArmed = true;
+    this._c112At = null;
+    // A receiver that is still good goes on until the far end's S1 (as libv90's).
+    if (lost || this.demodulator.trainingStage !== RX_TRAINING.NORMAL_OPERATION) this.demodulator.retrainRx();
+    this._enterPhase(HS_PHASE.U0011);
+  }
+
+  /** §6.4 b): the far end's S1 has ended; the timed part runs from here. */
+  _onRetrainS1() {
+    if (this._negotiatedBps !== 2400 || this._rtFailed) return;
+    if (this._phase !== HS_PHASE.DATA && !this._rt) return;
+    const answered = this._rt && this._totalSamples - this._rt.sentAt <= ms(100 + RT_ANSWER_MS);
+    if (!this._rt) { this._rxHeld = []; this._rt = { tries: 0, sentAt: 0 }; this.demodulator._rtArmed = true; }
+    if (!answered) { this._rt.sentAt = this._totalSamples; this._enterPhase(HS_PHASE.U0011); }
+    this._c112At = this._totalSamples;
+  }
+
+  _watchLoss(n) {
+    this._dataSamples += n;
+    if (this._negotiatedBps !== 2400 || this._dataSamples < ms(RT_HOLD_MS)) return;
+    const d = this.demodulator;
+    // A carrier drop restarts the receiver from acquisition, which data mode never completes.
+    if (d.signalPresent && (d.errLong > RT_LOSS_ERR || d.trainingStage !== RX_TRAINING.NORMAL_OPERATION)) {
+      if ((this._lossSamples += n) >= ms(RT_LOSS_MS)) this._sendRetrain(true);
+    } else this._lossSamples = 0;
   }
 
   /**
@@ -1492,6 +1549,9 @@ class V22bis extends EventEmitter {
   _enterPhase(phase) {
     this._phase        = phase;
     this._phaseSamples = 0;
+    // Entered from the receive side, the next block is the phase's first, not its second.
+    this._phaseFresh   = !this._advancing;
+    const held = this._rt ? this.modulator._bitQueue : null;   // a retrain keeps the DTE's data
     switch (phase) {
       case HS_PHASE.CALL_SILENT:
         this.modulator.setBitsPerSymbol(2);
@@ -1556,13 +1616,21 @@ class V22bis extends EventEmitter {
       case HS_PHASE.DATA:
         this.modulator.setBitsPerSymbol(this._negotiatedBps === 2400 ? 4 : 2);
         this.modulator.setMode('data');
-        this.emit('ready', {
-          bps:            this._negotiatedBps,
-          remoteDetected: this._remoteDetected,
-        });
+        if (held) this.modulator._bitQueue = held;
+        if (this._rt) {
+          this.retrains++;
+          this._rtClear();
+          this.emit('retrained', { bps: this._negotiatedBps });
+        } else {
+          this.emit('ready', {
+            bps:            this._negotiatedBps,
+            remoteDetected: this._remoteDetected,
+          });
+        }
         for (const b of this._rxHeld.splice(0)) this.emit('data', b);
-        break;
+        return;
     }
+    if (held) this.modulator._bitQueue = held;
   }
 
   _advanceHandshake(n) {
@@ -1570,10 +1638,14 @@ class V22bis extends EventEmitter {
       this._enterPhase(this._role === 'answer' ? HS_PHASE.INITIAL_TIMED_SILENCE : HS_PHASE.CALL_SILENT);
       return;
     }
-    if (this._phase === HS_PHASE.DATA) return;
+    if (this._phase === HS_PHASE.DATA || this._rtFailed) return;
 
-    this._phaseSamples += n;
+    if (this._phaseFresh) this._phaseFresh = false; else this._phaseSamples += n;
     this._totalSamples += n;
+    if (this._rt) {
+      const since = this._totalSamples - (this._c112At == null ? this._rt.sentAt : this._c112At);
+      if (since > ms(this._c112At == null ? 100 + RT_ANSWER_MS : RT_SYNC_MS)) { this._sendRetrain(false); return; }
+    }
 
     // Hard timeout: if remote never engages at all, abandon the
     // handshake. The 'no-remote-carrier' path lets Handshake.js
@@ -1624,7 +1696,7 @@ class V22bis extends EventEmitter {
         // follows the caller's and is timed from it.
         const durSamples = Math.round(HS_DURATION.U0011 * SR / 1000);
         if (this._phaseSamples >= durSamples) {
-          this._enterPhase(this._role === 'answer' ? HS_PHASE.TIMED_S11 : HS_PHASE.CALL_S11);
+          this._enterPhase(this._role === 'answer' && !this._rt ? HS_PHASE.TIMED_S11 : HS_PHASE.CALL_S11);
         }
         return;
       }
@@ -1644,7 +1716,10 @@ class V22bis extends EventEmitter {
       }
       case HS_PHASE.S1111: {
         const durSamples = Math.round(HS_DURATION.S1111 * SR / 1000);
-        if (this._phaseSamples >= durSamples) {
+        // A retrain also waits for the receiver's 32 ones at 2400 bit/s.
+        const rxDone = !this._rt || (this.demodulator.trainingStage === RX_TRAINING.NORMAL_OPERATION &&
+                                     !this.demodulator._rtHunt);
+        if (this._phaseSamples >= durSamples && rxDone) {
           this._enterPhase(HS_PHASE.DATA);
         }
         return;
@@ -1841,7 +1916,9 @@ class V22bis extends EventEmitter {
   get txPending() { return this.modulator.txPending; }
 
   generateAudio(n) {
+    this._advancing = true;
     this._advanceHandshake(n);
+    this._advancing = false;
     // INITIAL_TIMED_SILENCE: emit zero output (no carrier, no guard
     // tone). Spec §6.3.1.1.2(a) "no signal".
     if (this._phase === HS_PHASE.INITIAL_TIMED_SILENCE ||
@@ -1860,6 +1937,7 @@ class V22bis extends EventEmitter {
   receiveAudio(samples) {
     // Feed demodulator first so symbolMag updates before detection.
     this.demodulator.process(samples);
+    if (this._phase === HS_PHASE.DATA && !this._rt) this._watchLoss(samples.length);
     this._trackRxDetection(samples);
     this._runS1Detector(samples);
     this._runUsb1Detector(samples);
@@ -1914,6 +1992,7 @@ class V22bis extends EventEmitter {
     this._usb1RunLen         = 0;
     this._c112At             = null;
     this._rxHeld             = [];
+    this._rtClear();
   }
 
   /** Read-only, for the status line: which of §6.3.1's steps this end is in. */
@@ -1922,7 +2001,10 @@ class V22bis extends EventEmitter {
   get bps()            { return this._negotiatedBps; }
   get phase()          { return this._phase; }
   get ready()          { return this._phase === HS_PHASE.DATA; }
+  get carrying()       { return this._phase === HS_PHASE.DATA; }
   get remoteDetected() { return this._remoteDetected; }
+  /** Circuit 109 in data mode, for the lost-carrier hangup. */
+  get carrierOn()      { return this.demodulator.signalPresent; }
   get rxEnergy()       { return this.demodulator.symbolMag; }
 }
 

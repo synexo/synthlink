@@ -1,245 +1,149 @@
-# SynthLink — SIP calling (plan)
+# SynthLink — SIP calling
 
-**Status: a plan, nothing built.** Two goals:
+**Status: built, passing on loopback (`tools/tests/sip-server-check.js`).
+Inbound works on a real modem (2026-12-02: Conexant through an SPA2102 on the LAN,
+V.90 49 333, menu, telnet board). Outbound reaches Netstalgia (407 answered,
+NAT, audio both ways, V.8 to V.90) and V.34 connects (31 200, LAPM/V.44,
+Netstalgia's board directory on screen). V.90 failed at the start of Phase 3:
+our analogue modem asked for a 3429 upstream nsdiald (libv90modem) had said it
+cannot receive. Fixed and negotiated now; untried live. sip2sip's test number
+answers 404 User not found.**
+Two goals:
 
 1. **Inbound SIP:** a caller with a real modem behind a SIP line (an ATA such as a
-   Linksys SPA, or a SIP provider account such as sip2sip) dials SynthLink, our
-   modem answers, and the caller reaches listed boards through a menu — boards
-   reached by telnet, or boards reached by phone (goal 2).
+   Linksys SPA, or a SIP account) dials SynthLink, our modem answers, and the caller
+   reaches listed boards through a menu.
 2. **Outbound SIP:** SynthLink's own modem places a SIP call to a board — to a SIP
-   address (for example a sip2sip user), or through a paid trunk to a real
-   dial-up BBS on a phone line, with the trunk's credentials kept server-side.
-
-Both web users and inbound SIP callers can reach either kind of board.
+   address with the caller's own account (built), or through a paid trunk to a
+   real dial-up BBS with credentials kept server-side (last).
 
 When this ships, its content moves to PROTOCOLS.md / README.md / HANDOFF.md as
 usual, and this file goes to DEVLOG_HISTORICAL.md.
 
 ---
 
-## 1. What exists today
+## 1. Decisions
 
-- **`tools/sip/answer.js`** (development only, ~485 lines) answers a SIP call
-  with SynthLink's ModemDSP exactly as `server.js` runs it, clocked by the
-  gateway's packets (`start({ txClock: 'external' })` + `clockTx`), and already
-  bridges to a BBS with `--telnet host:port`. Every protocol has connected
-  through it to a real Conexant modem behind a Linksys SPA2102 (PROTOCOLS.md
-  §0.1).
-- **`tools/sip/lib/`** — synthmodem's SIP layer (SipServer, SipParser, SipDialog,
-  PublicHostResolver, logger), GPL-2.0-or-later, same author, compatible with
-  the repo's GPL-3.0-or-later. It is a **UAS only**: it answers calls; `REGISTER`
-  is accepted as a no-op; it cannot place an INVITE; it has **no digest
-  authentication** in either direction.
-- **`lib/Rtp.js` has no jitter buffer.** Packets go to the modem as they arrive,
-  with a short reorder window and a loss filled as silence. Correct on a LAN
-  (the owner's bench); not on the internet.
-- `server.js` loads none of it. The telnet proxy, the directory
-  (`lib/bbslist.js`), the dial policy (`lib/netguard.js`), the pacer, session
-  limits, logging and the sysop page all exist for web calls.
+- **Inbound is unauthenticated and tolerant.** Any Request-URI user at any name
+  or address that reaches us (`modem@`, `bbs@`, a number), any From; UDP and TCP;
+  replies to where the request came from (NAT); audio sent to where the caller's
+  audio comes from (symmetric RTP: an ATA behind NAT names a private address);
+  PCMU or PCMA, other payload types ignored; re-INVITEs (fax detectors) answered.
+  An SPA dial plan `(*xx|<:modem@sip.example.com>S0)` or any provider account that
+  can dial a URI reaches it. Dialling a directory entry by user part: not now.
+- **Limits, configurable:** 1 call per source and 5 in total by default; 10
+  INVITEs a minute per source (constant); the known scanner user agents get no
+  answer at all; no modem is built before the ACK, and a call with no audio 5 s
+  after it is hung up.
+- **SIP cannot pass Cloudflare or any HTTP proxy.** Callers need a DNS-only name
+  (e.g. `sip.<domain>`) or the address; the operator opens the SIP port (UDP+TCP)
+  and the RTP range (UDP).
+- **No audio bridge**, and **one server-side modem per SIP leg** (an inbound caller
+  to a SIP board is two of ours, unavoidably).
+- **The caller enters server.js's own session handler.** An inbound caller, once
+  it has picked a board, is a `VirtualSocket` handed to `wss`'s connection handler;
+  a SIP board is a socket-shaped object handed to the code that opens the board.
+  Every limit, policy, log line and counter a web call has applies unchanged. This
+  replaced the earlier plan of refactoring into destination classes.
+- **User dial strings** (the owner's syntax):
+  `sip:<number>@<server>[:port][;user=<u>][;pass=<p>][;domain=<realm>][;proxy=<host[:port]>][;tcp]`.
+  `public/sipdial.js` parses, formats and redacts them for page and server alike.
+  The password is never stored on the server or logged (logs name
+  `sip:<number>@<server>:<port>` only); the page's last-destination memory drops
+  it; favourites keep it (localStorage, and Drive if sync is on); share links are
+  not offered for SIP destinations. `public/privacy.html` says so.
+- **Abuse of user dials:** one SIP dial server-wide per interval (silent delay, as
+  bypass), and after N refused logins to one server in an hour, dials to it with a
+  password are refused. The address policy applies to the first hop, every
+  in-dialog hop and every RTP destination.
+- **A web caller to a SIP board** gets bytes, like bypass, with the server
+  modem's progress as status lines. Hearing the real call is the fast follow.
 
-## 2. Decisions taken
+## 2. What exists
 
-- **No audio bridge.** Relaying RTP between an inbound caller and a phone-line
-  board (so the two real modems train end to end, with no modem on our side)
-  would need callers to dial a particular number per destination, with a dial
-  plan that sends those digits to us. Not offered.
-- **Inbound callers dial one address** — `modem@<our host>`, e.g. an SPA dial plan
-  `(*xx|<:modem@bbsdial>S0)` with our domain or IP, or the equivalent SIP URI
-  from a provider account. Our modem always answers; the caller chooses a board
-  from our menu.
-- **A board reached by SIP is a destination type**, alongside a board reached by
-  telnet. Web users and inbound SIP callers reach it the same way.
-- **One server-side modem per SIP leg, never a browser modem in tandem.** A web
-  user calling a phone-line board does NOT run browser modem → server modem →
-  server modem → board. The web link carries data (as bypass and high-traffic
-  mode already do) and the real call's audio is copied to the browser for
-  listening only.
-- **An inbound SIP caller reaching a SIP board is double termination**, and that
-  is unavoidable: their modem trains with our answering modem (to see the menu),
-  our calling modem trains with the board, and we relay bytes.
+- `lib/sip/` — `SipStack.js` (UDP+TCP, many dialogs, answering and calling,
+  digest on 401/407, CANCEL, BYE, route set), `digest.js`, `Rtp.js` (port range,
+  symmetric latch, reorder window, losses as silence), `G711.js`, `sdp.js`,
+  `ModemLeg.js` (a ModemDSP on an RTP leg, clocked by the far end's packets; this
+  host's clock until the first one arrives), `inbound.js` (answer, menu,
+  VirtualSocket), `menu.js` (pure; ≤40 columns), `outbound.js` (SipBoard),
+  `host.js`, `index.js` (the service, limits, config).
+- `server.js` hooks: start at boot when `sipEnabled`; a `sipCaller` session;
+  `sip:` dials on a `link:'data'` byte link; `openSip()`; no telnet on a SIP board.
+- `public/main.js`: the manual field and `ATDT` take a dial string; it dials on a
+  byte link with no lookup; shown and remembered redacted.
+- `tools/sip/dial.js` — one call to a real provider from the owner's machine
+  (password prompted, never an argument); `--trace` prints the SIP exchange.
+- `tools/sip/answer.js` and `tools/sip/lib/` are unchanged (the bench tool).
 
-## 3. Architecture
+## 3. Configuration (config/site.json; absent means off)
 
-### 3.1 Call shapes
+`sipEnabled` (false), `sipBind` ("0.0.0.0:5060"), `sipPublicHost` ("" = per
+caller from this host's interfaces; set it behind NAT), `sipRtpPorts`
+("10000-10199"), `sipAnswerCalls` (true), `sipMaxCalls` (5),
+`sipMaxCallsPerSource` (1), `sipUserDials` (false), `sipMaxOutboundCalls` (5),
+`sipDialMinIntervalSeconds` (10), `sipAuthFailuresPerHour` (5). Documented in
+config/site.json.example.
 
-| Caller | Board | Server modems | Audio to the caller |
-|---|---|---|---|
-| Web user | telnet | 1 answering (today), or none (bypass / high-traffic) | browser's own modem pair, as today |
-| Web user | SIP / phone line | 1 calling | the real call's audio, copied to the browser, listen only |
-| Inbound SIP | telnet | 1 answering | their own modem's speaker |
-| Inbound SIP | SIP / phone line | 1 answering + 1 calling | their own modem's speaker (they hear our handshake, not the board's) |
-
-### 3.2 One relay, two destination types
-
-The server's session code gains a destination abstraction with two
-implementations, shared by web calls and inbound SIP calls:
-
-- **TelnetDestination** — today's path: `lib/telnet.js`, the board dialled when
-  the link comes up, `escapeIAC()` on payload only.
-- **SipDestination** — a calling ModemDSP on an outbound SIP leg; `connected` is
-  the far modem's CONNECT; bytes in and out as a socket's would be.
-
-Each has the same contract: open, write, data, backpressure (pause/resume),
-close, and a failure reason. The caller side is likewise one of: a browser modem
-(audio over the WebSocket), a browser in bypass/high-traffic (bytes), or an
-inbound SIP leg (our answering modem).
-
-### 3.3 Flow control between two modem links
-
-A 2400 bit/s caller relayed to a 14 400 board (or the reverse) needs
-backpressure both ways. Apply the `modemFlow()` rule at each modem: depth
-MEASURED in `txPending`, pause the source at ten seconds of carrier, resume at
-five. Never a rate cap (see the backpressure watch-out in PROTOCOLS.md §9).
-
-### 3.4 Audio to a web user on a SIP board
-
-- **The stream:** the RTP payload is already G.711; forward the octets unchanged
-  (8 KB/s per direction) and decode in the browser, rather than 16-bit PCM.
-- **Two streams on one WebSocket.** Bypass frames are not self-describing (the
-  mode disambiguates), so payload and audio need a one-byte type tag (or
-  similar). A flag in the dial message keeps old cached pages working.
-- **Into the existing bus, listen only:** our calling modem's transmit and the
-  board's audio are the bus's two panned directions, so the scope, spectrum and
-  speaker work unchanged; late audio is dropped as the bus already does and never
-  touches the data path.
-- **Stop at CONNECT** by default, as a real modem's `ATM1` speaker does —
-  almost no bandwidth for the rest of the call.
-- **Call progress is real:** the provider's ringback or busy arrives as early
-  media (183). The browser may still play its local dial tone and DTMF first,
-  then hand over once the call is ringing.
-- **Status line:** the server modem's `describe()` signal names, sent to the
-  browser as messages; the labels already exist.
-
-### 3.5 The inbound caller's menu
-
-- Plain ASCII to start: the caller's terminal is unknown (SyncTERM, Telix, a C64
-  program). Terse pages — a 300 bit/s caller sees about 30 characters a second.
-  PETSCII/ATASCII callers are a later question.
-- Paginated listed boards (both destination types), pick by number; optionally a
-  typed `host:port` under the same rules as the web's manual destination
-  (address policy, `blockedPorts`, listed-only if the operator requires it).
-- Then the relay; hang-up or the board closing ends the call with the modem's
-  normal cleardown.
-
-### 3.6 Placing calls (UAC)
-
-New in the SIP layer: INVITE out, provisional and final responses, early media,
-CANCEL, BYE, re-INVITE handling, **digest authentication (401/407)**, and
-**REGISTER as a client** (to a trunk provider, and optionally to a sip2sip-style
-account so that callers can reach us through it).
-
-### 3.7 Internet paths
-
-- **A jitter buffer** in front of the modem: playout depth, losses as silence,
-  drift handled while keeping the modem clocked by the network (the external
-  clock stays; the buffer only absorbs arrival variation).
-- **Realistic speeds:** over consumer VoIP, V.22bis and V.32bis are the practical
-  ceiling for most callers; V.34 is hit or miss. V.90 needs an unbroken G.711
-  digital path (no transcoding) and a digital modem at one end — only inbound
-  callers to our own modem can get it, and only on clean paths.
-- **A phone-line board through a trunk** is the hardest line this modem will have
-  met: provider transcoding, comfort noise, jitter, and real line echo (the echo
-  canceller finally matters). The trunk must be G.711 only, with VAD/comfort
-  noise and T.38 off.
-
-### 3.8 Answering callers that send no V.8
-
-Pre-1996 modems, or modems forced to V.32/V.32bis/V.23 with automode off, send
-no CM. Handshake's V.25 probe chain tries only V.22bis, V.21 and Bell 103, so
-those callers fail today (HANDOFF.md item 3). For public dial-in this becomes
-required: a real automode answerer listens for every caller's signal at once
-(V.32's AA at 1800 Hz, V.22bis's USB1, V.21's and Bell 103's marks, V.23's
-390 Hz back channel).
-
-## 4. Security, fraud and privacy
-
-- **A public SIP port attracts scanners** (SIPVicious and similar). Answer only
-  the configured user; rate-limit INVITEs per source; cap concurrent SIP calls;
-  every inbound call costs a full server-side modem.
-- **CPU:** an inbound SIP caller reaching a SIP board costs two server modems.
-  These calls cannot be offloaded to the browser as high-traffic mode does; they
-  need their own concurrency cap.
-- **Toll fraud on a paid trunk is the main risk.** Mandatory:
-  - destinations only from the configured whitelist — never a typed number on the
-    paid trunk;
-  - per-number and global rate limits, maximum call length, a daily spend cap;
-  - visibility on the sysop page;
-  - **inbound SIP callers are effectively anonymous**, unlike web users behind the
-    site: per-source limits (SIP source address and From), and optionally a PIN
-    or allowlist before the menu offers paid-trunk boards. A policy choice for the
-    operator; the code supplies the hooks.
-- **Credentials:** trunk credentials live in server config only and never reach a
-  browser. User-entered SIP credentials (e.g. a visitor's own sip2sip account)
-  transit the server: TLS required, never stored, and **`public/privacy.html`
-  changes before that code ships** (HANDOFF.md watch-out). Logs must not record
-  them.
-- **Provider terms and regulation:** check the trunk provider's terms on modem and
-  data calls, and whether offering outbound phone calls has regulatory
-  implications where the service operates.
-
-## 5. Configuration (proposed, not final)
-
-All under the strict loader (`lib/configload.js`): unknown keys fatal, absent
-means off, so existing deployments upgrade without edits.
-
-- `sipEnabled` (bool), `sipBind` (address:port), `sipPublicHost`, `sipRtpPorts`
-  (range), `sipUser` (the user inbound callers dial, default `modem`).
-- `sipMaxCalls`, `sipMaxRelayCalls` (two-modem calls), per-source INVITE limits.
-- `sipTrunks`: name → registrar/proxy, username, password (secret; the file's
-  permissions matter), codec forced to G.711, caller ID.
-- SIP boards in the directory: a destination type for `config/curated.txt` (or a
-  sibling file) naming a trunk and a number, or a SIP URI; included in the
-  directory for both web and inbound callers.
-- `sipUserAddresses`: whether users may enter SIP addresses (and credentials),
-  with an address/port policy mirroring the telnet one.
-- Fraud limits: per-number and global calls per hour, maximum minutes per call,
-  daily minutes cap.
-
-## 6. Plan
-
-Order chosen so each phase is useful on its own and the riskiest (paid trunk)
-comes last.
+## 4. Next, in order
 
 | # | Phase | Size (sessions) |
 |---|---|---|
-| 0 | Prerequisite hygiene: the `npm test` runner and the `tools/tests` consolidation (HANDOFF.md items 1–2), since all of this adds harnesses | separate |
-| 1 | **Inbound, LAN:** move the SIP answer path into the server (config, limits, logs, sysop, dial counts), the destination abstraction with TelnetDestination, the ASCII menu. Test with the owner's SPA on the LAN | 3–4 |
-| 2 | **Jitter buffer** and a remote test (the SPA over the internet; a sip2sip account calling in) | 1–2, plus tuning |
-| 3 | **The no-V.8 answerer** (§3.8) | 1–3 |
-| 4 | **Public-port hardening** (scanner limits, CPU caps) | ~1 |
-| 5 | **UAC:** INVITE out, digest auth, REGISTER client | 2–3 |
-| 6 | **SipDestination:** the calling modem as a destination, two-sided flow control, audio to web users (§3.4), inbound-SIP-to-SIP-board relay | 2–3 |
-| 7 | **SIP addresses entered by users** (whitelist policy; credentials only after privacy.html changes) | ~1 |
-| 8 | **The paid trunk** with every fraud control in §4, then real phone-line boards | 1–2, plus real-line tuning |
+| 1 | **Outbound V.90 to Netstalgia — tabled by the owner.** Works against libv90modem locally (`lv-v90`, `tools/libv90/sipboard.js`); live, nsdiald's JM has offered no PCM on every call since the fix (its choice: our CM checked identical, and libv90modem answers that CM with PCM). Revisit with the operator. `dial.js --proto V90` forces it | later |
+| 2 | **Jitter buffer — built** (`lib/sip/JitterBuffer.js`, `sipJitterBufferMs`, default 60): nsdiald's shape as the upstream libv90modem's notes describe it (github.com/v9x-labs/libv90modem): fixed depth, no concealment, timing never moved, one tick for both directions slaved to the far clock (PI, ±500 ppm). `lv-v90` §6: over 40 ms + 40 ms jitter, 0.5 % loss and clocks 100 ppm apart, V.90 connects buffered and never unbuffered. Still to try live (an ATA over the internet). Next from the same notes: telling the modem where fill was played (their `v90m_line_gap`), and the calling V.90 echo search on a long round trip | done; live test |
+| 3 | **The no-V.8 answerer — built**: during the CM wait the answerer listens for AA and for bare V.21, Bell 103 and V.23 marks (`AutomodeListen`, role 'answer'); V.22/V.22bis callers, which are silent, still meet the probe chain | done |
+| 4 | **Audio to a web caller on a SIP board**: G.711 forwarded, one-byte frame tag, into the existing bus, stop at CONNECT by default | 1–2 |
+| 5 | **REGISTER client**, then SynthLink registered to a sip2sip-style account so callers can reach it by that address | ~1 |
+| 6 | **The dial-string helper** linked from the bbs panel; `sip:` boards in curated.txt | ~1 |
+| 6b | **Built** (`ModemLeg.callOffer`, the page's `AT+MS` parser, `AutomodeListen`). **The caller's chosen modulation on dial-out**, as a modem given `AT+MS=<carrier>,<automode>,<min>,<max>`. The menu's choice is the modem's highest: with V.8 (automode 1) it offers that and every modulation below it, and V.8 settles on the best both ends have (V.90 is a consumer 56k modem; V.34, a 33.6k one). V.8 and V.42 follow the site's `webSkip*` lists, as a web call's do (V.42 now on for V.32 and V.32bis by default); Bell 103 never has V.8. Typed `AT+MS` overrides them for the calls that follow: `AT+MS=V21,0` is V.21 alone without V.8, `AT+MS=V34,1,9600,33600` nothing below 9600, `<max>` caps V.34; automode 0 is an ERROR for V.34 and V.90. A far end without V.8 sends plain ANS: our caller tells it from ANSam by ANSam's 15 Hz modulation, sends no CM, and listens for what follows (AC: V.32bis, USB1: V.22bis, the V.21 or V.23 mark), as a real modem's automode does. "Telnet, max speed" offers everything. `dial.js --menu P[@max] [--min bps] [--v8 off] [--ec off]` is the test form | done |
+| 7 | **The paid trunk**: whitelist only, per-number/global rate limits, call length and daily spend caps, sysop visibility; then real phone-line boards | 1–2 |
 
-Rough totals: an inbound minimum (phase 1, V.8 callers, ASCII menu) in about 4–6
-sessions; robust inbound over the internet 7–10; outbound 5–8 on top, toward the
-low end because phases 1–2 build the shared relay and jitter buffer.
+## 4b. Testing a LAN ATA as if it were far away
 
-## 7. Testing
+`"sipSimulateInternet": "delay=60 jitter=40 loss=0.5"` in config/site.json puts a
+simulated internet in every SIP call's RTP (lib/sip/netsim.js): each packet late
+by `delay` plus a jitter of up to `jitter` ms that wanders from packet to packet,
+packets kept in order (a late one holds back those behind it), and `loss` %
+dropped. `reorder=1` gives each packet its own jitter instead, which with 20 ms
+packets reorders about a third of them: real routes rarely do. Through the
+SPA2102 that stream broke V.34 and V.90 calls while our receive side saw no gap
+and no late packet, which points at the ATA's buffer (run 2026-12-02_17-00-10;
+plans/internet-split.txt is the run that tells them apart). `dir=rx` or `dir=tx` simulates one direction
+(rx: toward us). The ATA's own jitter buffer, both modems and the two independent
+clocks stay real. Not modelled: NAT, route changes. Logged at startup and on
+every call. `tools/tests/bm-wan.js` does the same between our SIP modem and
+BinModem (V.34, V.32bis, V.22bis) or libv90modem (V.90).
 
-- **`sip-loop-check` extended:** today it plays an ATA and its modem against
-  `answer.js` on localhost. It grows a mode against the server's own SIP path, a
-  menu walk, and a UAC side (our server calling a local stub SIP "board" that
-  answers with a SynthLink modem).
-- **Two-modem relays** without hardware: a stub caller modem → server → stub board
-  modem, at mismatched rates, asserting byte-exact delivery and that backpressure
-  holds both directions.
-- **Jitter buffer** on a harness-owned clock with recorded packet traces (as
-  `rxjittertest` does), not real time.
-- **Fraud limits** asserted as behaviour (calls refused at the limit), on a fake
-  clock.
-- **Real hardware:** the owner's SPA and Conexant calling in (LAN, then over the
-  internet via `runtests.ps1` plans); then outbound to a known phone-line BBS
-  through the trunk, with captures.
+Against the real modem, unattended: `tools/sip/test-internet.ps1 -Port COM10` runs
+`tools/sip/plans/internet.txt` through runtests.ps1. answer.js takes the same
+buffer and simulator (`--jitter 60 --sim delay=60,jitter=40,loss=0.5`), and the plan
+climbs a ladder per protocol (auto, V34, V32bis, V22bis): plain, buffer only,
+delay 30 and 60, jitter 20 and 40, jitter 40 behind a 100 ms buffer, then loss, so a
+failure names the step that broke it. summary.txt gives each call's rate, how it
+ended and the buffer's figures; the zip carries rx.wav, tx.wav and call.log.
+`tools/sip/test-limits.ps1 -Port COM10 -Ata "<the ATA's settings>"` finds the
+limits instead: per protocol, each impairment rises step by step to the first that
+fails twice, then six typical lines are played; outcomes.csv and summary.txt.
+`-Compare <run folder>,<run folder>` sets runs with different ATA settings or
+`-Buffer` side by side. `burst=N` loses packets N at a time.
 
-## 8. Open questions
+## 5. Known limits of what is built
 
-- Can inbound SIP callers reach paid-trunk boards at all, and if so behind what
-  gate (PIN, allowlist, per-source limits only)?
-- Should the menu accept typed `host:port` destinations, or listed boards only?
-- Which SIP provider and trunk, and their codec/T.38/VAD settings?
-- Should SynthLink register to a sip2sip-style account so callers can reach it by
-  that account's address, in addition to direct IP/domain?
-- How much of the far call's audio should web users hear by default (to CONNECT,
-  or optionally the whole call)?
+- The jitter buffer adds its depth (60 ms) to every SIP call's one-way delay; on
+  a LAN `sipJitterBufferMs: 0` restores arrival-clocked play, the bench's best.
+  Its far-clock reading starts with a transient of a couple of hundred ppm on
+  short loopback calls; it settles within about a minute and never slips.
+- A board's modem cannot be paused: a fast board feeding a slow inbound caller
+  through a SIP board queues in the caller's modem (a real pair would use V.42's
+  flow control). Telnet boards are paused as before.
+- Two network-clocked modems facing each other with no real clock between them
+  free-run; any real gateway or ATA supplies the clock. Test peers run
+  `ModemLeg(…, { clock: 'host' })` for that reason.
+- TLS (`sips:`), IPv6, and SIP over a provider's SRV for TCP-only proxies are not
+  done; DNS SRV for `_sip._udp`/`_sip._tcp` is.
+
+## 6. Open questions
+
+- Can inbound SIP callers reach paid-trunk boards at all, and behind what gate?
+- Which trunk, and its codec/T.38/VAD settings?
+- How much of the far call's audio should web users hear by default?

@@ -1,0 +1,13 @@
+# m19: reruns of the m17-check rows fixed after run 2026-12-03_09-24-35:
+#   powershell -ExecutionPolicy Bypass -File tools\sip\runtests.ps1 -Port COM10 -Plan tools\sip\plans\m19-rerun.txt
+# About 12 calls, 20 minutes. Send the zip it names at the end.
+#
+# V.23 callers with automode 0 (rows 5, 6, 14): silent through our answer tone, then
+# heard by the listener or the V.23 probe.
+--proto auto              | AT&F;ATX0;AT+MS=V23C,0  | 2  | 3
+--proto V23               | AT&F;ATX0;AT+MS=V23C,0  | 2  | 2
+# V.34 at 250 ms extra delay (row 27): J waited for 2.8 s plus two round trips.
+--proto V34 --jitter 60 --sim delay=250,jitter=10 | AT&F;ATX0 | 16 | 3
+# Controls: a V.8 caller still gets V.8; V.32bis with automode 0 still connects.
+--proto auto              | AT&F;ATX0               | 16 | 1
+--proto auto              | AT&F;ATX0;AT+MS=V32B,0  | 8  | 1

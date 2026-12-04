@@ -84,6 +84,8 @@ const HEARD = 64;                    // §5.4.2's "for 64 symbol periods"
 const AA_HEARD = 192;
 const MIN_AC = 128;                  // §5.4.2's "greater than or equal to 128"
 const ANSWER_TONE_S = 1.0;           // §5.4.1's "at least 1 s"
+const ANSWER_GAP = 160;              // 20 ms: ANSam's phase reversals (V.25 §2.2) dip it
+const TONE_GONE = 8;                 // symbols without AC's lines that end it
 const REFRACTORY = 16;               // symbols after a reversal before another
 const DROP = 4;                      // §5.4.2's amplitude drop: below peak / DROP
 const DROP_HOLD = 8;                 // ... for this many symbols
@@ -201,8 +203,8 @@ class CallPreface extends Preface {
     this.answer = new ToneWatch(2100);
     this.state = 'listen';        // listen → AA → CC → wait → done
     this.wantsTx = false;
-    this._answerHeld = 0;
-    this._toneHeld = 0;
+    this._answerHeld = 0; this._answerGap = 0;
+    this._toneHeld = 0; this._toneGone = 0;
     this._tonesHeard = false;     // 600/3000 held for HEARD symbols, latched
     this._r1 = null;              // the first reversal's line instant
     this._ccAt = null;            // CC's first symbol
@@ -224,7 +226,8 @@ class CallPreface extends Preface {
 
     switch (this.state) {
       case 'listen': {
-        this._answerHeld = this._stands(this.answer, TONE_STAND) ? this._answerHeld + 1 : 0;
+        if (this._stands(this.answer, TONE_STAND)) { this._answerHeld++; this._answerGap = 0; }
+        else if (++this._answerGap > ANSWER_GAP) this._answerHeld = 0;
         // §5.4.1, or note 1: the tones alone, where the answer tone was truncated.
         if (this._answerHeld >= ANSWER_TONE_S * SR || this._toneHeld >= HEARD * this.sps) {
           this.state = 'AA'; this.wantsTx = true;
@@ -265,8 +268,12 @@ class CallPreface extends Preface {
       case 'wait':
         // The answer modem goes on alternating until it hears us stop, is silent
         // for 16 T, then sends S — and S is the first signal of the exchange with
-        // a line at 1800 alongside 600 and 3000.
-        if (this._stands(this.carrier)) { this.state = 'done'; this.huntArmed = true; this._note('S — hunting'); }
+        // a line at 1800 alongside 600 and 3000. A Conexant after V.8 sends no S and
+        // goes from AC into TRN, so AC's lines ending arms the hunt too.
+        this._toneGone = this._toneHeld ? 0 : this._toneGone + 1;
+        if (this._stands(this.carrier) || this._toneGone >= TONE_GONE * this.sps) {
+          this.state = 'done'; this.huntArmed = true; this._note(this._toneGone ? 'AC ended — hunting' : 'S — hunting');
+        }
         break;
       default:
     }
@@ -379,7 +386,7 @@ class RetrainWatch {
     this.sps = sps;
     this.level = 0;
     this.low = new ToneWatch(600); this.high = new ToneWatch(3000); this.carrier = new ToneWatch(1800);
-    this.held = 0;
+    this.held = 0; this.ended = 0;
   }
 
   /** One received sample; true once the cue has been held for RETRAIN_HELD symbols. */
@@ -390,6 +397,7 @@ class RetrainWatch {
     const cue = this.level > FLOOR && (this.role === 'originate'
       ? side > SIDE_STAND * this.level && mid < RETRAIN_CLEAR * side
       : mid > TONE_STAND * this.level && Math.max(this.low.amp, this.high.amp) < RETRAIN_CLEAR * mid);
+    this.ended = cue ? 0 : this.held;     // a run of the cue that just ended, samples
     this.held = cue ? this.held + 1 : 0;
     return this.held > RETRAIN_HELD * this.sps;
   }

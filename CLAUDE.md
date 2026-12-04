@@ -145,6 +145,14 @@ lib/netguard.js           what may be dialled: address policy (a constant; only
 lib/configload.js         strict validation of both config files — any fault is FATAL
 lib/bbslist.js            directory; guide tier APPEND-ONLY; config/blacklist.txt filters
 lib/altfonts.js           config/altfonts.txt: each board's default font id, at carrier
+lib/sip/                  SIP in the product, OFF unless sipEnabled: SipStack (UDP+TCP,
+                          answer + call, digest), Rtp (symmetric), ModemLeg (a modem on an
+                          RTP leg, network-clocked), inbound.js (menu, then a VirtualSocket
+                          into wss's own connection handler), outbound.js (SipBoard: a
+                          board shaped like the telnet socket), JitterBuffer (fixed
+                          depth, far-clock-slaved tick, no slips). SIP.md
+public/sipdial.js         SIP dial strings for page AND server: parse/format/redact. The
+                          password never reaches a log, a pref or a share link
 lib/sysop.js, sysop.html  read-only /sysop page; OFF unless configured; 404 when off;
                           in lib/ because everything in public/ is world-readable
 lib/log.js                access/telnetFail/summary logs. NEVER console.log in server.js
@@ -172,11 +180,14 @@ vendor/src/ec/            V.42/V.42bis/V.44, ported from BinModem's crates/ec (e
 tools/tests/              every harness; each states its purpose in its header
 tools/bridge/             DEVELOPMENT ONLY: bmpeer (Rust shim over BinModem, pinned by
                           commit in Cargo.toml), peer.js, call.js, bmbm.js, v90net.js
+tools/libv90/             DEVELOPMENT ONLY: libv90modem (Netstalgia's digital modem) as a
+                          test peer: build.sh, lvpeer.c, sipboard.js (it behind SIP)
 tools/sip/                DEVELOPMENT ONLY: answer.js answers a REAL modem over SIP
                           (synthmodem's SIP layer in lib/), clocked by the gateway;
                           captures under tools/sip/captures/; replay.js replays one
                           exactly; runtests.ps1 / test-all.ps1 run plans on the owner's
-                          PC (PROTOCOLS.md §0.1)
+                          PC (PROTOCOLS.md §0.1). dial.js: ONE call to a real SIP provider
+                          through lib/sip (password prompted, never an argument)
 tools/                    build and asset tooling (below)
 ```
 
@@ -224,6 +235,9 @@ headers cannot warn you about.
   `v8-skip-check` run each call in a fresh process, because by the second call in
   one process V8 has optimised the receiver — exactly the condition failures do not
   happen under. A Phase 2 harness that does not do this says PASS.
+  `v8-skip-check`'s `late` cases mute the caller (V.25's silent V.23 caller) past
+  our answer tone; `v32bistest`'s "without S" cases blank the answerer's S and S̄
+  (a Conexant after V.8), each with a control that must fail.
   `v34-phase2-recovery` (`RUNS= SECS= [PROTO=V90]`) needs `npm run build` first.
 - **`block-budget-check`**: no block may take longer than a block (20 ms), best of
   three, each end. `BLOCK_TRACE=1 BLOCK_BUDGET_CHILD=<proto>` names the slow methods.
@@ -282,7 +296,9 @@ headers cannot warn you about.
 - **Committed vectors** (`tools/tests/vectors/`): `v34-encoder-vector-check`,
   `v90-encoder-vector-check` (BinModem's encoders, no Rust), `ec-check` (BinModem's
   V.42 unit tests plus real V.42bis streams and XIDs), `fsk-timing-check` (a
-  recorded timing fault: a real-time harness meets it by chance, a vector every run).
+  recorded timing fault: a real-time harness meets it by chance, a vector every run;
+  also a real Conexant V.23 call through an ATA, `v23-conexant-forward.ulaw`, with
+  spandsp's old framer as the control that must garble it).
   Regenerate a BinModem vector only when the pinned rev moves, with
   `tools/bridge/examples/*.rs`, and read the diff: existing cases must come back
   byte-identical.
@@ -352,6 +368,51 @@ headers cannot warn you about.
   process, descending, because per-rate state leaking between calls only shows in
   that order.
 
+**SIP in the product (`sip-server-check`)**
+- Real SIP/RTP on loopback through the real server.js (`ws` stubbed). Its test
+  peers run `ModemLeg(…, { clock: 'host' })`: two network-clocked modems facing
+  each other have no clock between them and FREE-RUN (V.90 "connects" in 0.7 s),
+  which is not a call. A peer stands in for an ATA, and an ATA has a clock.
+- A test SIP board must refuse a wrong digest itself (403), as a provider does;
+  one that answers anyway passes a broken login.
+- It counts only log lines this run wrote: the files are the operator's.
+- `tools/sip/dial.js` is the live-provider check; this container cannot reach the
+  internet with raw UDP/TCP, so it runs on the owner's machine. It keeps a capture
+  like answer.js's; `replay.js --role originate` (read from its call.log) runs our
+  calling modem through it again, starting with the samples it sent on its own
+  clock before the far end's first packet.
+
+**The SIP jitter buffer (`lib/sip/JitterBuffer.js`)**
+- It never resamples: its PI loop moves only how OFTEN a block is pulled, so the
+  modem always hears the far end's exact samples and its receive and transmit
+  stay one for one. A change that conceals, stretches or adapts the depth is a slip
+  by another name, which is what V.34 and V.90 cannot take.
+- Tune it on the harness clock (`sip-server-check` §1b, `lv-v90` §6), never on a
+  short loopback call: its far-clock reading needs about a minute.
+
+**`bm-wan` — an internet between our SIP modem and a far modem**
+- The far end sits behind an "ATA" (its own clock, G.711, a playout buffer, an
+  optional hybrid); packets get delay, jitter and loss each way; ours is
+  `ModemLeg` with its buffer; bulk data (`bmpeer --bulk`, `lvpeer -b`: xorshift32,
+  incompressible) checked byte for byte. V.90's far end is libv90modem: bmpeer's
+  V.90 has no V.8, and `ModemLeg` always runs it, as a real modem does.
+- `ONLY=`, `KB=`, `LINE='{"delayMs":..}'`. Run scenarios one at a time while a
+  failure is being read: one process, real time, CPU-bound.
+
+**libv90modem (`lv-v90`, `tools/libv90/`) — DEVELOPMENT ONLY**
+- The digital modem Netstalgia's nsdiald runs, as a test peer: `sh
+  tools/libv90/build.sh` fetches it pinned by commit and builds `lvpeer` (G.711
+  codewords on stdin/stdout, 20 ms lockstep, V.42 on). Without it `lv-v90` SKIPs;
+  the skip is not a pass. GPL-2.0-or-later, a subprocess, never linked.
+- `lv-v90` runs `ModemLeg` (our calling modem, as outbound SIP runs it) against it,
+  with and without a 376 ms round trip; its negative control forces our old 3429
+  upstream request and must fail. §7's control (unbuffered at 200 ms of jitter)
+  asserts dropped audio, not a failed call: past Rtp's window the modem sometimes
+  rides it out. `tools/libv90/sipboard.js` puts the same peer behind SIP for
+  `dial.js` and the page.
+- The peer's V.42 starts at CONNECT: started at the call's beginning, T400 runs out
+  during the handshake and it falls back to no error control.
+
 **The real-modem tool (`tools/sip/`)**
 - `sip-loop-check` proves it without hardware: G.711 exact to the codeword, then
   whole calls over real SIP/RTP on localhost (`auto`, `P:nov8` args). A result from a
@@ -370,7 +431,11 @@ headers cannot warn you about.
   with `/stats`, `/flood [kB]` and `/bye`; `--telnet host:port` bridges a BBS.
 - `tools/sip/plans/`: `all-protocols.txt` (every protocol with V.8, without, and the
   automode-0 probe calls), `extensive.txt` (d-modem beside SynthLink at four levels),
-  `m60`–`m64-check.txt` (the V.34 experiments), `v32-v23-recheck.txt`.
+  `m60`–`m64-check.txt` (the V.34 experiments), `v32-v23-recheck.txt`, `m17-check.txt`
+  (the answerer's automode, V.32 interworking, delay and V.90 loss steps).
+  `test-outbound.ps1` is the other direction: `dial.js` in script mode (`--say`,
+  `--expect`, `--min-bytes`, `--hold`) calls the ATA straight, the Conexant answers
+  and echoes; and Netstalgia.
   `rtptap2wav.js` turns a synthmodem RtpBridge tap (d-modem, slmodemd) into a capture.
 
 ## Tooling outside tools/tests/

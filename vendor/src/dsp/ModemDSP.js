@@ -56,6 +56,8 @@ class ModemDSP extends EventEmitter {
     this._line = ncfg.twoWire && ncfg.twoWire.enabled ? new TwoWireLine(ncfg.twoWire) : null;
     this._connected   = false;
     this._silentPkts  = 0;
+    this._cdOff       = 0;
+    this._lost        = false;
     this._txTimer     = null;
     this._started     = false;
     this._rxBuf       = [];   // overflow buffer for received audio
@@ -223,6 +225,19 @@ class ModemDSP extends EventEmitter {
 
     if (this._line) { const heard = this._line.received(samples); if (heard.length) this._handshake.receiveAudio(heard); }
     else this._handshake.receiveAudio(samples);
+    this._watchCarrier(samples.length);
+  }
+
+  /** Lost carrier: the protocol's circuit 109 off for carrierLossMs in data mode, or a call it gave up. */
+  _watchCarrier(n) {
+    const p = this._connected && !this._lost ? this._handshake._protocol : null;
+    if (!p || p.carrierOn === undefined) return;
+    this._cdOff = p.carrierOn ? 0 : this._cdOff + n;
+    const why = p.lost || (this._cdOff >= ncfg.carrierLossMs * SR / 1000 ? 'no carrier' : null);
+    if (!why) return;
+    this._lost = true;
+    log.warn(`lost carrier (${why}) — emitting carrierLost`);
+    this.emit('carrierLost', { why });
   }
 
   // ─── Status ───────────────────────────────────────────────────────────────────

@@ -151,6 +151,33 @@ function trnRotation(index, nextBit) {
   return TRN_TABLE[(b1 << 1) | b2];
 }
 
+/**
+ * TRN's first 256 symbols as a reference when S never came (a Conexant after V.8
+ * goes from AC straight into TRN): two states half a turn apart, in a scrambled
+ * order. Returns A as received, or null. Which of the two is A is unknowable here,
+ * and harmless: everything after TRN is differential.
+ */
+function trnAxis(sIQ) {
+  let p = 0, zr = 0, zi = 0, flips = 0, neg = 0;
+  for (const [i, q] of sIQ) { p += i * i + q * q; zr += i * i - q * q; zi += 2 * i * q; }
+  if (p < 1e-12 || Math.hypot(zr, zi) < 0.8 * p) return null;   // not on one axis
+  const th = Math.atan2(zi, zr) / 2, u = [Math.cos(th), Math.sin(th)];
+  const proj = sIQ.map(([i, q]) => i * u[0] + q * u[1]);
+  let m = 0;
+  for (let j = 0; j < proj.length; j++) {
+    m += Math.abs(proj[j]);
+    if (proj[j] < 0) neg++;
+    if (j && (proj[j] < 0) !== (proj[j - 1] < 0)) flips++;
+  }
+  m /= proj.length;
+  // Both states present, not AC's strict alternation, and no symbol fading out
+  // (AC's tail into silence reads as one axis too).
+  if (neg < 2 || neg > proj.length - 2 || flips >= proj.length - 2) return null;
+  if (proj.some((v) => Math.abs(v) < 0.4 * m)) return null;
+  const sg = proj[0] < 0 ? -1 : 1;
+  return [sg * m * u[0], sg * m * u[1]];
+}
+
 // ── §5.3 — the rate signal's differential encoder (Table 1/V.32) ─────────────
 /**
  * "The differential encoder shall be initialized using the final symbol of the
@@ -447,7 +474,7 @@ module.exports = {
   ROT, A, B, C, D, LETTER,
   Y_OF_ROT, ROT_OF_Y, PHASE_CHANGE, CHANGE_TO_DIBIT,
   S_SYMBOLS, SBAR_SYMBOLS, buildS, buildSbar,
-  TRN_ABS_SYMBOLS, TRN_MIN_SYMBOLS, TRN_MAX_SYMBOLS, TRN_TABLE, trnRotation,
+  TRN_ABS_SYMBOLS, TRN_MIN_SYMBOLS, TRN_MAX_SYMBOLS, TRN_TABLE, trnRotation, trnAxis,
   DiffEncoder, DiffDecoder,
   RATE_BITS, SYNC_POSITIONS, SYNC_RATE, SYNC_E,
   V32_TABLE6, V32BIS_TABLE5, V32_RATE_BITS, V32BIS_RATE_BITS,

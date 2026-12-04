@@ -280,11 +280,11 @@ withConfig(JSON.stringify({ blockedPorts: 'nope' }), (site) => {
 withConfig('{}', (site) => {
   const d = (p) => JSON.stringify(site.webCallDefaults(p));
   eq(d('V22bis'), '{"v8":false,"v42":false}', 'default: V.22bis starts without V.8 and runs without V.42');
-  eq(d('V32bis'), '{"v8":true,"v42":false}', 'default: V.32bis negotiates through V.8, without V.42');
+  eq(d('V32bis'), '{"v8":true,"v42":true}', 'default: V.32bis negotiates through V.8, with V.42');
   eq(d('V34'), '{"v8":true,"v42":true}', 'default: V.34 runs both');
   eq(d('V90'), '{"v8":true,"v42":true}', 'default: V.90 runs both');
   eq(site.tokens().WEBSKIPV8, 'Bell103,V21,V22,V22bis,V23', 'the page is served the V.8 list');
-  eq(site.tokens().WEBSKIPV42, 'Bell103,V21,V22,V22bis,V23,V32,V32bis', 'and the V.42 list');
+  eq(site.tokens().WEBSKIPV42, 'Bell103,V21,V22,V22bis,V23', 'and the V.42 list');
 });
 withConfig(JSON.stringify({ webSkipV8Protocols: ['v22BIS', 'V22bis'], webSkipV42Protocols: [] }), (site) => {
   eq(site.fatal(), null, 'case is free in a protocol list');

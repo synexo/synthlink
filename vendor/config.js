@@ -567,6 +567,10 @@ module.exports = {
       // long pauses between screens.
       silenceHangupPackets: 750,
 
+      // A modem's S10: in data mode, the far end's carrier gone this long ends
+      // the call ("lost carrier"). Read from protocols that expose carrierOn.
+      carrierLossMs: 1400,
+
       // Per-protocol carrier frequencies (Hz). These match ITU-T specs
       // but can be tweaked for gateway quirks.
       // V22bis and V23 entries kept for the TESTING-status classes;

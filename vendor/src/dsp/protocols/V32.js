@@ -115,7 +115,7 @@ const { EventEmitter } = require('events');
 const V32S = require('./V32Startup');
 // §5.4's half-duplex opening — AA/CC, AC/CA and their reversals. Shared with V32bis.js.
 const V32P = require('./V32Preface');
-const { EchoCanceller } = require('../EchoCanceller');
+const { EchoCanceller, FIND_SAMPLES: EC_FIND, SETTLE_SAMPLES: EC_SETTLE } = require('../EchoCanceller');
 const { SymbolEqualizer } = require('../SymbolEqualizer');
 // §2.4.1.2's trellis coding is V.32bis's 9600 exactly: Table 2/V.32 is Table
 // 1/V.32bis, Figure 2/V.32's encoder is Figure 1/V.32bis's, and Figure 3/V.32 is
@@ -225,6 +225,11 @@ const UART_ARM_MARKS = 8;   // idle-mark run required before honouring a start b
 // were 0.015 and 0.006 (−29 and −37), and a far end after 20 dB of loss, at −30,
 // was never heard at all.
 const RX_A = 0.02, RX_HI = 0.0028, RX_LO = 0.00157, RX_HANG = 48;
+// A dropout (a lost RTP packet played as G.711 silence), as V34.js: one constant
+// tiny value DROP_MIN times inside a burst holds it, up to DROP_MAX (longer is a
+// real silence), and the symbols it touches teach no loop and do not count
+// against the line; else each 20 ms hole ended the burst or forced a retrain.
+const DROP_LEVEL = 0.002, DROP_MIN = 12, DROP_MAX = 320;
 // S's onset in the hunt: the baseband magnitude against the level being received,
 // half of it, which is what the absolute 0.04 was at our own level.
 const ONSET_FRAC = 0.5;
@@ -362,11 +367,16 @@ const RETRAIN_MUTE = 16;
 // closest spacing, without a break for UNSAT_HOLD symbols (a second). There the
 // decisions driving the equaliser are as likely wrong as right.
 const UNSAT_AVG = 100;
-// A retrain that has not reached data in this long is begun again. The far end's S
+// A retrain with no new signal from the far end for this long is begun again (timed
+// from its start, a whole one on a 60 ms internet line never finished). The far end's S
 // lost to the noise that caused the retrain leaves nothing to acquire from, and a
 // gate timed out instead offers no rates, which Table 6 reads as a cleardown. One
 // against BinModem takes 2.4 s; this is under GATE_TIMEOUT so it comes first.
 const RETRAIN_PATIENCE = 5.0;
+const RETRAIN_HOLD = 15.0;      // s: 109 stays ON through a retrain (§5.5.2 note) for this long at most
+// The answer modem's R1 unanswered this long (no S from the call modem) starts a
+// retrain: a far end whose TRN lost a packet can await R1 for good.
+const R1_PATIENCE = 6.0;
 // Rate-signal groups in a row that are no sequence: R1's transmission is over.
 const R1_ENDED = 8;
 // Start-up symbols of a burst before its error counts: S's 256 and the first of
@@ -460,6 +470,8 @@ class V32 extends EventEmitter {
     // on the first detection — a rate signal repeats, and taking the second
     // repetition of R1 for R3 is exactly what that would do.
     this._rxStage = this.role === 'originate' ? 'r1' : 'r2';
+    this._dropVal = NaN; this._dropRun = 0;
+    this.dropouts = 0;
     this._resetRx();
   }
 
@@ -490,6 +502,10 @@ class V32 extends EventEmitter {
   get roundTrip() { return this.role === 'originate' ? this._pre.nt : this._pre.mt; }
 
   get carrierDetected() { return this.rxOn || this.acq; }
+  /** Circuit 109 in data mode (acq latches), for the lost-carrier hangup. */
+  get carrierOn() {
+    return this.rxOn || (this._retrainSince != null && this._clockRx - this._retrainSince < RETRAIN_HOLD * SR);
+  }
   get bps() { return this._dataRate; }
 
   /**
@@ -589,6 +605,11 @@ class V32 extends EventEmitter {
     // modem's second one overlaps the call modem's R2, so it is not.
     const first = !this._condTagged;
     this._condTagged = true;
+    if (first) {
+      // The far reflection can be a round trip away (an ATA's hybrid behind RTP).
+      this._ec.setReach(this.roundTrip * SPS);
+      this._ecTrnSymbols = TRN_SYMBOLS;
+    }
     let tag = first ? 1 : 0;
     const push = (p) => this.txSyms.push(tag ? { i: p.i * SU_GAIN, q: p.q * SU_GAIN, cond: tag } : { i: p.i * SU_GAIN, q: p.q * SU_GAIN });
     // §5.4.1: the call modem's S "for a period NT", then the conditioning signal's
@@ -959,7 +980,12 @@ class V32 extends EventEmitter {
     // 1: nothing to hear. 2: the canceller trains. 3: it trains and searches.
     if (tag && e.start == null) e.start = n;
     if (tag >= 2 && e.trnStart == null) e.trnStart = n;
-    if (tag === 3 && e.searchFrom == null) e.searchFrom = n;
+    // The search waits until every lag it reads holds TRN's echo (as V34.js's): sooner,
+    // it hears the echo of the call modem's NT of S, which repeats, and misplaces the far run.
+    if (tag === 3 && e.searchFrom == null) {
+      const room = Math.floor((this._ecTrnSymbols || 0) * SPS) - EC_FIND - EC_SETTLE;
+      e.searchFrom = n + Math.max(0, Math.min(this._ec.maxLag, room));
+    }
     if (!tag && e.start != null) { e.end = n; if (e.trnEnd == null) e.trnEnd = n; }
     else if (tag < 2 && e.trnStart != null && e.trnEnd == null) e.trnEnd = n;
   }
@@ -1001,6 +1027,7 @@ class V32 extends EventEmitter {
   _resetRx() {
     this.rx = []; this.rxI = []; this.rxQ = [];
     this.rxBase = 0;              // flow-local absolute sample index of rx[0]
+    this._drops = [];             // [from, to] in absolute samples (DROP_MIN)
     this.acq = false;
     this.base = 0;                // fractional sample of symbol 0 of the flow
     this.symIdx = 0;
@@ -1058,11 +1085,23 @@ class V32 extends EventEmitter {
     return [ai, aq];
   }
 
+  /** Whether the symbol at `pos` reads a dropout, through its filter or equaliser. */
+  _inDrop(pos) {
+    const d = this._drops;
+    while (d.length && d[0][1] < this.rxBase) d.shift();
+    const w = (SPAN / 2 + EQ_L + 1) * SPS;
+    for (let k = 0; k < d.length; k++) if (d[k][1] >= pos - w && d[k][0] <= pos + w) return true;
+    return false;
+  }
+
   receiveAudio(f32) {
     const e = this._ecSpan;
     for (let i = 0; i < f32.length; i++) {
       const n = this._clockRx++;
       let s = f32[i];
+      if (s === this._dropVal && Math.abs(s) < DROP_LEVEL) this._dropRun++;
+      else { this._dropVal = s; this._dropRun = 1; }
+      const run = this._dropRun;
       if (this._ecOn) {
         if (this._ecState === 'before' && e.trnStart != null && n >= e.trnStart) { this._ec.beginTraining(() => e.searchFrom); this._ecState = 'training'; }
         if (this._ecState === 'training' && e.trnEnd != null && n >= e.trnEnd) { this._ec.endTraining(); this._ecState = 'held'; }
@@ -1086,8 +1125,13 @@ class V32 extends EventEmitter {
         this._beginRetrain('far end');
         continue;
       }
-      this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
-      if (this.rxLevel > RX_HI) { this.rxOn = true; this.rxLow = 0; }
+      const drop = this.rxOn && run >= DROP_MIN;
+      if (drop && run > DROP_MAX) { this.rxLevel = 0; this.rxLow = RX_HANG + 1; }
+      else if (drop) {
+        const at = this.rxBase + this.rx.length, d = this._drops, last = d[d.length - 1];
+        if (run === DROP_MIN || !last) { d.push([at - (run - 1), at]); this.dropouts++; } else last[1] = at;
+      } else this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
+      if (drop) { /* held */ } else if (this.rxLevel > RX_HI) { this.rxOn = true; this.rxLow = 0; }
       else if (this.rxLevel < RX_LO && this.rxOn) { this.rxLow++; }
       if (this.rxOn) {
         // Mixed down once, as it arrives: the matched filter reads each sample for
@@ -1110,6 +1154,10 @@ class V32 extends EventEmitter {
     }
     if (this.rxOn) this._process();
     if (this._retrainAt != null && this._clockRx - this._retrainAt > RETRAIN_PATIENCE * SR) this._beginRetrain('stalled');
+    const su = this._su, inR1 = this.role === 'answer' && su && su.which === 'r1' && su.stage === 'rate' && !this._sawPeerS;
+    if (!inR1) this._r1At = null;
+    else if (this._r1At == null) this._r1At = this._clockRx;
+    else if (this._retrainAt == null && this._clockRx - this._r1At > R1_PATIENCE * SR) this._beginRetrain('no S after R1');
   }
 
   /**
@@ -1140,7 +1188,7 @@ class V32 extends EventEmitter {
       // a signal (as it does when §5.4's opening hands over to the hunt mid-S)
       // fails on its truncated first symbol for ever.
       const edge = Math.ceil(SPAN / 2 * SPS);
-      let sIQ = null, best = 0;
+      let sIQ = null, best = 0, trnA = null;
       // At most HUNT_TRIES candidates a block: each is fifty filtered dozens of
       // symbols, and a line that opens on something not S (the preface's tail, an
       // answer tone's) failed eleven in one block, 268 ms of it. The rest wait for
@@ -1177,16 +1225,18 @@ class V32 extends EventEmitter {
           if (sc > bestScore) { bestScore = sc; best = bo; }
         }
         sIQ = this._confirmS(best, CONFIRM);
+        if (!sIQ) trnA = V32S.trnAxis(Array.from({ length: CONFIRM }, (_, j) => this._sym(best + j * SPS)));
+        if (trnA) break;
         if (!sIQ) this._huntFrom = Math.ceil(onset + 4 * SPS);
       }
       // Each parity averages to one of S's two states as the channel presents it.
       const acc = [[0, 0], [0, 0]], cnt = [0, 0];
-      for (let j = 0; j < CONFIRM; j++) { const p = j & 1; acc[p][0] += sIQ[j][0]; acc[p][1] += sIQ[j][1]; cnt[p]++; }
-      let a = [acc[0][0] / cnt[0], acc[0][1] / cnt[0]];
+      if (!trnA) for (let j = 0; j < CONFIRM; j++) { const p = j & 1; acc[p][0] += sIQ[j][0]; acc[p][1] += sIQ[j][1]; cnt[p]++; }
+      let a = trnA || [acc[0][0] / cnt[0], acc[0][1] / cnt[0]];
       let b = [acc[1][0] / cnt[1], acc[1][1] / cnt[1]];
       // Table 1: A to B is +90°. A negative cross product means the even samples
       // landed on B, so the two are the other way round.
-      if (a[0] * b[1] - a[1] * b[0] < 0) { const t = a; a = b; b = t; }
+      if (!trnA && a[0] * b[1] - a[1] * b[0] < 0) { const t = a; a = b; b = t; }
       // The references are IDEAL: A as received turned by quarter turns, not B as
       // received. On a dispersive line B is not A turned, and an equaliser aimed at
       // both would learn the line rather than undo it.
@@ -1310,7 +1360,7 @@ class V32 extends EventEmitter {
     if (kind && kind === p.runKind && rot !== p.lastRot) p.runLen++;
     else { p.runKind = kind; p.runLen = 1; }
     p.lastRot = rot;
-    if (p.runLen === RUN_CONFIRM && p.runKind === 's') this._sawPeerS = true;
+    if (p.runLen === RUN_CONFIRM && p.runKind === 's') { this._sawPeerS = true; this._retrainProgress(); }
 
     const ib = p.dec.bits(rot);
     if (!ib) return;
@@ -1325,6 +1375,7 @@ class V32 extends EventEmitter {
 
   /** A conforming 16-bit sequence: §5.4's own dispatch, by which one is due. */
   _suSequenceSeen(hit, lastRot) {
+    this._retrainProgress();
     if (hit.kind === 'e') {
       // §5.4: E comes only after the rate exchange it ends: the call modem has
       // heard R3, the answer modem R2, and it names the rate R3 settled on. A
@@ -1397,7 +1448,7 @@ class V32 extends EventEmitter {
   _rxDataSymbol() {
     if (this._rxOpen || ++this._rxDataSyms < E_TO_DATA_SYMBOLS) return;
     this._rxOpen = true;
-    this._retrainAt = null;
+    this._retrainAt = null; this._retrainSince = null;
     if (this._ready) { this.emit('retrained', { bps: this.bps }); return; }
     this._ready = true;
     this.emit('ready', { bps: this.bps, remoteDetected: true });
@@ -1436,9 +1487,13 @@ class V32 extends EventEmitter {
    * modem to AC, each then proceeding "in accordance with § 5.4.x beginning with
    * the third paragraph", which is where V32Preface's two machines start.
    */
+  /** The far end is moving through a retrain: its stall clock starts again. */
+  _retrainProgress() { if (this._retrainAt != null) this._retrainAt = this._clockRx; }
+
   _beginRetrain(why) {
     this.retrains = (this.retrains || 0) + 1;
     this._retrainAt = this._clockRx;
+    if (this._retrainSince == null) this._retrainSince = this._clockRx;
     this.emit('retrain', { why });
     // A byte part-sent is sent again; one already on the wire is the far end's to lose.
     if (this.txFrame && this._txByte != null) this.txByteQ.unshift(this._txByte);
@@ -1457,8 +1512,9 @@ class V32 extends EventEmitter {
     this._rtWatch = null;
     this.rxOn = false; this.rxLow = 0;
     this._resetRx();
-    this._ec.reset();
-    this._ecState = 'before';
+    // The echo path is the same line, so the start-up's taps are held through it: a
+    // retrain's TRN can be shorter than the echo's round trip, and trained, dropped them.
+    this._ecState = this._ec.kept ? 'held' : 'before';
     this._ecSpan = { start: null, trnStart: null, searchFrom: null, trnEnd: null, end: null };
   }
 
@@ -1500,10 +1556,17 @@ class V32 extends EventEmitter {
       } else {
         dI = level(xI); dQ = level(xQ);
       }
-      if (this._unsatisfactory(xI, xQ, this._vit ? TCM_9600.pts : null, dI, dQ)) return;
+      const lost = this._inDrop(pos);
+      if (lost) {
+        // Nothing learnt; the carrier and the clock keep turning at their learnt rates.
+        const c = Math.cos(this._dphi), sn = Math.sin(this._dphi);
+        const gr = this.gr * c - this.gi * sn; this.gi = this.gr * sn + this.gi * c; this.gr = gr;
+        this.base += Math.max(-0.1, Math.min(0.1, this._tDrift));
+        this._tPrev = null;
+      } else if (this._unsatisfactory(xI, xQ, this._vit ? TCM_9600.pts : null, dI, dQ)) return;
       // Track: the channel gain g by LMS against the sliced point D (s ≈ g·D),
       // which follows the far carrier's phase and the line's level; and timing.
-      {
+      else {
         const eI = s[0] - (this.gr * dI - this.gi * dQ), eQ = s[1] - (this.gr * dQ + this.gi * dI);
         const k = TRK_GAIN / (dI * dI + dQ * dQ);
         this.gr += k * (eI * dI + eQ * dQ);
@@ -1577,4 +1640,4 @@ class V32 extends EventEmitter {
 // BASE, dataPoint and dataBits are exported for tools/tests/v32-map-check.js, so
 // that the harness holds Table 1 and Table 3 against the map this class actually
 // transmits rather than against a second copy of it.
-module.exports = { V32, BASE, dataPoint, dataBits };
+module.exports = { V32, BASE, dataPoint, dataBits, QUAD_OF_ROT };

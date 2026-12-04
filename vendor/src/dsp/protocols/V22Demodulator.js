@@ -115,6 +115,8 @@ const RX_AMP_SCALE = 32768;
 
 // Equalizer
 const EQUALIZER_LEN     = 17;
+const ERR_LONG_BAUDS    = 512;   // about 0.85 s
+const S1_CLAMP_BAUDS    = 24;    // 40 ms of S1: random data does this once in 2^48 bauds
 const EQUALIZER_PRE_LEN = 8;
 const EQUALIZER_DELTA   = 0.25;          // spandsp v22bis_rx.c #97
 const LMS_LEAK_RATE     = 0.9999;        // spandsp complex_vector_float.c #199
@@ -373,6 +375,11 @@ class QAMDemodulator extends EventEmitter {
     this._sixteenWayDecisions = false;
     this._negotiatedBitRate   = 1200;
     this._bitRate          = bitRate;
+    this._rtHunt = false;
+    this._rtArmed = false;
+    this._s1Repeats = 0;
+    this._prevZ = { re: 0, im: 0 };
+    this._errLong = 0;
 
     // UART framer state
     this._uartState  = 'IDLE';
@@ -417,6 +424,45 @@ class QAMDemodulator extends EventEmitter {
    */
   get symbolLevel()   { return this._symbolMagLevel; }
 
+  /**
+   * S1 (spandsp lines 555-577): 50+ bauds of 00/11 alternation, at its end, is a
+   * §6.4 retrain; the receiver restarts as from the start-up's S1.
+   */
+  _s1Retrain(rawBits) {
+    if ((this._lastRawBits ^ rawBits) === 0x3) { this._s1Repeats++; return false; }
+    const hit = this._s1Repeats >= 50 && (this._lastRawBits === 0x3 || this._lastRawBits === 0x0);
+    this._s1Repeats = 0;
+    if (!hit) return false;
+    this._patternRepeats = 0;
+    // §6.4 b): 16-way decisions 450 ms after S1 ends, either role (the caller's stage counts 100 more).
+    this._trainingCount = this._callingParty ? msToSymbols(100) : 0;
+    this._training = RX_TRAINING.SCRAMBLED_ONES_AT_1200;
+    this._negotiatedBitRate = 2400;          // a carrier drop's restart may have set 1200
+    this._sixteenWayDecisions = false;
+    this._rtHunt = false;
+    this._errLong = 0;
+    this._equalizerCoefficientReset();
+    this._carrierPhaseRate = this._carrierBaseRate;
+    this._carrierTrackI = this._callingParty ? CARRIER_TRACK_I_CALLER : CARRIER_TRACK_I_ANSWERER;
+    if (this._debugSink) this._debugSink({ type: 'retrain', t: this._totalSamples / SR });
+    this.emit('retrain-s1');
+    return true;
+  }
+
+  /** Mean squared slicer error in data mode; 1 is the squared distance to a decision boundary. */
+  get errLong()       { return this._errLong; }
+
+  /** §6.4: restart the equaliser and decode nothing until the far end's S1. */
+  retrainRx() {
+    this._training = RX_TRAINING.NORMAL_OPERATION;
+    this._carrierTrackI = CARRIER_TRACK_I_NORMAL;
+    this._carrierPhaseRate = this._carrierBaseRate;   // noise may have pulled the loop off frequency
+    this._rtHunt = true;
+    this._sixteenWayDecisions = false;
+    this._patternRepeats = 0;
+    this._equalizerCoefficientReset();
+  }
+
   /** Hard reset. Equivalent of spandsp's v22bis_rx_restart. */
   reset() {
     this._descrambler.reset();
@@ -442,6 +488,11 @@ class QAMDemodulator extends EventEmitter {
     this._constellationState = 0;
     this._sixteenWayDecisions = false;
     this._negotiatedBitRate = 1200;
+    this._rtHunt = false;
+    this._rtArmed = false;
+    this._s1Repeats = 0;
+    this._prevZ = { re: 0, im: 0 };
+    this._errLong = 0;
     this._uartState     = 'IDLE';
     this._uartBits      = [];
     this._uartCount     = 0;
@@ -680,29 +731,24 @@ class QAMDemodulator extends EventEmitter {
 
       case RX_TRAINING.NORMAL_OPERATION: {
         target = V22BIS_CONSTELLATION[nearest];
-        this._trackCarrier(z.re, z.im, target.re, target.im);
-        this._tuneEqualizer(z.re, z.im, target.re, target.im);
-        rawBits = PHASE_STEPS_RX[((nearest >> 2) - (this._constellationState >> 2)) & 3];
-        // S1 retrain pattern detector (spandsp lines 555-577). 50+ bauds of
-        // dibit 00/11 alternation => retrain. We don't currently support
-        // retrain mid-call; just log if seen.
-        if ((this._lastRawBits ^ rawBits) === 0x3) {
-          this._patternRepeats++;
-        } else {
-          if (this._patternRepeats >= 50 && (this._lastRawBits === 0x3 || this._lastRawBits === 0x0)) {
-            // Retrain requested. spandsp resets to SCRAMBLED_ONES_AT_1200.
-            // We do too — and reset the equalizer.
-            this._patternRepeats = 0;
-            this._trainingCount = 0;
-            this._training = RX_TRAINING.SCRAMBLED_ONES_AT_1200;
-            this._equalizerCoefficientReset();
-            if (this._debugSink) {
-              this._debugSink({ type: 'retrain', t: this._totalSamples / SR });
-            }
-          }
-          this._patternRepeats = 0;
+        if (!this._rtHunt) {
+          this._trackCarrier(z.re, z.im, target.re, target.im);
+          this._tuneEqualizer(z.re, z.im, target.re, target.im);
+          const er = z.re - target.re, ei = z.im - target.im;
+          this._errLong += (er * er + ei * ei - this._errLong) / ERR_LONG_BAUDS;
         }
-        this._decodeBaud(nearest);
+        if (this._rtHunt) {
+          // No carrier loop while hunting: read the phase step, which a static rotation does not move.
+          const d = Math.atan2(z.im * this._prevZ.re - z.re * this._prevZ.im, z.re * this._prevZ.re + z.im * this._prevZ.im);
+          rawBits = PHASE_STEPS_RX[Math.round(d / (Math.PI / 2)) & 3];
+        } else {
+          rawBits = PHASE_STEPS_RX[((nearest >> 2) - (this._constellationState >> 2)) & 3];
+        }
+        this._prevZ = z;
+        if (this._s1Retrain(rawBits)) break;
+        // Clamped once S1 is likely (or while hunting for it), so it is not read as data.
+        if (this._rtHunt || this._s1Repeats >= S1_CLAMP_BAUDS) this._constellationState = nearest;
+        else this._decodeBaud(nearest);
         break;
       }
 
@@ -817,6 +863,8 @@ class QAMDemodulator extends EventEmitter {
               this._trainingCount = 0;
             }
           }
+        } else if (this._rtArmed && this._s1Retrain(rawBits)) {
+          break;
         } else {
           // Negotiated 2400 bit/s — wait for the 16-way decision phase.
           if (this._callingParty) {
@@ -862,7 +910,10 @@ class QAMDemodulator extends EventEmitter {
         target = V22BIS_CONSTELLATION[nearest];
         this._trackCarrier(z.re, z.im, target.re, target.im);
         this._tuneEqualizer(z.re, z.im, target.re, target.im);
-        bitstream = this._decodeBaudx(nearest).outBits;
+        const dx = this._decodeBaudx(nearest);
+        bitstream = dx.outBits;
+        rawBits = dx.rawBits;
+        if (this._rtArmed && this._s1Retrain(rawBits)) break;
         if (bitstream === 0xF) {
           if (++this._patternRepeats >= 9) {
             this._training = RX_TRAINING.NORMAL_OPERATION;
@@ -1109,6 +1160,7 @@ class QAMDemodulator extends EventEmitter {
     this._constellationState = 0;
     this._sixteenWayDecisions = false;
     this._negotiatedBitRate = 1200;
+    this._rtHunt = false;
     this._uartState = 'IDLE';
     this._uartBits = [];
     this._uartCount = 0;

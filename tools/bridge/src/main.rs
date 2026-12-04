@@ -42,6 +42,10 @@
 // --echo G --echo-delay N add this end's own hybrid return (2-wire); the
 // harness adds SynthLink's on its side.
 //
+// --bulk N sends N bytes of xorshift32 (seed 1, the low byte of each step) when
+// --send would: long transfers that compression cannot shorten; --echo-rx sends back every byte it
+// receives. Both go through V.42 when it is up, as --send does.
+//
 // For v90 the pipe carries the DIGITAL modem's side of the network: levels at
 // 8 kHz on G.711's scale over 32768, which is what SynthLink's V.90 digital modem
 // emits and expects. BinModem's own network model sits between them and its
@@ -380,6 +384,8 @@ struct Opts {
     retrain_at: Option<f64>,
     renegotiate_at: Option<(f64, u32)>,
     send_again: Option<(f64, String)>,
+    bulk: usize,
+    echo_rx: bool,
 }
 
 fn parse() -> Result<Opts, String> {
@@ -398,6 +404,8 @@ fn parse() -> Result<Opts, String> {
         echo: 0.0,
         echo_delay: 0,
         send_delay: 0.0,
+        bulk: 0,
+        echo_rx: false,
         max_rate: 0,
         v32_trellis: false,
         v8: false,
@@ -442,6 +450,8 @@ fn parse() -> Result<Opts, String> {
             }
             "--max-rate" => o.max_rate = v()?.parse().map_err(|_| "bad --max-rate")?,
             "--send-delay" => o.send_delay = v()?.parse().map_err(|_| "bad --send-delay")?,
+            "--bulk" => o.bulk = v()?.parse().map_err(|_| "bad --bulk")?,
+            "--echo-rx" => o.echo_rx = true,
 
             _ => return Err(format!("unknown argument {a}")),
         }
@@ -686,6 +696,17 @@ fn main() {
         let ec_ready = stack.as_ref().is_none_or(|s| s.settled());
         if !payload_sent && ec_ready && connected_at.is_some_and(|c| (n - c) as f64 / rate >= o.send_delay) {
             payload_sent = true;
+            if o.bulk > 0 {
+                let mut x: u32 = 1;
+                let data: Vec<u8> = (0..o.bulk).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; (x & 255) as u8 }).collect();
+                if let Some(s) = stack.as_mut().filter(|s| s.is_connected()) {
+                    s.send(&data);
+                } else {
+                    let mut bits = vec![true; 64];
+                    for &b in &data { bits.extend(framing.encode(b)); }
+                    peer.send_bits(&bits);
+                }
+            }
             if let (Some(text), Some(s)) = (o.send.as_ref(), stack.as_mut().filter(|s| s.is_connected())) {
                 s.send(text.as_bytes());
             } else if let Some(text) = o.send.as_ref() {
@@ -716,6 +737,7 @@ fn main() {
             if !bytes.is_empty() {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 let _ = writeln!(err, "{{\"ev\":\"rx\",\"t\":{:.4},\"hex\":\"{hex}\"}}", t(n));
+                if o.echo_rx { s.send(&bytes); }
             }
         } else if connected_at.is_some() {
             // No V.42, or it went transparent: start-stop characters, and what
@@ -730,6 +752,11 @@ fn main() {
             if !bytes.is_empty() {
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 let _ = writeln!(err, "{{\"ev\":\"rx\",\"t\":{:.4},\"hex\":\"{hex}\"}}", t(n));
+                if o.echo_rx {
+                    let mut bits = Vec::new();
+                    for &b in &bytes { bits.extend(framing.encode(b)); }
+                    peer.send_bits(&bits);
+                }
             }
         }
     }

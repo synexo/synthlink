@@ -18,7 +18,10 @@
 # and zips the run folder at the end: send that zip.
 #
 # A plan is a text file, one test per line, fields split by '|':
-#   answer.js options | extra AT commands (';'-separated, optional) | flood kB | times
+#   answer.js options | extra AT commands (';'-separated, optional) | flood kB | times | mid-call steps
+# Mid-call steps (optional, ';'-separated) run after the echo check, before the flood:
+# '/retrain', '/reneg BPS' (answer.js's end asks), 'ATO1' (the modem retrains, from
+# command mode), 'wait S'; then the echo again.
 # or, for the known-good reference (d-modem, through synthmodem):
 #   synthmodem        | extra AT commands                           | hold s   | times
 # which starts synthmodem (-SynthmodemDir, default ..\synthmodem) with its RTP tap
@@ -29,6 +32,8 @@
 #   --proto V90                        |                    | 16 | 3
 #   --proto V32bis                     | AT+MS=V32B,1,14400,14400 | 4 | 1
 # Lines starting with '#' are skipped. Without -Plan the built-in one below runs.
+# -RunDir D writes into D instead of a dated folder, and -NoZip leaves the zip to
+# the caller (test-limits.ps1).
 # tools\sip\test-all.ps1 runs plans\all-protocols.txt (every protocol, twice) and
 # prints a pass table.
 #
@@ -46,7 +51,9 @@ param(
   [int]$ConnectTimeout = 120,
   [int]$FloodTimeout = 120,
   [int]$PauseBetween = 5,
-  [string]$SynthmodemDir = ''
+  [string]$SynthmodemDir = '',
+  [string]$RunDir = '',
+  [switch]$NoZip
 )
 
 $ErrorActionPreference = 'Stop'
@@ -67,18 +74,19 @@ foreach ($l in $lines) {
   $t = $l.Trim()
   if (-not $t -or $t.StartsWith('#')) { continue }
   $f = $t.Split('|') | ForEach-Object { $_.Trim() }
-  while ($f.Count -lt 4) { $f += '' }
+  while ($f.Count -lt 5) { $f += '' }
   $times = 1; if ($f[3]) { $times = [int]$f[3] }
   $kb = 16; if ($f[2]) { $kb = [int]$f[2] }
-  for ($i = 0; $i -lt $times; $i++) { $tests += ,@{ args = $f[0]; at = $f[1]; kb = $kb } }
+  for ($i = 0; $i -lt $times; $i++) { $tests += ,@{ args = $f[0]; at = $f[1]; kb = $kb; mid = $f[4] } }
 }
 if (-not $tests.Count) { throw 'The plan has no tests' }
 
 $stamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
-$runDir = Join-Path $root "tools\sip\runs\$stamp"
+# -RunDir: a driver's own folder for this batch (test-limits.ps1); it zips the whole.
+$runDir = if ($RunDir) { $RunDir } else { Join-Path $root "tools\sip\runs\$stamp" }
 New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 $csv = Join-Path $runDir 'results.csv'
-'n,answer options,AT,result,connect,echo,flood lines,flood ok,bye,seconds,capture' | Set-Content $csv
+'n,answer options,AT,result,connect,echo,flood lines,flood ok,bye,seconds,capture,steps,mid-call' | Set-Content $csv
 Write-Host "Run $stamp`: $($tests.Count) tests on $Port, into $runDir"
 
 # ---- the modem ----------------------------------------------------------------
@@ -133,7 +141,7 @@ foreach ($t in $tests) {
   $dir = Join-Path $runDir ('{0:D2}' -f $n)
   New-Item -ItemType Directory -Force -Path $dir | Out-Null
   $script:log = Join-Path $dir 'modem.txt'
-  $res = @{ result = ''; connect = ''; echo = ''; lines = 0; floodOk = ''; bye = ''; capture = '' }
+  $res = @{ result = ''; connect = ''; echo = ''; lines = 0; floodOk = ''; bye = ''; capture = ''; mid = '' }
   $t0 = Get-Date
   Write-Host ("[{0}/{1}] {2} {3}" -f $n, $tests.Count, $t.args, $t.at)
 
@@ -201,6 +209,32 @@ foreach ($t in $tests) {
       $probe = "echo check $n " + (Get-Random -Maximum 99999)
       Send $probe
       if (WaitFor @([regex]::Escape($probe)) (10 * $slow)) { $res.echo = 'ok' } else { $res.echo = 'FAIL' }
+      if ($t.mid) {
+        # Mid-call steps: '/retrain' or '/reneg BPS' (answer.js asks), 'ATO1' or any
+        # AT command (the modem, from command mode: +++ first), 'wait S'. Then the
+        # echo again, which is what says the call came through them.
+        $said = @()
+        foreach ($st in $t.mid.Split(';')) {
+          $st = $st.Trim(); if (-not $st) { continue }
+          if ($st -match '^wait (\d+)$') { Start-Sleep -Seconds ([int]$Matches[1]); continue }
+          $script:buf = ''
+          if ($st -like 'AT*') {
+            Start-Sleep -Milliseconds 1200; $sp.Write('+++')
+            if (-not (WaitFor @('OK') 5)) { $said += "$st (no OK to +++)"; continue }
+            $script:buf = ''; Send $st
+            $r2 = WaitFor @('CONNECT[^\r\n]*', 'NO CARRIER', 'ERROR') 60
+            $said += "$st $(if ($r2) { $r2.Trim() } else { 'no result' })"
+          } else {
+            Send $st
+            $r2 = WaitFor @('(asked|refused)\r?\n') (10 * $slow)
+            $said += "$st $(if ($r2) { $r2.Trim() } else { 'no reply' })"
+            Start-Sleep -Seconds 15
+          }
+        }
+        $probe = "after $n " + (Get-Random -Maximum 99999)
+        $script:buf = ''; Send $probe
+        $res.mid = ($said -join '; ') + $(if (WaitFor @([regex]::Escape($probe)) (20 * $slow)) { '; echo ok' } else { '; echo FAIL' })
+      }
       $script:buf = ''
       Send "/flood $($t.kb)"
       $end = WaitFor @('-- end of flood: \d+ lines --') $FloodTimeout
@@ -242,13 +276,15 @@ foreach ($t in $tests) {
   if ($cap) { $res.capture = $cap.Name }
   elseif ($isSm) { $tap = Get-ChildItem -Path $dir -Filter '*_ext.rtp' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($tap) { $res.capture = $tap.Name } }
   $secs = [int]((Get-Date) - $t0).TotalSeconds
-  $row = @($n, "`"$($t.args)`"", "`"$($t.at)`"", "`"$($res.result)`"", "`"$($res.connect)`"", $res.echo, $res.lines, "`"$($res.floodOk)`"", $res.bye, $secs, $res.capture) -join ','
+  $row = @($n, "`"$($t.args)`"", "`"$($t.at)`"", "`"$($res.result)`"", "`"$($res.connect)`"", $res.echo, $res.lines, "`"$($res.floodOk)`"", $res.bye, $secs, $res.capture, "`"$($t.mid)`"", "`"$($res.mid)`"") -join ','
   Add-Content -Path $csv -Value $row
   Write-Host ("   {0} {1}  echo {2}  flood {3}  bye {4}  ({5} s)" -f $res.result, $res.connect, $res.echo, $res.floodOk, $res.bye, $secs)
+  if ($res.mid) { Write-Host "   mid-call: $($res.mid)" }
   Start-Sleep -Seconds $PauseBetween
 }
 
 $sp.Close()
+if ($NoZip) { return }
 $zip = Join-Path $root "tools\sip\runs\run-$stamp.zip"
 Compress-Archive -Path $runDir -DestinationPath $zip -Force
 Write-Host "Done. Send $zip"

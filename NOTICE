@@ -131,14 +131,18 @@ breeze of fishbone crew (2010). ISC licence.
 Text: public/fonts/LICENSE.
 
 
-synthmodem SIP layer (development only)
----------------------------------------
+synthmodem SIP layer
+--------------------
 
 tools/sip/lib/ holds a copy of synthmodem's SIP stack (SipServer, SipParser,
 SipDialog, PublicHostResolver, logger; RtpSession cut down as Rtp.js), for the
 real-modem test tool tools/sip/answer.js. Copyright the synthmodem author,
 https://github.com/synexo/synthmodem, GPL-2.0-or-later. Nothing shipped or built
 loads it.
+
+lib/sip/SipParser.js is the same SipParser, shipped. lib/sip/SipStack.js's
+answering half and lib/sip/Rtp.js follow synthmodem's SipServer and
+RtpSession; the rest of lib/sip/ is SynthLink's own (GPL-3.0-or-later).
 
 
 npm dependencies

@@ -48,9 +48,11 @@ const { V22, V22bis }     = require('./protocols/V22');
 const { V23 }             = require('./protocols/V23');
 const { V29 }             = require('./protocols/V29');
 const { ClockPair }     = require('./ClockPair');
+const { AutomodeListen } = require('./AutomodeListen');
 const { ErrorControl }  = require('../ec/ErrorControl');
 // The pumps V.42 runs over (they take a bit link); V.21, V.23 and V.29 stay start-stop.
 const V42_PUMPS = new Set(['V22', 'V22bis', 'V32', 'V32bis', 'V34', 'V90']);
+const V22_FAMILY = new Set(['V22', 'V22bis']), V22_FAR_LATE_MS = 750;
 // Start-ups whose Phase 1 IS V.8 (V.34 §11.1, V.90 §9.1): enableV8 false cannot remove it.
 const V8_REQUIRED = new Set(['V34', 'V90']);
 // Without V.8 these send their own V.25 answer tone and listen for one (§5.4/V.32),
@@ -115,6 +117,9 @@ const B103_ANS_MS = 2400;
 // for V.21. The V.8 negotiation path uses sample-counted timers inside
 // V8Sequencer instead; see src/dsp/V8Sequencer.js for those.
 const TE_MS = 1000;
+// The calling modem's automode listen after plain ANS: the rest of ANS (3.3 s)
+// and the answerer's first signal after it.
+const AUTOMODE_MS = 8000;
 
 // ─── State machine ─────────────────────────────────────────────────────────
 //
@@ -129,6 +134,7 @@ const HS_STATE = {
   ANS_SEND:      'ANS_SEND',     // Forced-protocol path: emitting plain ANS
   V8_NEGOTIATE:  'V8_NEGOTIATE', // Delegating audio TX/RX to V8Sequencer
   TRAINING:      'TRAINING',     // Protocol-specific training
+  AUTOMODE:      'AUTOMODE',     // Calling, after plain ANS: listening for the answerer's modulation
   DATA:          'DATA',
   FAILED:        'FAILED',
 };
@@ -258,6 +264,7 @@ class HandshakeEngine extends EventEmitter {
     // Per-call settings are read once, here: the config is a shared singleton
     // that the next call may rewrite before this one reaches data mode.
     this._ecfg = { ...(cfg.errorControl || {}) };
+    this._prefs = (cfg.protocolPreference || []).slice();
     const single = (cfg.v8ModulationModes || cfg.protocolPreference || [])[0];
     if (!this._forced && cfg.enableV8 === false && single) {
       if (V8_REQUIRED.has(single)) log.info(`V.8 off for this call, but ${single} starts with V.8 — keeping it`);
@@ -272,14 +279,7 @@ class HandshakeEngine extends EventEmitter {
     // into the legacy automode probe chain — no ANSam, no V.8 wait.
     if (opts.skipV8) {
       log.info('Skipping V.8 / ANSam — entering V.25 legacy automode probe directly');
-      // Same probe queue as V8Sequencer's timeout-no-cm fallback.
-      // See _selectProtocol's failure handler / _advanceProbe for
-      // window rationale.
-      this._probeQueue = [
-        { protocol: 'V22bis',  listenMs: 5000 },
-        { protocol: 'V21',     listenMs: 3000 },
-        { protocol: 'Bell103', listenMs: 5000 },
-      ];
+      this._probeQueue = this._legacyProbes();
       this._advanceProbe();
       return;
     }
@@ -447,6 +447,8 @@ class HandshakeEngine extends EventEmitter {
     this._state = HS_STATE.V8_NEGOTIATE;
     this._v8Lapm = false;
 
+    const legacy = (this._prefs || []).filter((p) => !V8_REQUIRED.has(p));
+    this._callerListen = this._role === 'answer' && legacy.length ? new AutomodeListen(legacy, 'answer') : null;
     this._v8seq = new V8Sequencer({
       role:  this._role,
       parms: {
@@ -500,22 +502,25 @@ class HandshakeEngine extends EventEmitter {
       //
       this._v8seq = null;
       if (reason === 'timeout-no-cm' || reason === 'timeout-no-ansam') {
+        // A caller's tone already under way when V.8 gives up (a V.23 caller
+        // starts its 390 Hz only once our answer tone ends) is heard out first.
+        if (this._callerListen && this._callerListen.pending) {
+          this._callerGraceEnd = this._callerListen.heard + this._callerListen.pending;
+          log.info(`V.8 timed out (${reason}) with a caller's tone under way — listening on`);
+          return;
+        }
+        this._callerListen = null;
         log.info(`V.8 timed out (${reason}) — entering V.25 legacy automode probe`);
-        // Probe order rationale: V.22bis first because (a) it's the
-        // highest-rate, (b) it handles V.22-only callers via the
-        // existing TIMED_S11 fallback inside the V22bis class. Then V.21
-        // (most modern non-V.22 callers). Then Bell103 (vintage US).
-        // Windows: V.22bis 5s (full DPSK handshake takes ~3.5s, leave
-        // margin); V.21 3s (FSK lock is near-instant); Bell103 5s (slow
-        // vintage hardware deserves headroom).
-        this._probeQueue = [
-          { protocol: 'V22bis',  listenMs: 5000 },
-          { protocol: 'V21',     listenMs: 3000 },
-          { protocol: 'Bell103', listenMs: 5000 },
-        ];
+        this._probeQueue = this._legacyProbes();
         this._advanceProbe();
+      } else if (reason === 'no-deal') {
+        // Nothing in common: a real modem clears down (NO CARRIER) rather than
+        // start a modulation the far end has just declined.
+        log.warn('V.8: no modulation in common — clearing down');
+        this.emit('handshake-failed', { protocol: null, reason: 'no-deal' });
       } else {
-        const fallback = cfg.protocolPreference[cfg.protocolPreference.length - 1];
+        const fallback = this._prefs[this._prefs.length - 1];
+        if (V8_REQUIRED.has(fallback)) return this._needsV8(fallback, reason);
         log.warn(`V.8 handshake failed (${reason}) — falling back to ${fallback}`);
         this._selectProtocol(fallback);
       }
@@ -526,12 +531,26 @@ class HandshakeEngine extends EventEmitter {
       // out to legacy V.25 fallback. (We're not testing originate; this
       // is a stub.)
       this._v8seq = null;
-      const fallback = cfg.protocolPreference[cfg.protocolPreference.length - 1];
-      log.info(`V.8: peer not V.8-capable — falling back to ${fallback}`);
-      this._selectProtocol(fallback);
+      const offered = this._prefs.filter((p) => !V8_REQUIRED.has(p));
+      if (!offered.length) return this._needsV8(this._prefs[this._prefs.length - 1], 'plain ANS');
+      if (offered.length === 1) {
+        log.info(`V.8: peer not V.8-capable — starting ${offered[0]}`);
+        return this._selectProtocol(offered[0]);
+      }
+      // Automode: the answerer's signal after ANS names its modulation; nothing
+      // by AUTOMODE_MS starts the lowest offered.
+      log.info(`V.8: peer not V.8-capable — listening for its modulation among ${offered.join(',')}`);
+      this._automode = new AutomodeListen(offered);
+      this._state = HS_STATE.AUTOMODE;
     });
 
     this._v8seq.start();
+  }
+
+  /** V.34 and V.90 start only through V.8: without it, a modem held to one clears down. */
+  _needsV8(protocol, why) {
+    log.warn(`V.8 failed (${why}): ${protocol} cannot start without it — clearing down`);
+    this.emit('handshake-failed', { protocol: null, reason: 'needs-v8' });
   }
 
   /**
@@ -561,6 +580,7 @@ class HandshakeEngine extends EventEmitter {
       return d ? { ...d, protocol: proto } : null;
     }
     if (this._state === HS_STATE.ANS_SEND) return { phase: 1, signal: 'ANS', protocol: proto };
+    if (this._state === HS_STATE.AUTOMODE) return { phase: 1, signal: 'automode', protocol: proto };
     // A protocol that HAS a describe() owns the answer, including when the answer
     // is "nothing right now" — a gap between bursts is not a return to generic
     // training, and reporting one made the status flap data → training → data at
@@ -783,9 +803,30 @@ class HandshakeEngine extends EventEmitter {
       return;
     }
 
-    // V.8 negotiation: delegate to the sequencer's RX path.
-    if (this._state === HS_STATE.V8_NEGOTIATE && this._v8seq) {
-      this._v8seq.receiveAudio(samples);
+    if (this._state === HS_STATE.AUTOMODE && this._automode) {
+      const a = this._automode;
+      const pick = a.process(samples) || (a.ms >= AUTOMODE_MS ? a.offered[a.offered.length - 1] : null);
+      if (pick) { this._automode = null; log.info(`Automode: ${pick} (after ${Math.round(a.ms)} ms)`); this._selectProtocol(pick); }
+      return;
+    }
+    // V.8 negotiation: delegate to the sequencer's RX path. The answerer also
+    // listens for a caller without V.8, which sends no CM.
+    const grace = this._callerGraceEnd != null;
+    if (this._state === HS_STATE.V8_NEGOTIATE && (this._v8seq || grace)) {
+      if (this._v8seq) this._v8seq.receiveAudio(samples);
+      const L = this._callerListen;
+      const pick = L && (this._v8seq || this._callerGraceEnd != null) && L.process(samples);
+      if (pick) {
+        log.info(`Caller without V.8: ${pick} (after ${Math.round(L.ms)} ms)`);
+        this._v8seq = null; this._callerListen = null; this._callerGraceEnd = null;
+        this._cameFromV8 = true;        // the answer tone has been sent: no second one
+        this._selectProtocol(pick);
+      } else if (grace && L.heard >= this._callerGraceEnd) {
+        this._callerListen = null; this._callerGraceEnd = null;
+        log.info('V.8 timed out — entering V.25 legacy automode probe');
+        this._probeQueue = this._legacyProbes();
+        this._advanceProbe();
+      }
     }
   }
 
@@ -805,6 +846,23 @@ class HandshakeEngine extends EventEmitter {
    * probe's TX signal leaking into its passband, producing false
    * positives that lock us onto the wrong protocol.
    */
+  /**
+   * V.25 automode's probes, the answerer's training each in turn: V.22bis first
+   * (highest rate, and its V.22 fallback), V.21, Bell 103, then V.23, whose caller
+   * may stay silent until it hears our forward channel. Only what this modem
+   * offers, unless it offers none of them.
+   */
+  _legacyProbes() {
+    const all = [
+      { protocol: 'V22bis',  listenMs: 5000 },
+      { protocol: 'V21',     listenMs: 3000 },
+      { protocol: 'Bell103', listenMs: 5000 },
+      { protocol: 'V23',     listenMs: 3000 },
+    ];
+    const mine = all.filter((p) => (this._prefs || []).includes(p.protocol));
+    return mine.length ? mine : all;
+  }
+
   _advanceProbe() {
     // Tear down any previous probe's protocol instance completely.
     if (this._protocol) {
@@ -964,6 +1022,8 @@ class HandshakeEngine extends EventEmitter {
         // Bell103 caller mark = 1270 Hz. Cross-check: V.21 caller
         // mark = 980 Hz.
         this._fskDiscriminator = new FskDiscriminator(1270, 980);
+      } else if (name === 'V23') {
+        this._fskDiscriminator = new FskDiscriminator(390, 980);   // the backward channel's mark
       }
     }
 
@@ -1170,8 +1230,12 @@ class HandshakeEngine extends EventEmitter {
       this.emit('connected', { ...info, errorControl: 'NONE', compression: null });
       return;
     }
+    // §6.3.1/V.22: the calling modem's data mode begins 765 ms after it hears our
+    // SB1, a round trip and its own detection after ours. Its ODP reached us 0.5 s
+    // into T400 on a LAN and lost it over 60 ms of jitter and a dropped packet.
+    const farLateMs = this._role === 'answer' && V22_FAMILY.has(info.protocol) ? V22_FAR_LATE_MS : 0;
     const ec = new ErrorControl({ role: this._role, protocol: p, bps: info.bps, compression: ecfg.compression || 'both',
-      declaredLapm: !!this._v8Lapm });
+      declaredLapm: !!this._v8Lapm, farLateMs });
     this._ec = ec;
     ec.on('data', (buf) => this.emit('data', buf));
     ec.on('settled', (r) => {

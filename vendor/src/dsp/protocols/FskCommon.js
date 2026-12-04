@@ -69,12 +69,13 @@
  *      `_bitCount` — fields the prior code forgot to reset.
  */
 
-const { TONE_AMP } = require('../LineLevel');
+const { TONE_AMP, rmsAt } = require('../LineLevel');
 const { EventEmitter }            = require('events');
 const config                      = require('../../../config');
 const { BiquadFilter, SinglePoleLPF, TWO_PI } = require('../Primitives');
 
 const SR = config.rtp.sampleRate;   // 8000 Hz
+const LVL_A = 0.01;                 // CoherentFskDemodulator's per-tone level, per sample
 
 // ─── Modulator base ────────────────────────────────────────────────────────
 
@@ -408,19 +409,15 @@ class FskDemodulator extends EventEmitter {
  *        samples = one symbol period. Subtract oldest, add newest.
  *     3. Compute |dot|² for each tone — this is the matched-filter
  *        energy at that frequency over the last symbol period.
- *     4. Bit decision: `mark_energy > space_energy` → 1, else 0.
+ *     4. Bit decision: each tone's energy against that tone's own level.
  *
  *   Carrier-presence is tracked separately via a power meter on the
- *   DC-blocked input signal, with hysteresis around `cutoffDbm0`.
+ *   channel's own band, ON −44 / OFF −48 dBm0 (V.23 §8.4).
  *
- *   UART framing follows spandsp's `FSK_FRAME_MODE_FRAMED` state
- *   machine:
+ *   UART framing after spandsp's `FSK_FRAME_MODE_FRAMED`, read at bit centres:
  *     - frame_pos == -2: looking for any start-bit edge (baudstate=0)
- *     - frame_pos == -1: continuous-zero stability check from start-bit
- *       detection until past mid-bit. If any 1 appears, restart.
- *     - frame_pos >= 0:  for each subsequent bit, sample at 60% and
- *       at 100% of the bit period and require they agree. If not,
- *       framing error and restart.
+ *     - frame_pos == -1: continuous zero from the edge to the start bit's centre.
+ *     - frame_pos >= 0:  each bit by a vote over the fifth of it ending at its centre.
  *
  *   This is more robust than incoherent BPF + envelope at low SNR,
  *   especially at high baud rates where envelope detectors blur over
@@ -441,7 +438,6 @@ class FskDemodulator extends EventEmitter {
  *
  * Constructor opts:
  *   markFreq, spaceFreq, baud  — required.
- *   cutoffDbm0     — carrier-on/off threshold dBm0 (default -30).
  *
  * Emits 'bit' (raw 0/1 stream) and 'data' (UART-framed bytes).
  */
@@ -485,8 +481,8 @@ class FskDemodulator extends EventEmitter {
  *
  *   2. Bit decision: `mark_energy > space_energy → 1, else 0`.
  *
- *   3. Carrier-presence: independent power meter on a DC-blocked
- *      signal, with hysteresis around `cutoffDbm0 ± 2.5 dB`. While
+ *   3. Carrier-presence: independent power meter on the channel's
+ *      band, ON −44 / OFF −48 dBm0. While
  *      carrier is absent the framer is silent; it cannot emit
  *      garbage from noise during silence.
  *
@@ -500,14 +496,8 @@ class FskDemodulator extends EventEmitter {
  *        `samplesPerSym`, the start bit is confirmed and we move
  *        to frame_pos == 0 (subtracting samplesPerSym to keep the
  *        sub-sample fractional remainder).
- *      - frame_pos == 0..7: data bits. baudPhase advances each
- *        sample. At the 60% mark we capture lastBit; from then
- *        until the 100% mark, we require the sampled baudstate to
- *        match lastBit (the central-stability check, what spandsp
- *        calls "voice immunity"). On disagreement, framing error
- *        and restart. At the 100% mark, the bit is committed:
- *        either appended to frame_in_progress (data bit) or
- *        validated as a stop bit (must be 1, else framing error).
+ *      - frame_pos == 0..7: data bits, then the stop bit (must be 1),
+ *        each by the vote at its centre.
  *
  * Sub-sample-accurate baud timing: the fractional `SR/baud`
  * (e.g. 6.667 at 1200 baud / 8 kHz) is preserved across bits by
@@ -519,15 +509,36 @@ class FskDemodulator extends EventEmitter {
  *
  * Constructor opts:
  *   markFreq, spaceFreq, baud  — required.
- *   cutoffDbm0  — carrier-detect threshold (default -30, V.23 spec).
  *
  * Emits:
  *   'data' — Buffer of UART-decoded bytes.
  *   'bit'  — raw demodulated bits (used by V.8 octet framers if any
  *            external code wants them; V.23 generally doesn't).
  */
+const CD_ON_DBM0 = -44, CD_OFF_DBM0 = -48;
+// RBJ band-pass, 0 dB at f0: { coefficients, state }.
+function bandpass(f0, bw) {
+  const w = TWO_PI * f0 / SR, q = f0 / bw, al = Math.sin(w) / (2 * q), a0 = 1 + al;
+  return { b0: al / a0, b2: -al / a0, a1: -2 * Math.cos(w) / a0, a2: (1 - al) / a0, x1: 0, x2: 0, y1: 0, y2: 0 };
+}
+function biquad(f, x) {
+  const y = f.b0 * x + f.b2 * f.x2 - f.a1 * f.y1 - f.a2 * f.y2;
+  f.x2 = f.x1; f.x1 = x; f.y2 = f.y1; f.y1 = y;
+  return y;
+}
+function bpGain2(fs, f) {
+  const w = TWO_PI * f / SR;
+  let g = 1;
+  for (const c of fs) {
+    const nr = c.b0 + c.b2 * Math.cos(2 * w), ni = -c.b2 * Math.sin(2 * w);
+    const dr = 1 + c.a1 * Math.cos(w) + c.a2 * Math.cos(2 * w), di = -c.a1 * Math.sin(w) - c.a2 * Math.sin(2 * w);
+    g *= (nr * nr + ni * ni) / (dr * dr + di * di);
+  }
+  return g;
+}
+
 class CoherentFskDemodulator extends EventEmitter {
-  constructor({ markFreq, spaceFreq, baud, cutoffDbm0 = -30 }) {
+  constructor({ markFreq, spaceFreq, baud }) {
     super();
     this._markFreq  = markFreq;
     this._spaceFreq = spaceFreq;
@@ -555,58 +566,27 @@ class CoherentFskDemodulator extends EventEmitter {
     this._dotIm  = [0, 0];
     this._winPtr = 0;
 
-    // Integer baud-phase arithmetic (spandsp-faithful):
-    //
-    //   baudPhase ∈ [0, SR)  is in "baud-time / SR" units.
-    //   Per-sample increment = `baud` (the protocol baud rate, in bps).
-    //   60% threshold   = 0.6 * SR
-    //   100% threshold  = SR
-    //   Start-bit seed  = 0.3 * SR  (spandsp does
-    //                                 SAMPLE_RATE*(100-40)/2 = SR*30
-    //                                 in its 1/100-bps-scaled units;
-    //                                 dividing both sides of all the
-    //                                 thresholds by 100 collapses to
-    //                                 plain bps for the increment and
-    //                                 plain SR for the thresholds.)
-    //
-    // Concretely for V.23 forward (1200 baud, 8000 SR):
-    //   per-sample increment = 1200
-    //   sixty threshold      = 4800
-    //   sps threshold        = 8000
-    //   one symbol = 8000/1200 ≈ 6.67 samples (handled via the carry
-    //                  baud_phase -= SR after each commit, preserving
-    //                  the fractional remainder exactly).
+    // baudPhase counts baud-time in units of 1/SR: `baud` a sample, SR a bit, the
+    // remainder carried so a bit is exactly SR/baud samples on average.
     this._baudInc       = baud;
-    this._sixtyThresh   = Math.floor(SR * 0.6);
+    this._voteThresh    = Math.floor(SR * 0.8);
     this._spsThresh     = SR;
-    this._startBitSeed  = Math.floor(SR * 0.3);
+    // Each bit is read at its centre, by a vote over its last fifth. spandsp's read
+    // at 70% with a 30-70% stability check lost frames on a real Conexant through an
+    // ATA, whose 0-to-1 edges arrive later than its 1-to-0 edges.
+    this._startBitSeed  = Math.floor(SR * 0.5);
+    this._lvl           = [0, 0];      // each tone's own level, so a tilt cannot bias the decision
 
     // ── Carrier-presence detector ─────────────────────────────────
-    //
-    // Power threshold derivation: spandsp specifies a `min_level`
-    // in dBm0 (default -30 for V.23). It applies hysteresis of
-    // ±2.5 dB around it (carrier_on at +2.5 dBm0 above cutoff,
-    // carrier_off at -2.5 below) plus a -5.3 dB correction for
-    // the DC-blocker's measurement-gain offset. We replicate the
-    // same offsets here.
-    //
-    // 0 dBm0 reference in our normalized PCMU [-1, +1] float space:
-    // a sine wave at peak amplitude 0.5 has RMS 0.5/√2, RMS power
-    // (0.5)²/2 = 0.125. We treat that as 0 dBm0.
-    //   power_dbm0 = 10*log10(power_linear / 0.125)
-    //   power_linear = 0.125 * 10^(dbm0 / 10)
-    const refPower = 0.125;
-    const dcBlockerCorrection = -5.3;   // matches spandsp
-    const onDbm0  = cutoffDbm0 + 2.5 + dcBlockerCorrection;
-    const offDbm0 = cutoffDbm0 - 2.5 + dcBlockerCorrection;
-    this._carrierOnPower  = refPower * Math.pow(10, onDbm0  / 10);
-    this._carrierOffPower = refPower * Math.pow(10, offDbm0 / 10);
-
-    // Power-meter LPF on (x - x_prev)². Time constant ~4 baud
-    // (matches spandsp's `power_meter_init(s, 4)` 16-sample
-    // integration scale at 1200 baud / 8 kHz; for slower bauds
-    // this stretches naturally).
-    this._powerAlpha = 1 - Math.exp(-1 / (this._winLen * 4));
+    // V.23 §8.4: ON above −43 dBm0, OFF below −48, for both channels. Measured in
+    // the channel's own band, so this end's echo of the other channel is ~25 dB down;
+    // thresholds scaled by the filter's gain at the weaker tone.
+    const f0 = Math.sqrt(markFreq * spaceFreq), bw = Math.max(200, 2 * Math.abs(markFreq - spaceFreq));
+    this._bp = [bandpass(f0, bw), bandpass(f0, bw)];
+    const g2 = Math.min(bpGain2(this._bp, markFreq), bpGain2(this._bp, spaceFreq));
+    this._carrierOnPower  = g2 * rmsAt(CD_ON_DBM0) ** 2;
+    this._carrierOffPower = g2 * rmsAt(CD_OFF_DBM0) ** 2;
+    this._powerAlpha = 1 - Math.exp(-1 / Math.max(64, this._winLen * 4));
     this._powerEst   = 0;
     this._lastSample = 0;
 
@@ -620,7 +600,7 @@ class CoherentFskDemodulator extends EventEmitter {
     this._baudPhase    = 0;
     this._framePos     = -2;     // -2 idle, -1 start-bit confirm, 0..7 data, 8 stop
     this._frameInProg  = 0;
-    this._lastBit      = -1;
+    this._vote      = 0;
     // Pre-roll counter: spandsp delays asserting signal_present until
     // the correlation window is partially filled.
     this._preRoll      = 0;
@@ -638,12 +618,12 @@ class CoherentFskDemodulator extends EventEmitter {
     }
     this._winPtr        = 0;
     this._powerEst      = 0;
-    this._lastSample    = 0;
+    for (const f of this._bp) { f.x1 = f.x2 = f.y1 = f.y2 = 0; }
     this._signalPresent = 0;
     this._baudPhase     = 0;
     this._framePos      = -2;
     this._frameInProg   = 0;
-    this._lastBit       = -1;
+    this._vote       = 0;
     this._preRoll       = 0;
   }
 
@@ -684,10 +664,9 @@ class CoherentFskDemodulator extends EventEmitter {
       if (this._phaseMark  >= TWO_PI) this._phaseMark  -= TWO_PI;
       if (this._phaseSpace >= TWO_PI) this._phaseSpace -= TWO_PI;
 
-      // ── Power-meter on DC-blocked input ───────────────────────
-      const dc = x - this._lastSample;
-      this._lastSample = x;
-      this._powerEst += this._powerAlpha * (dc * dc - this._powerEst);
+      // ── Power meter on the channel's band ─────────────────────
+      const y = biquad(this._bp[1], biquad(this._bp[0], x));
+      this._powerEst += this._powerAlpha * (y * y - this._powerEst);
 
       // ── Carrier-on / carrier-off hysteresis ──────────────────
       if (this._signalPresent > 0) {
@@ -697,7 +676,7 @@ class CoherentFskDemodulator extends EventEmitter {
             this._baudPhase   = 0;
             this._framePos    = -2;
             this._frameInProg = 0;
-            this._lastBit     = -1;
+            this._vote     = 0;
             if (++winPtr >= winLen) winPtr = 0;
             continue;
           }
@@ -723,16 +702,20 @@ class CoherentFskDemodulator extends EventEmitter {
         }
         // Activate.
         this._signalPresent = 1;
+        this._lvl[0] = this._lvl[1] = 0;
         this._baudPhase     = 0;
         this._framePos      = -2;
         this._frameInProg   = 0;
-        this._lastBit       = -1;
+        this._vote       = 0;
       }
 
       // ── Bit decision: matched-filter energy comparison ────────
       const sumMark  = this._dotRe[0] * this._dotRe[0] + this._dotIm[0] * this._dotIm[0];
       const sumSpace = this._dotRe[1] * this._dotRe[1] + this._dotIm[1] * this._dotIm[1];
-      const baudstate = sumMark > sumSpace ? 1 : 0;
+      const L = this._lvl;
+      if (!L[0]) L[0] = L[1] = Math.max(sumMark, sumSpace, 1e-12);
+      const baudstate = sumMark * L[1] > sumSpace * L[0] ? 1 : 0;
+      L[1 - baudstate] += LVL_A * ((baudstate ? sumMark : sumSpace) - L[1 - baudstate]);
 
       // ── UART framing (spandsp FSK_FRAME_MODE_FRAMED) ─────────
       this._processFrameBit(baudstate);
@@ -745,12 +728,7 @@ class CoherentFskDemodulator extends EventEmitter {
   /**
    * Per-sample UART character framer.
    *
-   * Faithful port of spandsp fsk.c's FSK_FRAME_MODE_FRAMED case,
-   * using integer baud-phase arithmetic for exactness.
-   *
-   *   Per-sample increment = baud (bps)
-   *   60% threshold        = SR * 0.6
-   *   100% threshold       = SR
+   * After spandsp fsk.c's FSK_FRAME_MODE_FRAMED case, read at bit centres.
    *
    * Sub-sample accuracy is preserved by subtracting (not zeroing)
    * the SR threshold at each bit boundary, carrying the fractional
@@ -759,14 +737,12 @@ class CoherentFskDemodulator extends EventEmitter {
    */
   _processFrameBit(baudstate) {
     if (this._framePos === -2) {
-      // Idle: any 0 is a candidate start bit. Seed baud_phase such
-      // that the start-bit verify period covers the next ~70% of a
-      // symbol (matches spandsp's `baud_phase = SR*30` seed).
+      // Idle: any 0 is a candidate start bit, verified to its centre.
       if (baudstate === 0) {
         this._baudPhase   = this._startBitSeed;
         this._framePos    = -1;
         this._frameInProg = 0;
-        this._lastBit     = -1;
+        this._vote     = 0;
       }
       return;
     }
@@ -781,52 +757,31 @@ class CoherentFskDemodulator extends EventEmitter {
       }
       this._baudPhase += this._baudInc;
       if (this._baudPhase >= this._spsThresh) {
-        // Stable start bit confirmed. Begin data-bit phase.
-        // _lastBit MUST be -1 here so that at the next 60% mark the
-        // first data bit's value gets seeded fresh.
+        // Stable start bit confirmed, at its centre. Begin data-bit phase.
         this._framePos  = 0;
-        this._lastBit   = -1;
+        this._vote      = 0;
         this._baudPhase -= this._spsThresh;     // preserve fractional carry
       }
       return;
     }
 
-    // Data or stop bit.
+    // Data or stop bit, by the vote; a tie goes to the sample at the centre.
     this._baudPhase += this._baudInc;
-    if (this._baudPhase >= this._sixtyThresh) {
-      // First sample at or past the 60% mark seeds lastBit.
-      if (this._lastBit < 0) this._lastBit = baudstate;
-
-      // Central-stability check: from 60% through 100%, the sampled
-      // bit must remain consistent. Any change → framing error.
-      if (this._lastBit !== baudstate) {
-        this._framePos = -2;
-        return;
-      }
-
-      if (this._baudPhase >= this._spsThresh) {
-        // 100% mark — commit the bit.
-        if (this._framePos > 7) {
-          // This is the stop bit (we've already taken 8 data bits).
-          if (baudstate === 1) {
-            // Good frame — emit the byte. _frameInProg has been
-            // assembled LSB-first, so it's already byte-aligned.
-            this.emit('data', Buffer.from([this._frameInProg & 0xff]));
-          }
-          // else: bad stop bit, framing error — drop silently.
-          this._framePos    = -2;
-          this._frameInProg = 0;
-        } else {
-          // Data bit. Append LSB-first — bit at _framePos goes into
-          // bit-position _framePos of the byte (bit 0 first).
-          this._frameInProg |= (baudstate & 1) << this._framePos;
-          this.emit('bit', baudstate);
-          this._framePos++;
-        }
-        this._baudPhase -= this._spsThresh;     // preserve fractional carry
-        this._lastBit    = -1;
-      }
+    if (this._baudPhase < this._voteThresh) return;
+    this._vote += baudstate ? 1 : -1;
+    if (this._baudPhase < this._spsThresh) return;
+    const bit = this._vote > 0 ? 1 : this._vote < 0 ? 0 : baudstate;
+    if (this._framePos > 7) {
+      if (bit === 1) this.emit('data', Buffer.from([this._frameInProg & 0xff]));
+      this._framePos = -2;
+      this._frameInProg = 0;
+    } else {
+      this._frameInProg |= bit << this._framePos;   // LSB first
+      this.emit('bit', bit);
+      this._framePos++;
     }
+    this._baudPhase -= this._spsThresh;     // preserve fractional carry
+    this._vote = 0;
   }
 }
 

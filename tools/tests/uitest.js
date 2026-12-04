@@ -2312,6 +2312,45 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
+  // ── A SIP dial string: dialled whole on a byte link, never remembered whole ──
+  {
+    console.log('\n── a SIP dial string');
+    const { ctx, page } = await boot('', { prefs: { welcomeDismissed: true } });
+    await page.waitForTimeout(400);
+    const DS = 'sip:18005551234@sip.example.net;user=acct;pass=Pw-uitest-1';
+    await page.click('#bbstoggle');
+    await page.fill('#hostport', DS);
+    await page.dispatchEvent('#hostport', 'change');
+    await page.click('#dial');
+    await page.waitForTimeout(600);
+    const sent = await page.evaluate(() => (window.__sent || [])
+      .map((s) => { try { return JSON.parse(s); } catch (_) { return null; } }).filter(Boolean));
+    const dial = sent.find((m) => m.type === 'dial');
+    eq(dial && [dial.host, dial.link], [DS, 'data'], 'the dial message carries the whole string, on a data link');
+    ok(!sent.some((m) => m.type === 'resolve' || m.type === 'offhook'), 'no lookup and no modem off-hook for it');
+    const stored = await page.evaluate((k) => localStorage.getItem(k) || '', PREFS_KEY);
+    ok(stored.includes('sip:18005551234@sip.example.net') && !stored.includes('Pw-uitest-1'),
+       'the remembered destination keeps the address and drops the password');
+    await page.evaluate(() => window.__ws.onmessage({ data: JSON.stringify({ type: 'connected', protocol: 'V34', bps: 31200, data: true }) }));
+    await page.waitForTimeout(200);
+    ok(/SIP — connected \(V34 31200\)/.test(await page.evaluate(() => document.getElementById('status').textContent)),
+       "CONNECT names the far modems' protocol and rate");
+    await page.evaluate(() => window.__ws.onmessage({ data: new Uint8Array([0x4f, 0x4b]).buffer }));
+    await ctx.close();
+  }
+  {
+    // A reload restores the destination without its password; redialling it still
+    // dials, with the address the page remembered.
+    const { ctx, page } = await boot('', { prefs: { welcomeDismissed: true, manualMode: true,
+      dest: { host: 'sip:18005551234@sip.example.net;user=acct', port: 'sip' } } });
+    await page.waitForTimeout(400);
+    await page.click('#dial');
+    await page.waitForTimeout(600);
+    const dial = await page.evaluate(() => (window.__sent || [])
+      .map((s) => { try { return JSON.parse(s); } catch (_) { return null; } }).filter(Boolean).find((m) => m.type === 'dial'));
+    eq(dial && dial.host, 'sip:18005551234@sip.example.net;user=acct', 'a remembered SIP destination redials without a password');
+  }
+
   // ── …including the board the dropdown was ALREADY showing ──────────────────
   //
   // The reported reproduction, exactly: the dropdown is sitting on a board,

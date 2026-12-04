@@ -14,6 +14,16 @@
 // V.23 without its caller's wait for mark: it calls the link up on the answer
 // tone, about 4.5 s before the answerer.
 //
+// Automode: a calling modem offering V.34 and below with V.8 (a SIP dial from the
+// menu) against an answerer without V.8 hears plain ANS, sends no CM, and starts
+// what follows ANS. Its control has the listener hear nothing: it then starts the
+// list's last entry, and against V.32bis does not connect. And the answerer's: ours
+// offering everything with V.8 hears a caller without it during ANSam (AA, or a
+// V.21, Bell 103 or V.23 mark) and starts that; deaf, a V.32bis caller fails. A
+// V.23 caller silent until our answer tone has ended (a real Conexant's) is heard
+// out past V.8's timeout, or, starting later still, found by the V.23 probe (an
+// answerer offering V.34 and V.23 alone, which probes only V.23).
+//
 //   node tools/tests/v8-skip-check.js            every case
 //   ONLY=V23,V32 node tools/tests/v8-skip-check.js
 //
@@ -26,18 +36,24 @@ const V8_SIGNALS = ['CI', 'CM', 'JM', 'CJ', 'ANSam'];
 if (process.env.V8SKIP_CHILD) {
   const config = require('../../vendor/synthlink-config');
   const { ModemDSP } = require('../../vendor/src/dsp/ModemDSP');
-  const { proto, v8, v42, secs } = JSON.parse(process.env.V8SKIP_CHILD);
+  const { proto, v8, v42, secs, offer, deaf, ansOffer, mute } = JSON.parse(process.env.V8SKIP_CHILD);
+  if (deaf) require('../../vendor/src/dsp/AutomodeListen').AutomodeListen.prototype.process = () => null;
   const nat = config.modem.native;
-  nat.protocolPreference = [proto];
-  nat.v8ModulationModes  = [proto];
-  nat.enableV8 = v8;
-  nat.errorControl = { ...nat.errorControl, enabled: v42 };
-  const A = new ModemDSP('originate'), B = new ModemDSP('answer');
+  const set = (list, v8_) => {
+    nat.protocolPreference = list.slice(); nat.v8ModulationModes = list.slice();
+    nat.enableV8 = v8_; nat.errorControl = { ...nat.errorControl, enabled: v42 };
+  };
+  set(offer || [proto], offer ? true : v8);
+  const A = new ModemDSP('originate');
+  A.start();                                  // the caller's settings are read here
+  set(ansOffer || [proto], ansOffer ? true : v8);
+  const B = new ModemDSP('answer');
   const jitter = (dst, f) => {
     let o = 0;
     while (o < f.length) { const n = 1 + Math.floor(Math.random() * 60); dst.receiveAudio(f.subarray(o, Math.min(f.length, o + n))); o += n; }
   };
-  A.on('audioOut', (f) => jitter(B, f));
+  let sent = 0;
+  A.on('audioOut', (f) => { sent += f.length; jitter(B, sent <= (mute || 0) * 8000 ? new Float32Array(f.length) : f); });
   B.on('audioOut', (f) => jitter(A, f));
   const sigs = { A: [], B: [] }, up = {};
   A.on('phase', (d) => sigs.A.push(d.signal));
@@ -63,7 +79,7 @@ if (process.env.V8SKIP_CHILD) {
     if (rxA.includes('BANNER from the board\r\n') && rxB.includes('hi there\r')) { clearInterval(iv); done(); }
   }, 100);
   setTimeout(done, secs * 1000);
-  A.start(); B.start();
+  B.start();
   return;
 }
 
@@ -94,6 +110,14 @@ const CASES = [
 const V42_PUMPS = ['V22', 'V22bis', 'V32', 'V32bis', 'V34', 'V90'];
 const OWN_TONE = ['V32', 'V32bis'];
 const V8_REQUIRED = ['V34', 'V90'];
+// [answerer's protocol, what the caller should start, seconds]: V.8 off at the answerer.
+const LADDER = ['V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21'];
+const FULL = ['V90', 'V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21', 'Bell103'];
+// [caller's protocol without V.8, what our answerer should start, seconds].
+const ANSWER = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V23', 'V23', 30], ['V21', 'V21', 30],
+                ['Bell103', 'Bell103', 30], ['V22bis', 'V22bis', 30]];
+const AUTOMODE = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V22bis', 'V22bis', 30], ['V22', 'V22bis', 30],
+                  ['V23', 'V23', 30], ['V21', 'V21', 30]];
 
 (async () => {
   const only = process.env.ONLY ? process.env.ONLY.split(',') : null;
@@ -104,6 +128,20 @@ const V8_REQUIRED = ['V34', 'V90'];
     const batch = cases.slice(i, i + 4);
     results.push(...await Promise.all(batch.map(([proto, v8, v42, secs]) => run({ proto, v8, v42, secs }))));
   }
+  const auto = AUTOMODE.filter(([p]) => !only || only.includes(p));
+  const autoRes = [];
+  for (let i = 0; i < auto.length; i += 4) {
+    autoRes.push(...await Promise.all(auto.slice(i, i + 4).map(([proto, , secs]) => run({ proto, v8: false, v42: true, secs, offer: LADDER }))));
+  }
+  const answer = ANSWER.filter(([p]) => !only || only.includes(p));
+  const ansRes = [];
+  for (let i = 0; i < answer.length; i += 4) {
+    ansRes.push(...await Promise.all(answer.slice(i, i + 4).map(([proto, , secs]) => run({ proto, v8: false, v42: true, secs, ansOffer: FULL }))));
+  }
+  const late = !only || only.includes('V23')
+    ? await Promise.all([[4.7, FULL], [6, ['V34', 'V23']]].map(([mute, ansOffer]) => run({ proto: 'V23', v8: false, v42: true, secs: 30, ansOffer, mute }))) : [];
+  const ansControl = !only || only.includes('V32bis') ? await run({ proto: 'V32bis', v8: false, v42: true, secs: 40, ansOffer: FULL, deaf: true }) : null;
+  const control = !only || only.includes('V32bis') ? await run({ proto: 'V32bis', v8: false, v42: true, secs: 30, offer: LADDER, deaf: true }) : null;
   cases.forEach(([proto, v8, v42], k) => {
     const r = results[k];
     const tag = `${proto} V.8 ${v8 ? 'on' : 'off'}, V.42 ${v42 ? 'on' : 'off'}:`;
@@ -130,6 +168,27 @@ const V8_REQUIRED = ['V34', 'V90'];
     ok(r.up.A && r.up.B && r.up.A.ec === wantEc && r.up.B.ec === wantEc,
        `${tag} error control ${wantEc} at both ends`, JSON.stringify(r.up));
   });
+  auto.forEach(([proto, want], k) => {
+    const r = autoRes[k], tag = `automode, answerer ${proto} without V.8:`;
+    if (!r) { ok(false, `${tag} the call ran`); return; }
+    ok(r.up.A && r.up.B && r.up.A.protocol === want && r.up.B.protocol === proto,
+       `${tag} the caller starts ${want} and both connect`, JSON.stringify(r.up));
+    ok(r.rxA.includes('BANNER from the board\r\n') && r.rxB.includes('hi there\r'), `${tag} banner and echo exact`, JSON.stringify([r.rxA, r.rxB]));
+    ok(!r.sigs.A.includes('CM'), `${tag} no CM to an answerer that cannot read it`, r.sigs.A.slice(0, 6).join(','));
+  });
+  answer.forEach(([proto, want], k) => {
+    const r = ansRes[k], tag = `answerer offering all with V.8, caller ${proto} without:`;
+    if (!r) { ok(false, `${tag} the call ran`); return; }
+    ok(r.up.A && r.up.B && r.up.A.protocol === proto && r.up.B.protocol === want, `${tag} ours starts ${want} and both connect`, JSON.stringify(r.up));
+    ok(r.rxA.includes('BANNER from the board\r\n') && r.rxB.includes('hi there\r'), `${tag} banner and echo exact`, JSON.stringify([r.rxA.slice(0, 40), r.rxB.slice(0, 40)]));
+  });
+  late.forEach((r, k) => {
+    const tag = [`answerer offering all with V.8, a V.23 caller silent for 4.7 s:`, `answerer offering V.34 and V.23, a V.23 caller silent for 6 s (the probe):`][k];
+    ok(r && r.up.A && r.up.B && r.up.B.protocol === 'V23', `${tag} ours starts V23 and both connect`, r && JSON.stringify(r.up));
+    ok(r && r.rxA.includes('BANNER from the board\r\n') && r.rxB.includes('hi there\r'), `${tag} banner and echo exact`, r && JSON.stringify([r.rxA.slice(0, 40), r.rxB.slice(0, 40)]));
+  });
+  if (ansControl) ok(!(ansControl.up.A && ansControl.up.B), 'answerer control, the listener deaf: a V.32bis caller does not connect', JSON.stringify(ansControl.up));
+  if (control) ok(!(control.up.A && control.up.B), 'automode control, the listener deaf: no connection with V.32bis', JSON.stringify(control.up));
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 })();

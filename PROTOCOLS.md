@@ -46,11 +46,18 @@ filter or timing recovery downstream.
 **The echo canceller** (`vendor/src/dsp/EchoCanceller.js`, ported from BinModem's
 `dsp/src/echo.rs`) is NLMS on the passband samples, driven by the modem's own
 transmit. It has a near run of 64 taps at lag 0 and a far run of 64 placed by a
-search out to 256 ms. The search scores what the near run LEAVES, because a near
+search out to 256 ms, or to the round trip V.34's Phase 2 measured (plus 32 ms) when
+that is longer, up to 1 s: an ATA's hybrid behind the internet reflects our signal a
+whole round trip back. The search scores what the near run LEAVES, because a near
 echo of a periodic signal (V.34's PP) correlates again a period later.
 - It adapts only in this end's training segment, which the far end must be silent
   through: V.32's first TRN (§5.4.2 note 3), V.34's Phase 3 PP and TRN, the call
-  modem's TRN only. The search runs over TRN alone.
+  modem's TRN only. The search runs over TRN's ECHO alone: it waits the canceller's
+  reach after TRN starts going out, so that every lag it tries reads TRN, not the S
+  before it (periodic, so it correlates at the wrong lag). V.32 and V.32bis reach the
+  round trip §5.4 measured (NT or MT). Without that wait, a real Conexant answering
+  our call modem through an ATA echoed us at 185 ms, behind NT of S, and the call
+  modem cancelled nothing (`v32-echo-check`).
 - A training that removed under 1 dB is undone, so taps that learnt only noise are
   not added back.
 - The receiver idles through this end's own conditioning signal and 160 samples
@@ -130,6 +137,16 @@ Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
   scale, about 11 dB above us. Use `bmLevelDb: -13` (CLAUDE.md; it read −11 when this was written), or its own echo buries our
   signal in its receiver and it retrains, which our receivers see as an error burst
   (no §7 retrain here, when this was written; V.32/V.32bis retrain now, §5).
+- **A lost packet is not a silence, but looks like one.** Over SIP a lost packet
+  arrives as 20 ms of one constant value (exact µ-law silence), and V.34's burst
+  detector took it for the far end falling silent. V34.js now treats such a run
+  inside a burst as a dropout (`DROP_MIN`) for up to 40 ms; V32.js and V32bis.js
+  likewise (there each hole ended the burst or read as an unsatisfactory line, and
+  the call retrained a rate down per hole). Do not hold any
+  detector through it unconditionally: BinModem's (and a digital far end's) real
+  silences are exact zeros too, and Phase 2's tone detectors held through them
+  broke start-up. The modem knows nothing of the transport (CLAUDE.md rule 8):
+  this is read from the audio alone.
 
 ---
 
@@ -224,6 +241,16 @@ the socket on a worker thread and costs N ms of round trip.
   Each was a fixed level set at our own and failed after 20 dB of loss; `bm-whole`
   holds them against BinModem at a modem's level. Our reach is now past
   BinModem's own: it does not connect to itself where ours fails toward it.
+
+- **Lost carrier ends the call (a modem's S10).** A protocol that exposes
+  `carrierOn` (V.21, Bell 103, V.22, V.22bis, V.23, V.32, V.32bis) has ModemDSP emit
+  `carrierLost` when it has been off for `carrierLossMs` (1.4 s) in data mode, or
+  at once when the protocol sets `lost` (V.22bis's failed retrain); the server,
+  `ModemLeg` and answer.js hang up on it. V.29 is left out: its bursts drop carrier
+  in normal operation. V.34 and V.90 have their own. `lost-carrier-check` holds it,
+  with a 1.2 s dropout that must end nothing. V.32 and V.32bis hold 109 ON through
+  a retrain (V.32 §5.5.2's note), whose silences ran 2.5 s with a real Conexant, for
+  up to 15 s from its start.
 
 ### Traps (shared by the receivers)
 
@@ -380,6 +407,29 @@ the backward channel's tones are 60 Hz apart, too close for a 20 ms window, and 
 answer tone ever reaches the answerer. With V.8 nothing changes, the answerer's
 first forward-channel signal being its mark.
 
+### The framer reads the bit's centre, and balances the two tones
+
+spandsp's framer reads each bit at 70 % of its length and accepts it only if the
+decision has held since 30 %. Through the owner's ATA the Conexant's V.23 forward
+channel arrives with its two edges about 0.2 bit apart and the space tone 3 dB
+below the mark, so the stability window failed and characters slipped (outbound
+V.23, run 2026-12-03_10-18-35). Each data bit is now a vote over the fifth of a bit
+that ends at its centre (the start bit seeds the phase at a half), and the mark/space decision weighs
+each tone against its own running level (`_lvl`, LVL_A) rather than the raw sums.
+The start bit keeps its 50 % seed. `fsk-timing-check` replays the call
+(`vectors/v23-conexant-forward.ulaw`) and needs both banners exact; the old
+framer, rebuilt in the harness, garbles it.
+
+### The answerer hears a V.23 caller after its answer tone
+
+V.25's automode has a V.23 caller wait silent until the answer tone stops, so our
+answerer, offering V.8, heard nothing until V.8 gave up, then probed V.22bis, V.21
+and Bell 103, never V.23 (inbound V23C rows, run 2026-12-03_09-24-35). Now when
+V.8 times out with `AutomodeListen` part-way through a tone, Handshake listens on
+for what it still needs (`pending`), and the probe chain holds V.23 and is
+filtered to the offered protocols (`_legacyProbes`). `v8-skip-check`'s late cases
+mute the caller for 4.7 s and 6 s.
+
 **Against BinModem** (`bm-fsk.js`, whole calls, real time): Bell 103 and V.21 in BOTH
 roles, text exact both ways; V.21's V.8 agrees as caller and answerer. V.23 has no
 BinModem counterpart.
@@ -390,6 +440,19 @@ it earns its place: our demodulator decodes its 55 bytes exactly, and
 error or a wrong baud — none of which a loopback can see, because both ends read
 the same constant. With mark and space swapped the loopback still connects and
 still passes data. → PROVENANCE.md for where the file came from.
+
+### V.23's carrier detector is §8.4's, in each channel's own band
+
+ON above −43 dBm0, OFF below −48, for the 1200 and the 75 bit/s channel alike.
+`CoherentFskDemodulator` measures power behind two cascaded band-passes on the
+channel (centre the tones' geometric mean, width twice their spacing, 200 Hz at
+least), with thresholds scaled by the filter's gain at the weaker tone: ON −44,
+OFF −48. It was spandsp's: a first difference of the whole signal at a −30 cutoff.
+The difference reads 390/450 Hz 10 dB low, so the answerer heard the caller only
+above −27 dBm0 (−37 the other way), and broadband, it came on for its own echo of
+the other channel down to −35. Now each end hears the other to −44/−46, and its own
+echo stays off below −22. `fsk-timing-check` holds the levels; the real Conexant
+capture there still decodes exact.
 
 ### Traps
 
@@ -478,6 +541,23 @@ hardware. Making the **originate** side work JS↔JS required:
    holds what it gets until NORMAL_OPERATION. spandsp counts that stage as 270 +
    765 ms from the start of the far end's scrambled ones and decoded nothing in
    it; a far end that starts its data inside it lost the data.
+7. **V.22bis's §6.4 retrain, both ways** (from libv90modem's `modem/v22bis.c`; BinModem
+   has none). In data at 2400 the demodulator watches for 50 bauds of S1's 00/11
+   alternation (also in its last training stages, so two ends retraining together
+   meet), clamps the decoder after 24, and on S1's end restarts the 1200 training
+   with the equaliser and the carrier loop's frequency reset. Both roles take the
+   16-way decisions 450 ms after S1 ends, S1111 at 600 ms, data at 800 ms. The
+   asking end resends S1 if no S1 answers within 1.2 s, or no 2400 sync within 2 s,
+   and gives the call up after ten (`lost: 'retrain failed'`, below). It asks on
+   `retrain()`, or on its own when the long-run error passes 0.49 (a boundary's
+   distance squared) for 1 s, not in data's first 2 s, or when its receiver has
+   been knocked out of NORMAL with the carrier still present. Text crosses after,
+   queued bytes waiting. Held by `v22-level-check` (forced both roles, noise bursts,
+   steady noise that must not retrain, and the loss watch off as the control) and
+   `lv-v90` §8 (libv90modem asking and answering).
+   A phase entered from the receive side used to lose its first 20 ms block, so
+   the answerer's start-up S1 went out for 80 ms, not 100, and the caller's pause
+   was 20 ms short; both are now the clause's (`bm-v22` unchanged).
 
 ### For real-modem interop
 
@@ -586,7 +666,9 @@ every mode, with and without V.8; development only, SKIPs without Rust).
   conditioning signal, the answer modem alternates A and C (AC — lines at 600 and
   3000 Hz, nothing at 1800) and the call modem repeats A (AA — a bare 1800 Hz).
   - Call modem: silent until 1 s of answer tone or the 600/3000 tones (note 1),
-    or straight to AA after V.8, whose ANSam was the answer tone. AA → first
+    or straight to AA after V.8, whose ANSam was the answer tone. The 1 s hold
+    bridges dips under 20 ms: ANSam's phase reversals, every 450 ms, broke it,
+    and a caller without V.8 never answered a V.8 modem. AA → first
     reversal in 600/3000 → CC 64 ± 2 T later → second reversal → NT, cease. On R1:
     S for NT, then the conditioning signal.
   - Answer modem: 75 ms after the answer tone, AC for an even count ≥ 128 T with
@@ -722,9 +804,10 @@ jumps the carrier phase.
   on any tilt, which weights S's 600 and 3000 Hz lines unequally. `bm-v32` holds
   the bridge's dispersive line (`disperse`, `lineFilter`) at 8 dB/1 ms and
   12 dB/2 ms, both roles, where our receive was garbage without it.
-- **An echo canceller** (§0), on every call. NT and MT are
-  measured but not used: the canceller places its far run by searching, not from
-  the round trip. Tested against BinModem, and over SIP against a real Conexant (§0.1).
+- **An echo canceller** (§0), on every call. NT or MT sets how far its search
+  reaches and how long it waits for TRN's echo. A retrain keeps the start-up's
+  taps: the line is the same, and a retrain's TRN can be shorter than the echo's
+  round trip. Tested against BinModem, and over SIP against a real Conexant (§0.1).
 - **TRN at §5.2.3's maximum, 8192T, for the start-up; 1280T in a retrain.** At the
   minimum, a real Conexant offered only 4800 in its R2, and slmodemd, which it
   trains with at 14 400 through the same ATA, sends about 8000 (DEVLOG).
@@ -788,6 +871,14 @@ script. Only the per-symbol bit→point path and the rate signal differ.
   procedure is in `V32bis.js`. R3 and E name the highest rate both ends
   advertise; the receiver codes at the rate the far end's E names.
   `setMaxRate(bps)` lowers this end's ceiling, before start-up.
+- **A V.32 far end (§1 e), Table 5's Note 1).** A rate signal with B4 or B8 at zero is
+  a V.32 modem's, and the call then runs by V.32: 4800 or 9600, R2, R3 and E in
+  Table 6/7/V.32's form (B4 clear, B8 only for the trellis both ends offered), and
+  9600 non-redundant — Figure 1/V.32's 16 points by `V32.js`'s own map — unless the
+  far end's B8 offered trellis, which is this file's 9600. The receiver codes 9600
+  as the far end's E's B8 says. Without this a V.32bis caller met a V.32 answerer
+  at 9600 with each end on a different code, and no byte came through.
+  `v32bistest`: both roles, the V.32 end's trellis off and on.
 - **Figure 2-5's states are scaled to Figure 2-1's energy.** The two are separate
   signal-space diagrams at different scales — mean energy 10 and 41 — and one modem
   has one line power, so the conditioning signal and the rate signals are scaled by
@@ -823,7 +914,21 @@ script. Only the per-symbol bit→point path and the rate signal differ.
   equaliser had settled, one took the call modem into data while BinModem waited
   for our E.
 - **§7's retrain is V.32's §5.5, and the first rate comes from the line,** as in
-  §5. §8's change of rate without a retrain is not implemented.
+  §5; `retrain()` asks for one.
+- **§8's rate renegotiation, both roles.** `renegotiate(bps)` sends the preamble
+  (call AA 56T + CC 8T, answer AC 56T + CA 8T), then R4 (that rate and every
+  enabled one below) with the scrambler from zero and the differential encoder from
+  the preamble's last symbol, until 64T have gone and R5 is heard, then E naming the
+  highest common rate and 24T of ones at it (convolutional encoder from zero). In
+  data the far preamble is the retrain cue (`RetrainWatch`) held at least 32T and
+  ending before 128T, at the reversal; 104 is clamped, the receiver slices the four
+  states with its data-mode loops running, reads R4 (then sends its own preamble
+  and R5: its own rates, whatever R4 says) or R5, and on the far E changes rate and
+  opens 24T later, emitting `retrained` with `renegotiated: true`. A renegotiation
+  not done in 3 s (libv90modem's T_RN) retrains. Not done: Note 2's no common rate,
+  which cannot happen while both keep 4800. `lv-v90` §9 holds it against
+  libv90modem's call-mode responder (the only one there is: BinModem treats it as a
+  retrain); `v32bistest` holds ours against ours, down and back up.
 - **An echo canceller, for a 2-wire line** (as V.32). Tested against BinModem, and
   over SIP against a real Conexant (§0.1).
 - **TRN at §5.2.3's maximum, 8192T, for the start-up; 1280T in a retrain** (as V.32:
@@ -837,6 +942,18 @@ Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
   its pattern jitter cost V.32bis 4 dB at 0 ppm. The second-order integrator
   carries the drift (TRK_TFREQ), so the proportional step only has to hold the
   instant (0.005).
+- **A Conexant after V.8 sends no S or S̄.** Its answerer's conditioning goes from
+  AC to TRN directly, so the S-to-S̄ reversal the acquisition hunts for never
+  comes, and the caller trained on noise and retrained (V.32bis outbound, run
+  2026-12-03_10-18-35). TRN's first 256T are scrambled ones, only states A and C:
+  two points on one axis. `V32Startup.trnAxis` finds that axis in the window
+  where S was expected (a line through the origin, both signs present, no point
+  near zero), and `_huntStartup` takes it as the reference (V32.js and V32bis.js).
+  The 180° it leaves open costs nothing: everything after TRN is differential.
+  The near-zero test is what keeps AC's tail into silence out (without it bm-v32's
+  2-wire callers came up at 4800). V32Preface also ends its wait when the far tone
+  has been gone 8 symbols, not only on a stand. `v32bistest`'s "without S" cases,
+  each with a negative control.
 
 ---
 
@@ -1018,9 +1135,14 @@ what `dsptest2` and `v34test` do, so all four stay covered.
   there, and the rotation detector's position overrules it where it has one. The
   change's edge is smeared: a shallow value before the dip must not reset the
   count of S behind it, and S̄ is confirmed by 4 of the next 6 back above +0.5.
+  With MD declared it finds MD's S̄ too, which at 20 dB the rotation detector never
+  confirmed (a Conexant, m25). That S̄ is counted and the hunt starts again behind
+  MD. It never reads MD itself: it needs a confirmed S run, or MD's rehunt.
 - **A wide search where the narrow one fails** (BinModem's): every alignment
   within ±40 symbols scored by correlating the raw samples with PP, and the best
-  three solved. Under heavy smear the dip can put PP a dozen symbols out.
+  three solved. Under heavy smear the dip can put PP a dozen symbols out. It
+  accepts a fit up to 0.03 (`PP_NOISY`), where the narrow search stops at 0.01:
+  a 20 dB line fits PP at 0.011–0.016 wherever it is put.
 - **The S hunt keeps going after a rejected candidate.** A rejected onset is
   stepped 4 symbols on and the next one is tried at once. It used to be tried on
   the next block, which brings 68 new symbols. So an onset that fired early, on
@@ -1136,7 +1258,8 @@ an interop receiver adds a measurement behind a transmitter that is already the
 Recommendation's.
 
 **Divergences, stated:** every recovery deadline is the clause's — §11.3.2.1.1's
-2800 ms for J, §11.4.2.1.1's 600 ms + RTD for the answer modem's Phase 4 S,
+2800 ms for J (plus two round trips: a Conexant at a 433 ms round trip sent its J
+2.82 s after its S-to-S̄, and 2.8 s alone retrained it), §11.4.2.1.1's 600 ms + RTD for the answer modem's Phase 4 S,
 §11.4.2's 2500 ms + RTD for E — and the action on expiry is the clause's, a
 retrain (§11.5, below; `_startupTimeout`). It is scheduled for the next block,
 only once Phase 2 has run (its INFO0s are what a retrain keeps), and at most twice
@@ -1219,14 +1342,19 @@ without Phase 2, PP or a silence, in the 4-point form whatever J asked.
   alternation over 24 symbols (`_sInData`), which scrambled data cannot hold. By
   then most of S's 128 symbols are gone, so the receiver rewinds 56 symbols in the
   buffer it keeps and takes them as a new burst's, from the equaliser it has. Our
-  own S follows the far end's S-to-S̄ (§11.6.1.2.2).
+  own S follows the far end's S-to-S̄ (§11.6.1.2.2), or comes 300 ms after S if no
+  S̄ was read (`RN_S_ANSWER`, libv90modem's). A lost S̄ once left the initiator to
+  time out into a retrain.
 - **Received data is held 56 symbols** (about 16 ms at 3429 baud) before the
   UART. That is how late S is found, and what was decoded of it is dropped.
 - **The rate**: each end's MP offers what its data-mode error allows, capped by
   `maxBps` for the one that begins.
 - **On its own**: a line worsened past the rate's bound (the slow error above
   0.16 per dimension, against the 0.125 a rate is chosen at) for a second is
-  renegotiated down. Past 0.29 it is a full retrain instead.
+  renegotiated down (`_stepDown`), to a rung with 3 dB to spare (`RX_DOWN_MARGIN`,
+  libv90modem's), at least one rung; at the lowest rung, a retrain. Stepping to the
+  rung that just fitted left a line that wandered 2 dB over its bound, or stepping
+  again at 3 dB. Past 0.29 it is a full retrain instead.
 - **Falling forward**: below the configured rate, and only where this end's own
   receiver stepped it down, a data-mode error that has left room for a higher
   rung for 5 s (its error at most 0.7 of that rung's bound) is renegotiated up,
@@ -1236,7 +1364,8 @@ without Phase 2, PP or a silence, in the 4-point form whatever J asked.
 - `bm-v34` [10]: BinModem renegotiates and we follow; we renegotiate and it
   follows; our line worsens to 55 dB and we step down in place; it worsens for
   five seconds and we step down, then back up to 33 600. Each in both roles, in about 400 ms, with text exact both ways after. `v34-retrain-check`
-  runs either end beginning, SynthLink against SynthLink.
+  runs either end beginning, SynthLink against SynthLink, a lost S̄, a line that
+  worsens 3 dB after a step down, and the lowest rung, each with a control.
 
 ### Rates, the ladder, and 33600 frame switching (§8.2 / §9.3.1)
 
@@ -1390,7 +1519,11 @@ text exact both ways, in both roles (`bm-v34` §3).
   and still did not come up retrains a symbol rate lower (`_beginRetrain`,
   `symbolRateFallbacks`), as a modem does: INFO0 and INFO1 stop offering it. It is
   what turns a failed 3429 into 31 200 at 3200. A Phase 3 failure does not count
-  yet (HANDOFF.md).
+  yet (HANDOFF.md). A retrain from DATA steps down too when our transmit ran under
+  3/4 of our receive: a Conexant through an ATA with a jitter buffer read us at
+  3429 as 16 800 or 21 600, renegotiated to 4800 and hung up (three of eight such
+  calls). The cost is a lower symbol rate after a retrain on a line genuinely worse
+  toward the far end. `v34-retrain-check` holds both, with a symmetric control.
 - **Delay sensitivity at 3429**: §0.1.
 - **Still different from d-modem**: it sends MP Type 1 (precoder coefficients for
   the far transmitter), asks pre-emphasis 6, max data rate 9 and power reduction
@@ -1990,10 +2123,34 @@ bit and no phantom bytes while the codeword stream runs continuously. Downstream
 TX level is full-amplitude PCM (RMS ≈ 0.37, peak 0.98), unlike the 0.155 RMS
 (−10 dBm0) of the modulated protocols — correct, because the codewords *are* the samples.
 
+- **The upstream symbol rate is the digital modem's to allow, not ours to assume.**
+  Table 10 bits 34:36 name 3000, 3200 or 3429, and 3429 only where INFO0d bit 40
+  (Table 7) allows it; the analogue modem asks for 3200 otherwise (3000 where
+  INFO1d gives 3200 no rate), runs its upstream there, and applies INFO1d's
+  pre-emphasis and power reduction for that rate; the digital modem receives at
+  whatever INFO1a named. Ours always asked for 3429, which our own digital modem
+  and BinModem's both took although BinModem's INFO0d does not allow it — a choice
+  both ends shared, invisible to every round trip. Netstalgia's digital modem
+  (libv90modem, which takes 3000 or 3200 only) hung up the moment its Phase 3
+  began. Against BinModem our upstream is now 31 200 at 3200 rather than 33 600;
+  that is its own declaration. `v90test` runs a digital modem with bit 40 clear.
+
+- **The digital modem's Jd waits for the S that answers it.** §9.3.1.5 repeats Jd
+  until the analogue modem's §9.3.2.7 S; ours counted "two S runs since Phase 3
+  began", and libv90modem's analogue Phase 3 holds an S-like run before its Jd, so
+  ours sent one Jd (9 ms) and moved on and it ended with no Jd. Now only an S
+  confirmed after our Jd began, still running and 32 symbols long, counts.
+- **V.8 "no-deal" clears down.** When the JM leaves nothing in common, Handshake
+  emits `handshake-failed` (`no-deal`) rather than starting the last protocol it
+  offered, which the far end has just declined: a real modem's NO CARRIER, and the
+  owner's choice of typical modem behaviour. V.8 timeouts and plain ANS still fall
+  back as before. `lv-v90` §5 holds it (V.90 alone against a V.34-only server).
+
 ### Deliberately out of scope (documented, not hidden)
 
 - **Line probing and ranging are sent but not measured** (§9.2). U_INFO, the
-  upstream symbol rate and the MD length are negotiated, and the DIL descriptor is
+  upstream symbol rate (since 2026-12-02; before, the analogue modem always named
+  3429, see the trap below) and the MD length are negotiated, and the DIL descriptor is
   the analogue modem's own choice as §8.4.1 leaves it, but INFO1d's projected
   rates and INFO1a's frequency offset are declared from what each end can run
   rather than from anything measured.
@@ -2089,6 +2246,47 @@ echo-free.
 
 Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
 
+- **The analogue modem waits for R̄ before it reads TRN2d.** A real digital modem
+  (dialled through sip2sip, capture 2026-12-03_17-01-32) put one zero symbol between
+  DIL and Ri. Our analogue modem took the first group that was not R as TRN2d, so
+  it never looked for R̄, sent CPt for 29 s and the far end waited on CP. A group
+  that is not R now counts only after R̄. `v90-phase4-signal-check` injects the zero
+  and needs data; its control, the old rule, never sees R̄.
+- **R and R̄ are read as libv90modem reads them.** A group is R (or R̄) when five of
+  its six symbols match, not all six; R̄ counts only after two R groups; TRN2d
+  starts 24T after R̄'s first group (§9.4.1.2) rather than at the first group that
+  is neither. `v90-phase4-signal-check` zeroes one symbol of every R̄ group (control:
+  all six required, R̄ never seen) and two of R̄'s second group. Starting TRN2d at
+  the wrong group does no harm today, since only the MP hunt reads it, so that case
+  has no control; it will matter if CP is ever designed from TRN2d's noise.
+- **The DIL reader steps over damage in place.** A group that does not fit (a hit
+  symbol, or a lost packet's silence, up to two packets) moves the reader on by a
+  group, as libv90modem reads through a bad DIL symbol; two spoiled groups in a row
+  end the DIL, and nothing later is read as DIL. The old reader kept its place on a
+  miss, so it found the DIL again only where the repetition lined up with it again
+  (up to a repetition: 0.45 s on the test's 594-group DIL, 0.16 s in the test),
+  handing those groups to the R reader meanwhile.
+  `v90-phase4-signal-check`: a flipped sign and a lost packet, each chosen in the
+  first pass with no DIL group at the R reader; the control is the old reader.
+- **The analogue modem's start-up has a deadline.** Data mode within 15 s plus five
+  round trips of INFO1a (libv90modem's bound), else §9.5's start-up retrain, at
+  most START_RETRAINS a call (`P34_DEADLINE`). Before it, a stalled Phase 4 sat
+  until the far end hung up. `v90-retrain-check`'s "Phase 4 stalled" (the digital
+  modem never reads CPt; control: no deadline, no connection in 70 s).
+- **A retrain's start-up has the same deadline, and still hears the far end's tone.**
+  A retrain's instance is "retraining" until it is ready, and that flag once
+  switched both off, so a retrain that stalled (DIL swamped by noise) sat for ever.
+  `_resumed` (set in `resumeFrom`) lets both run, on the call's START_RETRAINS.
+- **Ja ends at the end of Sd even when S̄d was not read.** §9.3.2.4 ends Ja on the
+  Sd-to-S̄d transition; in noise `sdMatches` misses S̄d, Ja ran over TRN1d and Jd,
+  the digital modem never heard S, and both ends held Jd for ever. The first group
+  past Sd, or a Jd that passes its CRC, counts as the transition.
+- **The analogue modem watches its own receiver in data mode** (libv90modem's
+  `line_watch`). The slicer's error against the constellation's design noise
+  (closest levels / `DIL.SPACING`, not a measured noise: over SIP that is ±1 LSB):
+  2× for 1 s renegotiates down on the noise read (a retrain if the level moved 3 dB
+  or a step down did not help), 16× for 250 ms retrains, ¼ for 5 s after a step
+  down goes back up. `v90-reneg-check`'s last three cases, each with a control.
 - **V.90's calling side reports INFO0a, not INFO0c.** The analogue modem is the
   originate side but plays the ANSWER modem's part in §9.2 — the same mirror
   `setPhase2Profile` exists for, and the same mistake it prevents.
@@ -2562,7 +2760,9 @@ set, as V.250 has them, and kept in the browser's prefs.
 **A far end without V.42** is found by the detection phase itself, as a real
 modem finds it: the caller's T400 runs out with no ADP, the answerer's with no
 ODP, or the far end's terminal is heard typing (16 characters of text back to
-back). The bit stream then carries start-stop characters, framed and deframed
+back). A V.22 or V.22bis answerer's T400 is 750 ms longer: the caller's data mode
+begins 765 ms after it hears our SB1, a round trip after ours, and over a SIP path
+its ODP came about 700 ms in. The bit stream then carries start-stop characters, framed and deframed
 in `ErrorControl.js` by ONE deframer from the detection phase's own bits onward,
 so a far end that started typing at once loses nothing at the change. Called
 that way, the far end's terminal sees our ODP's DC1s before our text, which is

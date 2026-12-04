@@ -45,7 +45,11 @@ foreach ($r in $rows) {
   $mode = 'V.8'
   if ($r.'answer options' -match '--v8 off' -or $proto -eq 'Bell103') { $mode = 'no V.8' }
   elseif ($r.AT -match 'AT\+MS=[^,;]+,0') { $mode = 'probe' }
+  # The line, when the plan made it poorer (degraded.txt), keys a row of its own.
+  $cond = ([regex]::Matches($r.'answer options', '--(rx-gain|tx-gain|noise|sim|jitter) \S+') | ForEach-Object { $_.Value -replace '^--', '' }) -join ' '
   $ok = ($r.connect -eq 'CONNECT') -and ($r.echo -eq 'ok') -and ($r.'flood ok' -eq 'ok') -and ($r.bye -eq 'ok')
+  # Mid-call steps (m24-check.txt) pass only if the echo came back after them.
+  if ($r.steps) { $cond = "$cond [$($r.steps)]".Trim(); $ok = $ok -and ($r.'mid-call' -match 'echo ok$') }
   $rate = ''
   $nn = '{0:D2}' -f [int]$r.n
   $log = Get-ChildItem -Path (Join-Path $runDir.FullName $nn) -Recurse -Filter 'call.log' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -57,19 +61,19 @@ foreach ($r in $rows) {
     if ($d.Count) { $last = $d[$d.Count - 1]; $rate += " (tx $($last.Groups[1].Value) / rx $($last.Groups[2].Value))" }
     if ($text -match 'start-up failed at (\d+) baud') { $rate += ", fell back from $($Matches[1]) baud" }
   }
-  $calls += ,[pscustomobject]@{ n = [int]$r.n; proto = $proto; mode = $mode; key = "$proto $mode"; ok = $ok; result = $r.result; rate = $rate }
+  $calls += ,[pscustomobject]@{ n = [int]$r.n; proto = $proto; mode = $mode; key = "$proto $mode $cond".Trim(); ok = $ok; result = $r.result; rate = $rate }
 }
 
 $out = @()
-$out += "SynthLink against the real modem, every protocol, with and without V.8: run $($runDir.Name)"
+$out += "SynthLink against the real modem ($(Split-Path $Plan -Leaf)): run $($runDir.Name)"
 $out += ''
-$out += ('{0,-16} {1,-7} {2}' -f 'protocol', 'passed', 'each call')
+$out += ('{0,-40} {1,-7} {2}' -f 'protocol', 'passed', 'each call')
 $all = $true
 foreach ($g in ($calls | Group-Object key)) {
   $passed = @($g.Group | Where-Object { $_.ok }).Count
   if ($passed -ne $g.Count) { $all = $false }
   $each = ($g.Group | ForEach-Object { if ($_.ok) { "ok $($_.rate)" } else { "FAIL $($_.result) $($_.rate)" } }) -join ' | '
-  $out += ('{0,-16} {1,-7} {2}' -f $g.Name, "$passed of $($g.Count)", $each)
+  $out += ('{0,-40} {1,-7} {2}' -f $g.Name, "$passed of $($g.Count)", $each)
 }
 $out += ''
 $out += $(if ($all) { 'Every call passed: connect, echo, flood exact, hang-up.' } else { 'Not every call passed: see the FAIL lines, and results.csv.' })

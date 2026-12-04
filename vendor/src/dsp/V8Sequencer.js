@@ -173,6 +173,8 @@ const ANSAM_PEAK = TONE_AMP * 1.2 / Math.sqrt(1.02);
 // its data, and after 26 dB of loss it arrived at −45.
 const ANS_PURITY = 0.5;
 const ANS_FLOOR = 0.00155;
+// ANSam's 15 Hz modulation is 20 % deep (V.8 §5.1); below half that the tone is plain ANS.
+const AM_DEPTH_MIN = 0.1;
 const ANSAM_AM_FREQ = 15;
 const ANSAM_REVERSAL_MS = 450;
 
@@ -380,7 +382,18 @@ class V8Sequencer extends EventEmitter {
     // initializes V.21 TX on ch1 and starts pumping CM.
     if (this._state === ST.HEARD_ANSAM) {
       this._stateTimer -= len;
+      this._ansEnvelope(samples);
       if (this._stateTimer <= 0) {
+        // §5.1/V.8: ANSam is ANS modulated at 15 Hz, 20 %. Without it the answerer
+        // is V.25's, and CM would go to a modem that cannot read it.
+        const depth = this._amDepth();
+        if (depth < AM_DEPTH_MIN) {
+          log.info(`${this._tag} V.8: plain ANS (15 Hz depth ${depth.toFixed(3)}) — not V.8`);
+          this._fskTxOn = false;
+          this._setState(ST.PARKED);
+          this.emit('non-v8');
+          return;
+        }
         this._originateStartCm();
       }
     }
@@ -573,6 +586,28 @@ class V8Sequencer extends EventEmitter {
 
     // Negotiation watchdog — overall.
     this._negTimer = Math.round(CM_WAIT_TIMEOUT_MS * SR / 1000);
+  }
+
+  /** The tone's envelope through Te, as 1 ms means of |x|. */
+  _ansEnvelope(samples) {
+    const e = this._env || (this._env = { acc: 0, k: 0, pts: [] });
+    for (let i = 0; i < samples.length; i++) {
+      e.acc += Math.abs(samples[i]);
+      if (++e.k === SR / 1000) { e.pts.push(e.acc / e.k); e.acc = 0; e.k = 0; }
+    }
+  }
+
+  /** The envelope's 15 Hz component against its mean: ANSam's is 0.2, plain ANS's 0. */
+  _amDepth() {
+    const pts = (this._env && this._env.pts) || [];
+    this._env = null;
+    if (pts.length < 200) return 1;            // too little to judge: assume V.8
+    let m = 0;
+    for (const v of pts) m += v;
+    m /= pts.length;
+    let re = 0, im = 0;
+    for (let i = 0; i < pts.length; i++) { const a = 2 * Math.PI * ANSAM_AM_FREQ * i / 1000; re += (pts[i] - m) * Math.cos(a); im -= (pts[i] - m) * Math.sin(a); }
+    return m > 0 ? 2 * Math.hypot(re, im) / pts.length / m : 1;
   }
 
   _driveOriginateCi(samples) {

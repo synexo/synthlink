@@ -1,0 +1,44 @@
+# Every protocol on a poorer line than the gateway's own, with V.8 as in
+# all-protocols.txt (Bell 103 without), once per line: tools\sip\test-all.ps1
+# -Plan tools\sip\plans\degraded.txt prints the table, one row per protocol and line.
+#
+#   loss 20      20 dB more each way (--tx-gain/--rx-gain): each end hears the other
+#                near −30 dBm0, a long local loop.
+#   noise        10 dB of loss and white noise at −50 dBm0 on both directions, about
+#                30 dB under the signal: V.34 and V.32bis must come up lower, not fail.
+#   internet     the product's 60 ms buffer, then 60 ms ± 20 of delay and 0.5 % lost
+#                packets each way (as plans\internet.txt's middle rung).
+# V.21, Bell 103 and V.23 run no error control here, so a lost packet is a lost or
+# wrong character that nothing resends: their internet rung has no loss (a byte-exact
+# flood across 0.5 % loss is not something any modem without V.42 can give).
+# V.90's downstream is codewords, which gain and noise destroy: it takes loss and
+# noise on its upstream only (answer.js leaves its transmit alone).
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V21 --tx-gain -20 --rx-gain -20                   | AT&F;ATX0;AT+MS=V21,1  | 1  | 1
+--proto V21 --tx-gain -10 --rx-gain -10 --noise -50       | AT&F;ATX0;AT+MS=V21,1  | 1  | 1
+--proto V21 --jitter 60 --sim delay=60,jitter=20 | AT&F;ATX0;AT+MS=V21,1  | 1  | 1
+--proto Bell103 --v8 off --tx-gain -20 --rx-gain -20      | AT&F;ATX0;AT+MS=B103,0 | 1  | 1
+--proto Bell103 --v8 off --tx-gain -10 --rx-gain -10 --noise -50 | AT&F;ATX0;AT+MS=B103,0 | 1 | 1
+--proto Bell103 --v8 off --jitter 60 --sim delay=60,jitter=20 | AT&F;ATX0;AT+MS=B103,0 | 1 | 1
+--proto V22 --tx-gain -20 --rx-gain -20                   | AT&F;ATX0;AT+MS=V22,1  | 2  | 1
+--proto V22 --tx-gain -10 --rx-gain -10 --noise -50       | AT&F;ATX0;AT+MS=V22,1  | 2  | 1
+--proto V22 --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0;AT+MS=V22,1  | 2  | 1
+--proto V22bis --tx-gain -20 --rx-gain -20                | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1
+--proto V22bis --tx-gain -10 --rx-gain -10 --noise -50    | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1
+--proto V22bis --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0;AT+MS=V22B,1 | 4 | 1
+--proto V23 --tx-gain -20 --rx-gain -20                   | AT&F;ATX0;AT+MS=V23C,1 | 2  | 1
+--proto V23 --tx-gain -10 --rx-gain -10 --noise -50       | AT&F;ATX0;AT+MS=V23C,1 | 2  | 1
+--proto V23 --jitter 60 --sim delay=60,jitter=20 | AT&F;ATX0;AT+MS=V23C,1 | 2  | 1
+--proto V32 --tx-gain -20 --rx-gain -20                   | AT&F;ATX0;AT+MS=V32,1  | 8  | 1
+--proto V32 --tx-gain -10 --rx-gain -10 --noise -50       | AT&F;ATX0;AT+MS=V32,1  | 8  | 1
+--proto V32 --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0;AT+MS=V32,1  | 8  | 1
+--proto V32bis --tx-gain -20 --rx-gain -20                | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V32bis --tx-gain -10 --rx-gain -10 --noise -50    | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V32bis --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0;AT+MS=V32B,1 | 8 | 1
+--proto V34 --tx-gain -20 --rx-gain -20                   | AT&F;ATX0              | 16 | 1
+--proto V34 --tx-gain -10 --rx-gain -10 --noise -50       | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0              | 16 | 1
+--proto V90 --rx-gain -20                                 | AT&F;ATX0              | 16 | 1
+--proto V90 --rx-gain -10 --noise -50                     | AT&F;ATX0              | 16 | 1
+--proto V90 --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0              | 16 | 1

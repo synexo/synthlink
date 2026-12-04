@@ -350,8 +350,9 @@ function wholeModem(role, protocol, opts = {}) {
   // What the server and the browser bundle load — the shipped settings, the
   // clean-link relaxations included — so the harness tests what ships.
   const config = require(path.join(ROOT, 'vendor', 'synthlink-config'));
-  config.modem.native.protocolPreference = [protocol];
-  config.modem.native.v8ModulationModes = [protocol];
+  // opts.offer: a calling modem's whole list (a SIP dial's callOffer), best first.
+  config.modem.native.protocolPreference = (opts.offer || [protocol]).slice();
+  config.modem.native.v8ModulationModes = (opts.offer || [protocol]).slice();
   // A web call's per-protocol switches (config/site.json); both on unless asked,
   // and set on every call because the config outlives it.
   config.modem.native.enableV8 = opts.v8 !== false;

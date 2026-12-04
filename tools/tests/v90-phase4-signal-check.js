@@ -213,5 +213,141 @@ ok(D._cpApplied, 'the digital modem configured its downstream from the CP it rea
 eq(D.constellationSet.length, cps[0].constellations.length,
    'the constellation count is recovered from the sequence, not agreed in advance');
 
+// ── A zero symbol in the first group Phase 4 reads (a real digital modem over
+// sip2sip sent one at the DIL-to-Ri seam; the DIL reader now absorbs a spoiled group
+// there, so it goes in Ri's second group). The control rebuilds the old rule (first
+// non-R group is TRN2d), which never saw R̄ and stayed in CPt. ─────
+function seamCall(oldRule) {
+  const a = new V90('originate'), d = new V90('answer');
+  a.setV8Complete(true); d.setV8Complete(true);
+  const p4 = d._p4Symbol.bind(d); let seam = false, ri = 0;
+  d._p4Symbol = function () {
+    const v = p4();
+    if (this._p4Stage === 'ri' && ri++ === 6) { seam = true; return 0; }
+    return v;
+  };
+  if (oldRule) {
+    const f = a._p4Downstream.bind(a);
+    a._p4Downstream = function (v) {
+      if (this._p4Stage === 'r' && this._rPolarity === null && Array.from(v).some((x) => Math.abs(x) < 1)) {
+        this._p4Stage = 'mp'; this._p4StageSyms = 0; this._p4Bits.length = 0; this._p4Scan = 0;
+        this.coderT.reset(); this._desT.fill(0);
+      }
+      return f(v);
+    };
+  }
+  const rx = [];
+  a.on('data', (b) => rx.push(...b));
+  let wrote = false;
+  for (let t = 0; t < 2500 && rx.length < 6; t++) {
+    const x = a.generateAudio(N), y = d.generateAudio(N);
+    a.receiveAudio(y); d.receiveAudio(x);
+    if (d._ready && !wrote) { wrote = true; d.write(Buffer.from('seam\r\n')); }
+  }
+  return { seam, rbar: a._rbarSeen, text: Buffer.from(rx).toString('latin1') };
+}
+console.log('\n[a zero symbol in the first group Phase 4 reads]');
+{
+  const r = seamCall(false);
+  ok(r.seam, 'the digital modem sent the zero symbol in Ri');
+  ok(r.rbar, 'the analogue modem still found the R-to-R̄i transition');
+  eq(r.text, 'seam\r\n', 'and the call carries data');
+  const c = seamCall(true);
+  ok(!c.rbar && c.text === '', 'NEGATIVE CONTROL: the old rule never sees R̄ and carries nothing');
+}
+
+// Symbols zeroed inside R̄ (`zero(k)`: the k-th R̄ symbol). One per group: read 5 of 6,
+// as libv90modem does; the control turns a damaged group into nothing, as the
+// all-six rule did. Two in the second group: the call must survive it. No control:
+// TRN2d begun early does no harm here, the MP hunt finds its sync wherever it starts.
+function hurtCall(zero, wrap) {
+  const a = new V90('originate'), d = new V90('answer');
+  a.setV8Complete(true); d.setV8Complete(true);
+  const p4 = d._p4Symbol.bind(d); let k = 0, hit = 0;
+  d._p4Symbol = function () {
+    const v = p4();
+    if (this._p4Stage === 'rbari' && zero(k++)) { hit++; return 0; }
+    return v;
+  };
+  if (wrap) { const f = a._p4Downstream.bind(a); a._p4Downstream = function (v) { return f(wrap(this, v)); }; }
+  const rx = [];
+  a.on('data', (b) => rx.push(...b));
+  let wrote = false;
+  for (let t = 0; t < 2500 && rx.length < 6; t++) {
+    const x = a.generateAudio(N), y = d.generateAudio(N);
+    a.receiveAudio(y); d.receiveAudio(x);
+    if (d._ready && !wrote) { wrote = true; d.write(Buffer.from('hurt\r\n')); }
+  }
+  return { hit, rbar: a._rbarSeen, text: Buffer.from(rx).toString('latin1') };
+}
+const damaged = (v) => Array.from(v).some((x) => Math.abs(x) < 1);
+console.log('\n[one symbol of every R̄ group lost]');
+{
+  const one = (k) => k % 6 === 4;
+  const r = hurtCall(one);
+  ok(r.hit === 4, `one symbol zeroed in each of R̄'s four groups (${r.hit})`);
+  ok(r.rbar, 'R̄ is still found (five of six)');
+  eq(r.text, 'hurt\r\n', 'and the call carries data');
+  const c = hurtCall(one, (a, v) => (a._p4Stage === 'r' && damaged(v) ? new Float64Array(6) : v));
+  ok(!c.rbar && c.text === '', 'NEGATIVE CONTROL: all six required, R̄ is never seen');
+}
+console.log('\n[two symbols of R̄\'s second group lost]');
+{
+  const two = (k) => k === 7 || k === 9;
+  const r = hurtCall(two);
+  ok(r.hit === 2 && r.rbar, 'R̄ found with its second group unreadable');
+  eq(r.text, 'hurt\r\n', 'TRN2d counted from R̄: the call carries data');
+}
+
+// The DIL read through damage (`spoil(segment, syms)`, early, before every position
+// has been read): one sign flipped, then a lost packet (160 symbols of silence). The
+// control is the old reader, which kept its place on a group that did not fit: it
+// found the DIL again only a whole repetition later, its groups meanwhile handed to
+// Phase 4's R reader.
+function dilCall(spoil, oldRule) {
+  const a = new V90('originate'), d = new V90('answer');
+  a.setV8Complete(true); d.setV8Complete(true);
+  const load = d._loadDilSegment.bind(d); let seg = 0;
+  // Copies: the digital modem reuses its segment objects on every repetition.
+  d._loadDilSegment = function () { load(); this.txDilSyms = this.txDilSyms.map((x) => ({ ...x })); spoil(seg++, this.txDilSyms); };
+  if (oldRule) {
+    const f = a._dilRead.bind(a);
+    // The old reader: a group that does not fit is not DIL, and the place stays put.
+    a._dilRead = function (v) {
+      const p = this._dilPos, n = (this._dilMiss || 0) + (this._dilGap || 0), r = f(v);
+      if ((this._dilMiss || 0) + (this._dilGap || 0) === n && !this._dilOver) return r;
+      this._dilPos = p; this._dilMiss = this._dilGap = 0; this._dilOver = false;
+      return false;
+    };
+  }
+  const rd = a._dilRead.bind(a), p4 = a._p4Downstream.bind(a);
+  let groups = 0, at = 0, toR = 0;
+  a._dilRead = function (v) { groups++; const r = rd(v); if (this._dilChosen && !at) at = groups; return r; };
+  a._p4Downstream = function (v) { if (!this._rPolarity && !at) toR++; return p4(v); };
+  const rx = [];
+  a.on('data', (b) => rx.push(...b));
+  let wrote = false;
+  for (let t = 0; t < 2500 && rx.length < 5; t++) {
+    const x = a.generateAudio(N), y = d.generateAudio(N);
+    a.receiveAudio(y); d.receiveAudio(x);
+    if (d._ready && !wrote) { wrote = true; d.write(Buffer.from('dil\r\n')); }
+  }
+  return { chosen: a._dilChosen, at, toR, L: a._dilSent.length / 6, text: Buffer.from(rx).toString('latin1') };
+}
+const flip = (n, syms) => { if (n === 3) { const s = syms.reduce((b, x) => (x.ucode > b.ucode ? x : b)); s.sign = -s.sign; } };
+let gapLeft = 160;
+const lose = (n, syms) => { if (n >= 3) for (const x of syms) if (gapLeft > 0) { x.ucode = 0; gapLeft--; } };
+for (const [what, spoil] of [['one DIL symbol\'s sign flipped', flip], ['a lost packet inside the DIL', lose]]) {
+  console.log(`\n[${what}]`);
+  gapLeft = 160;
+  const r = dilCall(spoil, false);
+  ok(r.chosen && r.at < r.L + 60, `read through in its first pass: chosen at group ${r.at} of a ${r.L}-group DIL`);
+  ok(r.toR === 0, `no DIL group handed to the R reader (${r.toR})`);
+  eq(r.text, 'dil\r\n', 'and the call carries data');
+  gapLeft = 160;
+  const c = dilCall(spoil, true);
+  ok(c.at >= c.L + 60 && c.toR > 0, `NEGATIVE CONTROL: the old reader needed another pass (group ${c.at}) and handed ${c.toR} DIL groups to the R reader`);
+}
+
 console.log(`\n${fail === 0 ? '=== ALL PASS ✅ ===' : '=== FAILURES ❌ ==='} ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

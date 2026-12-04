@@ -1,0 +1,14 @@
+# V.32bis and V.32 across a simulated internet, after m13 (V32.js/V32bis.js ride
+# out lost packets; the answer modem retrains after 6 s of unanswered R1). About
+# ten minutes. Loss toward us (dir=rx) tests our receiver; toward the ATA (dir=tx),
+# the caller's, and our retrain if it misses our R1.
+#
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-internet.ps1 -Port COM10 -Plan tools\sip\plans\v32-wan.txt
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V32bis --jitter 60                                            | AT&F;ATX0;AT+MS=V32B,1 | 8 | 1
+--proto V32bis --jitter 60 --sim delay=60,jitter=40                   | AT&F;ATX0;AT+MS=V32B,1 | 8 | 1
+--proto V32bis --jitter 60 --sim delay=60,jitter=20,loss=1,dir=rx     | AT&F;ATX0;AT+MS=V32B,1 | 8 | 1
+--proto V32bis --jitter 60 --sim delay=60,jitter=20,loss=1,dir=tx     | AT&F;ATX0;AT+MS=V32B,1 | 8 | 1
+--proto V32bis --jitter 60 --sim delay=60,jitter=30,loss=1,burst=3    | AT&F;ATX0;AT+MS=V32B,1 | 8 | 1
+--proto V32 --jitter 60 --sim delay=60,jitter=20,loss=1               | AT&F;ATX0;AT+MS=V32,1  | 8 | 1

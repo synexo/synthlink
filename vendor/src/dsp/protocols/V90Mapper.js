@@ -146,10 +146,14 @@ function buildConstellation(mask, arrived) {
   // levels they ARRIVE at, which `arrived` gives, per Ucode, where the route moves
   // them (a pad, the other law, a robbed bit): the analogue modem's DIL measures it.
   const magOf = (u) => (arrived ? arrived[u] : MAG[u]);
+  const ascMag = members.map((u, l) => ({ u, l, mag: magOf(u) })).sort((a, b) => a.mag - b.mag);
+  // The closest two levels, the quietest against its own negative included.
+  let dmin = ascMag.length ? 2 * ascMag[0].mag : 0;
+  for (let i = 1; i < ascMag.length; i++) dmin = Math.min(dmin, ascMag[i].mag - ascMag[i - 1].mag);
   return {
     mask, members, M: members.length, labelToUcode: members, ucodeToLabel: byUcode,
     // magnitudes in ascending order with their labels, for nearest-level slicing
-    ascMag: members.map((u, l) => ({ u, l, mag: magOf(u) })).sort((a, b) => a.mag - b.mag),
+    ascMag, dmin,
   };
 }
 
@@ -166,7 +170,7 @@ function sliceLevel(C, signedValue) {
   }
   let best = lo;
   if (lo > 0 && Math.abs(a[lo - 1].mag - mag) <= Math.abs(a[lo].mag - mag)) best = lo - 1;
-  return { label: a[best].l, positive };
+  return { label: a[best].l, positive, err: mag - a[best].mag };
 }
 
 // ─── Default downstream constellation ────────────────────────────────────────
@@ -533,11 +537,14 @@ class V90Coder {
     const { K, S, Sr, layout } = this.cfg;
     const labels = new Array(6);
     const signs = new Array(6);
+    let e = 0;
     for (let i = 0; i < 6; i++) {
       const s = sliceLevel(this.C[i], values[i]);
       labels[i] = s.label;
       signs[i] = s.positive;
+      e += s.err * s.err;
     }
+    this.frameErr = e;                       // the decisions' squared error, for the line watch
     const bits = new Array(this.cfg.D).fill(0);
 
     if (Sr === 0) {

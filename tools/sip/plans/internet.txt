@@ -1,0 +1,48 @@
+# The real modem calling SynthLink across a simulated internet: each protocol the
+# caller is forced to, against degrees of delay, jitter and loss. tools\sip\
+# test-internet.ps1 runs it and prints a table, one row per protocol and line.
+#
+# Every line but the first of each protocol runs answer.js with the product's
+# playout buffer (--jitter, as config/site.json's sipJitterBufferMs) and, from the
+# third, a simulated internet between the gateway and the modem in both directions
+# (--sim, as sipSimulateInternet): each packet late by delay + up to jitter ms,
+# and loss % of them dropped. (Run 2026-12-02_17-00-10 had each packet's jitter
+# its own, so reordered; lib/sip/netsim.js now keeps them in order unless
+# reorder=1. plans\internet-split.txt tells the two, and the directions, apart.)
+# The steps separate the causes:
+#   plain           no buffer, no internet: the control; this worked before
+#   buffer          the 60 ms buffer alone, no internet
+#   delay 30/60     a fixed delay only (round trip grows by twice it), no jitter
+#   jitter 20/40    delay 60 and jitter on top
+#   buffer 100      jitter 40 behind a deeper buffer: depth, or the modem?
+#   loss 0.5        delay 60, jitter 40 and 1 packet in 200 lost
+# The caller is the Conexant, forced with AT+MS after AT&F below V.34; V34 is plain
+# AT&F with answer.js offering V.34 alone in V.8 (as all-protocols.txt); "auto" is AT&F
+# (V.90 if it can, as a user's modem does) with answer.js offering everything.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto auto                                                  | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60                                      | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=30                       | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60                       | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=20             | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=40             | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 100 --sim delay=60,jitter=40            | AT&F;ATX0              | 16 | 1
+--proto auto --jitter 60 --sim delay=60,jitter=40,loss=0.5    | AT&F;ATX0              | 16 | 1
+--proto V34                                                   | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60                                       | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=30                        | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60                        | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=20              | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=40              | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 100 --sim delay=60,jitter=40             | AT&F;ATX0              | 16 | 1
+--proto V34 --jitter 60 --sim delay=60,jitter=40,loss=0.5     | AT&F;ATX0              | 16 | 1
+--proto V32bis                                                | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V32bis --jitter 60                                    | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V32bis --jitter 60 --sim delay=60                     | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V32bis --jitter 60 --sim delay=60,jitter=40           | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V32bis --jitter 60 --sim delay=60,jitter=40,loss=0.5  | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V22bis                                                | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1
+--proto V22bis --jitter 60                                    | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1
+--proto V22bis --jitter 60 --sim delay=60,jitter=40           | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1
+--proto V22bis --jitter 60 --sim delay=60,jitter=40,loss=0.5  | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1

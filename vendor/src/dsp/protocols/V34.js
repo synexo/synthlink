@@ -101,7 +101,7 @@ const V34Phase4 = require('./V34Phase4');
 // redefining them, and V90.js's analogue modem transmits through this class, so
 // this serves both. See V34Phase3.js for the clause-by-clause order.
 const P3 = require('./V34Phase3');
-const { EchoCanceller, MAX_LAG: EC_MAX_LAG, FIND_SAMPLES: EC_FIND, SETTLE_SAMPLES: EC_SETTLE } = require('../EchoCanceller');
+const { EchoCanceller, FIND_SAMPLES: EC_FIND, SETTLE_SAMPLES: EC_SETTLE } = require('../EchoCanceller');
 // Phase 2's signals, §10.1.2: tones A and B with their 180° reversals, the INFO
 // sequences and their 600 bit/s DPSK, and Table 17's L1 / L2 probing signal. The
 // procedure §11.2 builds from them is below — same division as Phase 3.
@@ -148,6 +148,10 @@ function resolveRateName() {
   if (typeof sel === 'string' && RATE_CONFIGS[sel]) return sel;
   if (typeof sel === 'number' && RATE_ALIASES[sel]) return RATE_ALIASES[sel];
   if (typeof sel === 'string' && RATE_ALIASES[+sel]) return RATE_ALIASES[+sel];
+  // Any other ceiling a caller gives (AT+MS's <max>): that rate at 3200 baud.
+  const n = Math.floor(+sel / 2400) * 2400;
+  if (n >= 4800 && n < 33600) return `${n}/3200`;
+  if (n === 2400) return '2400/2400';
   return DEFAULT_RATE;
 }
 
@@ -168,6 +172,17 @@ const RX_A = 0.02, RX_HI = 0.015, RX_LO = 0.006, RX_HANG = 48;
 // and the S after it was read on the first burst's timing as one constant point.
 const RX_LO_REL = 0.15;
 const RX_PEAK_DECAY = Math.exp(-1 / (0.5 * 8000));
+// A dropout: audio that never arrived, which whatever carried the line filled with
+// one constant tiny value (a lost RTP packet played as G.711 silence, which is
+// exactly 0 in µ-law and ±8/32768 in A-law). No signal and no analogue line repeats
+// one value DROP_MIN times, so such a run inside a burst is not the far modem
+// falling silent: up to DROP_MAX of it the burst is held (its level, so the hang
+// below does not end it) and the symbols it touches teach none of the loops. A
+// 20 ms packet lost in the far end's Phase 3 otherwise ended the burst, and the
+// rest of its Phase 3 was hunted as a new one that had no S (bm-wan, BinModem
+// calling at 0.5 % loss: 2 calls of 3 failed). A longer run is a real silence —
+// V.34's shortest are 70 ms (§11.3.1.2.1, §11.1.1.2) — and ends the burst there.
+const DROP_LEVEL = 0.002, DROP_MIN = 12, DROP_MAX = 320;
 // The front-end AGC (_agc). Its target is our own transmit RMS, the level every
 // threshold here was set at; its floor is −48 dBm0 (full scale +3.17 dBm0), the
 // level a modem's carrier detect drops at; 10 ms; at most 40 dB.
@@ -397,7 +412,9 @@ const J_DEADLINE_S = 0.600;
 const P4_DEADLINE_S = 2.500;
 
 // §11.3.2.1.1's deadline, as the call modem's fallback when no S-to-S̄ arrives:
-// "if ... sequence J is not received within 2800 ms plus two round trip delays".
+// "if ... sequence J is not received within 2800 ms plus two round trip delays":
+// the round trips are added where it is used. A Conexant's J came 2.82 s after
+// its S-to-S̄ at a 393 ms round trip, so 2.8 s alone retrained at 433 ms.
 // The action on expiry is a retrain (§11.5.1.1, _startupTimeout). Past
 // START_RETRAINS, or before Phase 2 has run, this modem proceeds into its own
 // Phase 3 regardless: a call that may still train, where hanging does not.
@@ -451,6 +468,9 @@ const RX_UNSAT_N = 512, RX_UNSAT = 0.29;
 // Short of that, a line that has merely worsened past the rate's bound (0.125 per
 // dimension) for a second is renegotiated down (§11.6) to what the error allows.
 const RX_FALLBACK = 0.16;
+// The rung stepped down to leaves 3 dB under the bound (libv90modem's margin), so a
+// line that wanders a little does not step it down again.
+const RX_DOWN_MARGIN = 0.5;
 // And falling forward: below the configured rate, a receiver whose data-mode
 // error has left room for a higher rung for RX_FORWARD_S is renegotiated up, no
 // sooner than RX_CHANGE_GAP_S after the last change, and only where this end's
@@ -468,6 +488,8 @@ const RN_S_N = 16, RN_S_HELD = 24, RN_S_REP = 0.05, RN_S_TURN = 1.0;
 // before it began, which the data path keeps buffered for this.
 const RN_REWIND = RN_S_N + RN_S_HELD + 16;
 const RN_TIMEOUT = Math.round(6 * SR);
+// The responder whose S̄ was lost answers all the same RN_S_ANSWER after S (libv90modem's).
+const RN_S_ANSWER = Math.round(0.3 * SR);
 
 // How many symbols of unbroken S (or S̄) alternation the receiver requires before it
 // will call one. S is 128T and S̄ only 16T, so the confirmation has to fit inside the
@@ -489,8 +511,9 @@ const MD_REHUNT_EARLY = 48;
 // memory fills; PP_SOLVED are fitted, at each alignment within PP_SEARCH symbols of
 // where S̄ put PP; the best fit is kept if its error is under PP_ENOUGH. Good fits
 // measure 1–4·10⁻⁴; one at 0.04 (PP misplaced) was kept at a bound of 0.05 and
-// cost a rung of rate.
-const PP_SKIPPED = 48, PP_SOLVED = 200, PP_SEARCH = 4, PP_ENOUGH = 0.01, PP_TIE = 2;
+// cost a rung of rate. The wide search, which also refits the first pass's best
+// place, takes up to PP_NOISY: a 20 dB line's PP fits at 0.011 wherever it is put.
+const PP_SKIPPED = 48, PP_SOLVED = 200, PP_SEARCH = 4, PP_ENOUGH = 0.01, PP_TIE = 2, PP_NOISY = 0.03;
 // PP's solve, a least-squares fit at each alignment, is spread over receive blocks:
 // P3_SOLVE_STEP alignment a block, the Phase 3 receiver waiting on it, symbols
 // buffering meanwhile, and then catching up at most P3_CATCHUP symbols a block. Done
@@ -732,6 +755,7 @@ const RATE_SIGMA2_MAX = 0.25;
 
 let CURRENT_RATE = null;
 let CFG, FE, BAUD, FC, SPS, ROLLOFF, SPAN, RRC_G = 1;
+const TX_LOPSIDED = 0.75;       // _beginRetrain: our transmit under this share of our receive
 // SPS and the carrier are both exact rationals once the symbol rate is (§5.2/§5.3),
 // and that is what makes the tables below exact rather than interpolated:
 //   SPS  = SR/S      = 10c/3a      — 7/3 at 3429, 5/2 at 3200, 10/3 at 2400
@@ -963,6 +987,8 @@ class V34 extends EventEmitter {
     this.rxLevel = 0;
     this.rxOn = false;
     this.rxLow = 0;
+    this._dropVal = NaN; this._dropRun = 0;   // the constant run being counted (DROP_MIN)
+    this.dropouts = 0;                        // bridged, this call
     this.peerRate = 0;
     this.peerMP = null;         // parsed Table 20/V.34 MP from the far end
     this.peerMPPrime = null;    // and its MP′, which is the far end acknowledging OURS
@@ -1276,7 +1302,10 @@ class V34 extends EventEmitter {
     // symbol rate, as a modem does: INFO0 and INFO1 stop offering it. A real
     // Conexant that read us at 33 600's symbol rate as 4800 ran 31 200 at 3200.
     // V.90's upstream instance runs the digital modem's choice, not ours.
-    if (!this._ready && this._p4Reached && !this._v90Up) {
+    // So does a call whose data mode at it left our transmit far under our receive: the
+    // same Conexant, reading us at 16 800 there, fell to 4800 and hung up.
+    const lopsided = this._ready && this.txBps && this.txBps < TX_LOPSIDED * this.rxBps;
+    if ((!this._ready || lopsided) && this._p4Reached && !this._v90Up) {
       const lower = Object.values(CONFIGS).map((c) => c.sRate).filter((r) => r < CFG.sRate).sort((a, b) => b - a)[0];
       if (lower) { this._symCeil = Math.min(this._symCeil, lower); (this.symbolRateFallbacks = this.symbolRateFallbacks || []).push(CFG.sRate); }
     }
@@ -1331,6 +1360,7 @@ class V34 extends EventEmitter {
   _startupTimeout(what) {
     if (this._pendingRetrain) return true;
     (this.startupTimeouts = this.startupTimeouts || []).push(what);
+    if (this._noRetrain && this._onStartupTimeout) return this._onStartupTimeout(what);
     if (this._noRetrain || !(this._p2 && this._p2.peerInfo0) || (this._startupRetrains || 0) >= START_RETRAINS) return false;
     if (!this._pendingRetrain) { this._startupRetrains = (this._startupRetrains || 0) + 1; this._pendingRetrain = `no ${what}`; }
     return true;
@@ -2719,6 +2749,7 @@ class V34 extends EventEmitter {
     if (!p2 || p2.settled) return;
     p2.settled = true;
     this.rtdSamples = p2.rtd;
+    this._ec.setReach(p2.rtd);
     // Which §11.2.2 bounds expired, if any. Empty is the error-free procedure; a
     // non-empty list means the exchange completed on recovery bounds rather than
     // on the peer's signals, which is a thing to see rather than to infer from a
@@ -2739,15 +2770,8 @@ class V34 extends EventEmitter {
       // the call modem's in INFO1a. A real Conexant asked for index 2, which this
       // end did not use to send.
       const rate = P2.SYMBOL_RATES[idx];
-      const pre = this.role === 'answer' ? info1[`preEmphasis${rate}`] : info1.preEmphasis;
-      const red = info1.minPowerReduction || 0;
-      // config.modem.native.v34PreEmphasis === false (a diagnostic) sends flat.
-      const off = config.modem && config.modem.native && config.modem.native.v34PreEmphasis === false;
-      const taps = off ? null : emphasisFilter(pre | 0, BAUD, FC);
-      this._txEmph = (taps || red) ? {
-        taps: taps || Float64Array.of(1), hist: new Float64Array(taps ? taps.length : 1),
-        gain: Math.pow(10, -red / 20), index: pre | 0, reductionDb: red, armed: false,
-      } : null;
+      this._setTxShaping(this.role === 'answer' ? info1[`preEmphasis${rate}`] : info1.preEmphasis,
+                         info1.minPowerReduction || 0);
     }
     // §10.1.3.5 and Tables 15/16 bits 18:24: each modem declares the length of the
     // MD IT will transmit, in 35 ms increments, in its OWN INFO1. So this modem's
@@ -2773,6 +2797,20 @@ class V34 extends EventEmitter {
     if (rate !== undefined && rate !== CFG.sRate) {
       this.rateMismatch = `INFO1 selected ${rate} baud; this build has no front end for it`;
     }
+  }
+
+  /**
+   * The pre-emphasis filter (index) and power reduction (dB) the far receiver asked
+   * of this transmitter, for the symbol rate it now runs at.
+   */
+  _setTxShaping(pre, red) {
+    // config.modem.native.v34PreEmphasis === false (a diagnostic) sends flat.
+    const off = config.modem && config.modem.native && config.modem.native.v34PreEmphasis === false;
+    const taps = off ? null : emphasisFilter(pre | 0, BAUD, FC);
+    this._txEmph = (taps || red) ? {
+      taps: taps || Float64Array.of(1), hist: new Float64Array(taps ? taps.length : 1),
+      gain: Math.pow(10, -red / 20), index: pre | 0, reductionDb: red, armed: false,
+    } : null;
   }
 
   /**
@@ -2911,7 +2949,7 @@ class V34 extends EventEmitter {
     const step = this._connectQ[0];
     if (this._idleSamples < step.gap) return;
     if (step.gate === 'j' && !this._peerJ) {
-      if (this._idleSamples < S_GATE_TIMEOUT) return;
+      if (this._idleSamples < S_GATE_TIMEOUT + 2 * (this.rtdSamples || 0)) return;
       if (this._startupTimeout('J')) return;               // §11.3.2.1.1
       this._sGateTimedOut = true;
     }
@@ -3025,7 +3063,7 @@ class V34 extends EventEmitter {
     if (tag && e.start == null) e.start = n;
     if (tag >= 2 && e.trnStart == null) e.trnStart = n;
     // The search waits until every lag it tries reads TRN: PP repeats every 48
-    // symbols, and its echo, arriving up to MAX_LAG after it, correlates as well a
+    // symbols, and its echo, arriving up to the canceller's reach after it, correlates as well a
     // period either side of the true lag. Through an ATA whose echo returns at
     // 105 ms, the search tied 838 against 957 and took 957 one call in five; the
     // taps then cancelled nothing and were dropped.
@@ -3033,7 +3071,7 @@ class V34 extends EventEmitter {
     // search and the settled measure.
     if (tag === 3 && e.searchFrom == null) {
       const room = Math.floor((this._ecTrnSymbols || 0) * SPS) - EC_FIND - EC_SETTLE;
-      e.searchFrom = n + Math.max(0, Math.min(EC_MAX_LAG, room));
+      e.searchFrom = n + Math.max(0, Math.min(this._ec.maxLag, room));
     }
     if (!tag && e.start != null) { e.end = n; if (e.trnEnd == null) e.trnEnd = n; }
     else if (tag < 2 && e.trnStart != null && e.trnEnd == null) e.trnEnd = n;
@@ -3107,6 +3145,7 @@ class V34 extends EventEmitter {
     for (const bk of this._banks || []) bk.base = NaN;
     this._eqReset();
     this._onsetPos = 0; this._onsetE = 0; this._onsetHit = -1;   // see _scanOnset
+    this._drops = [];                // [from, to] in rx's absolute samples: dropouts (DROP_MIN)
     this.rxBase = 0;
     this.acq = false;
     this.base = 0;
@@ -3287,6 +3326,19 @@ class V34 extends EventEmitter {
     return eq.y;
   }
 
+  /**
+   * Whether symbol idx of the burst at `base` reads a dropout (DROP_MIN): through
+   * its matched filter, or anywhere in the equaliser's span around it.
+   */
+  _inDrop(base, idx) {
+    const d = this._drops;
+    if (!d.length) return false;
+    while (d.length && d[0][1] < this.rxBase) d.shift();   // gone from rx: never read again
+    const pos = this._symPos(base, idx), w = (SPAN / 2 + EQ_L + 1) * SPS;
+    for (let k = 0; k < d.length; k++) if (d[k][1] >= pos - w && d[k][0] <= pos + w) return true;
+    return false;
+  }
+
   /** The tracking state for this call: the carrier and clock offsets outlive a burst. */
   _trk() {
     return this._trkS || (this._trkS = { th: 0, dth: 0, c: 1, s: 0, acc: 0, drift: 0, pow: 0 });
@@ -3376,10 +3428,12 @@ class V34 extends EventEmitter {
    */
   _rawSbar(r, idx) {
     const p = this.p3;
-    // Only for the S̄ that PP follows (_ppSbar), and only behind a confirmed S run:
-    // with MD declared, the first S̄ is followed by MD, and MD's arbitrary symbols
-    // are not to be read for a dip.
-    if (!p || p.ppAt != null || p.sbarCount !== this._ppSbar() - 1 || (this.peerMdSymbols > 0 && !p.inS)) return;
+    // For the S̄ that PP follows (_ppSbar), and with MD declared for the one before
+    // MD too (at 20 dB its rotations never ran long enough to confirm), each only
+    // behind a confirmed S run or past MD's end: MD's arbitrary symbols are not to be
+    // read for a dip.
+    const md = this.peerMdSymbols > 0;
+    if (!p || p.ppAt != null || p.sbarCount > this._ppSbar() - 1 || (!md && p.sbarCount !== 0) || (md && !p.inS && !p.mdRehunt)) return;
     const x = this._symInto(r.base, idx, [0, 0]);
     const h = p.rawHist || (p.rawHist = []);
     h.push(x);
@@ -3396,7 +3450,12 @@ class V34 extends EventEmitter {
       // exception, so a dip with S̄ behind it is distinctive enough.
       p.rawSeen++;
       if (c > 0.5) p.rawUp++;
-      if (p.rawUp >= RAW_SBAR_RUN) { p.ppAt = p.rawDip + P3.SBAR_SYMBOLS; return; }
+      if (p.rawUp >= RAW_SBAR_RUN && p.sbarCount === this._ppSbar() - 1) { p.ppAt = p.rawDip + P3.SBAR_SYMBOLS; return; }
+      if (p.rawUp >= RAW_SBAR_RUN) {
+        // MD's S̄: counted, and the hunt starts again for the S̄ behind MD.
+        Object.assign(p, { sbarCount: 1, inS: false, sEnd: null, lastSbarEnd: p.rawDip + P3.SBAR_SYMBOLS, rawDip: null, rawS: 0, rawHist: [] });
+        return;
+      }
       if (p.rawSeen >= RAW_SBAR_OF) { p.rawDip = null; p.rawS = 0; }
       return;
     }
@@ -3476,12 +3535,12 @@ class V34 extends EventEmitter {
   }
 
   /** PP's solve at once (the steps below, run to their end). */
-  _p3Solve(r, ppAt, deltas) {
-    const g = this._p3SolveSteps(r, ppAt, deltas);
+  _p3Solve(r, ppAt, deltas, bound) {
+    const g = this._p3SolveSteps(r, ppAt, deltas, bound);
     for (;;) { const st = g.next(); if (st.done) return st.value; }
   }
 
-  *_p3SolveSteps(r, ppAt, deltas) {
+  *_p3SolveSteps(r, ppAt, deltas, bound = PP_ENOUGH) {
     const t = this._trk();
     const k0 = PP_SKIPPED, k1 = PP_SKIPPED + PP_SOLVED, end = ppAt + k1;
     const fits = [];
@@ -3531,7 +3590,7 @@ class V34 extends EventEmitter {
     for (const f of fits) if (f.mse <= PP_TIE * least && (!best || f.off < best.off)) best = f;
     if (best) { this._ppRefine(r, ppAt, best, t, row); yield; }
     this._ppFit = best && { mse: best.mse, d: best.d, delay: best.delay };
-    if (!best || best.mse > PP_ENOUGH) return false;
+    if (!best || best.mse > bound) return false;
     const eq = this._eq;
     eq.w.set(best.w);
     this._ppTaps = Float64Array.from(best.w);
@@ -3705,7 +3764,24 @@ class V34 extends EventEmitter {
     return out;
   }
 
+  /**
+   * For each sample of a block, how long the run of one constant tiny value it ends
+   * has been (DROP_MIN): a dropout is where this reaches DROP_MIN. Carried across
+   * blocks.
+   */
+  _dropRuns(f32) {
+    const runs = new Int32Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      const x = f32[i];
+      if (x === this._dropVal && Math.abs(x) < DROP_LEVEL) this._dropRun++;
+      else { this._dropVal = x; this._dropRun = 1; }
+      runs[i] = this._dropRun;
+    }
+    return runs;
+  }
+
   receiveAudio(f32) {
+    const runs = this._dropRuns(f32);
     f32 = this._agc(f32);
     // §11.2's detectors run on the raw samples and are done with once Phase 2 is:
     // Phase 3 and the data burst are QAM at the selected symbol rate and have
@@ -3713,6 +3789,8 @@ class V34 extends EventEmitter {
     if (this._p2 && !this._p2.settled) this._p2Receive(f32);
     // §11.6.2: a renegotiation that does not come back is a retrain.
     if (this._reneg && !this._renegInData && this._ecRx - this._reneg.at > RN_TIMEOUT) this._beginRetrain('renegotiation failed');
+    else if (this._reneg && !this._renegInData && !this._reneg.initiating && this._reneg.rxStarted && !this._reneg.txStarted &&
+             this._ecRx - this._reneg.at > RN_S_ANSWER) this._renegTx();
     for (let i = 0; i < f32.length; i++) {
       const en = this._ecRx++;
       let s = f32[i];
@@ -3738,11 +3816,21 @@ class V34 extends EventEmitter {
         // The rest of this block goes to Phase 2's detectors, which took the
         // block's head before the tone was found.
       }
-      this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
+      // A dropout (DROP_MIN) holds the burst's level and is recorded where it sits
+      // in rx; a run past DROP_MAX is a real silence and ends the burst at once.
+      const run = runs[i];
+      const drop = this.rxOn && run >= DROP_MIN;
+      if (drop && run > DROP_MAX) { this.rxLevel = 0; this.rxLow = RX_HANG + 1; }
+      else if (drop) {
+        const at = this.rxBase + this.rxLen, d = this._drops, last = d[d.length - 1];
+        if (run === DROP_MIN || !last) { d.push([at - (run - 1), at]); this.dropouts++; }
+        else last[1] = at;
+      } else this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
       const p3 = this.rxPhase === 'phase3';
       if (p3 && this.rxOn) this.rxPeak = Math.max(this.rxLevel, (this.rxPeak || 0) * RX_PEAK_DECAY);
       const lo = p3 && this.rxOn ? Math.max(RX_LO, RX_LO_REL * this.rxPeak) : RX_LO;
-      if (this.rxLevel > RX_HI && !(p3 && this.rxOn && this.rxLevel < lo)) { this.rxOn = true; this.rxLow = 0; }
+      if (drop) { /* held */ }
+      else if (this.rxLevel > RX_HI && !(p3 && this.rxOn && this.rxLevel < lo)) { this.rxOn = true; this.rxLow = 0; }
       else if (this.rxLevel < lo && this.rxOn) { this.rxLow++; }
       if (this.rxOn) {
         if (this.rxLen === this.rxCap) this._growRx();
@@ -3912,7 +4000,8 @@ class V34 extends EventEmitter {
         const ei = t[0] - s[0], eq = t[1] - s[1];
         const r2 = t[0] * t[0] + t[1] * t[1];
         const e2 = ei * ei + eq * eq;
-        if (e2 < EQ_GATE * r2) {
+        const lost = this._inDrop(r.base, r.idx - 1);
+        if (e2 < EQ_GATE * r2 && !lost) {
           const eqs = this._eq;
           const tf = this._trkRotate(t[0], t[1]);
           this._eqUpdate(tf[0], tf[1], eqs.trained < EQ_COARSE ? EQ_MU_TRAIN : EQ_MU_FINE);
@@ -3925,7 +4014,7 @@ class V34 extends EventEmitter {
         // radius, which a rotating QPSK keeps and PP's points do not.
         const pa = Math.atan2(t[0] * s[1] - t[1] * s[0], t[0] * s[0] + t[1] * s[1]);
         const rr = (s[0] * s[0] + s[1] * s[1]) / r2;
-        const near = Math.abs(pa) < TRK_GATE && rr > 0.4 && rr < 2.5;
+        const near = !lost && Math.abs(pa) < TRK_GATE && rr > 0.4 && rr < 2.5;
         if (near) this._trkPhase(pa);
         r.nb = this._trkTiming(r.base, s, near ? t : null);
       }
@@ -3949,6 +4038,7 @@ class V34 extends EventEmitter {
         this._onsetHit = Math.max(0, at);
         p3.dec.prev = null; p3.anchor = null; p3.runKind = null; p3.runLen = 0;
         p3.lastRot = -1; p3.parityKnown = false;
+        p3.rawHist = []; p3.rawS = 0; p3.rawDip = null;
         return;
       }
       this._rawSbar(r, r.idx - 1);
@@ -3962,7 +4052,9 @@ class V34 extends EventEmitter {
       }
       if (pp != null && this.p3.ppWide && r.idx >= pp + PP_SKIPPED + PP_SOLVED + PP_WIDE + 2) {
         this.p3.ppWide = false;
-        this._p3Job = { p3: this.p3, gen: this._p3SolveSteps(r, pp, this._ppWideCandidates(r, pp)), done: () => {} };
+        const d = this._ppWideCandidates(r, pp);
+        if (this._ppFit && !d.includes(this._ppFit.d)) d.push(this._ppFit.d);
+        this._p3Job = { p3: this.p3, gen: this._p3SolveSteps(r, pp, d, PP_NOISY), done: () => {} };
       }
     }
   }
@@ -4144,6 +4236,8 @@ class V34 extends EventEmitter {
     // The trellis starts at state 0 and V0's count at B1, as the encoder does.
     this._vit = new V34Viterbi(this._rxD.cfg.J, this._rxD.cfg.P);
     this._vitHard = [];
+    this._vitLost = [];      // per point: whether it read a dropout (_inDrop)
+    this._frameLost = false;
     this.des.fill(0);
     this.outbits = [];
     this._rxHold = [];
@@ -4239,7 +4333,11 @@ class V34 extends EventEmitter {
       // one-tap decision-directed update follows whatever the far transmitter's
       // data power and phase turn out to be. On a lossless loopback the error is
       // zero and it does not move.
-      {
+      // A symbol that reads a dropout is decided (the frame count goes on) but
+      // teaches nothing, and is not counted against the line.
+      const lost = this._inDrop(this.base, this.symIdx);
+      if (lost) this.base = this._trkTiming(this.base, null, null);
+      else {
         // The level only: the carrier tracker owns the phase, and a complex update
         // here was a third loop that could take it, with the split between them
         // free to wander — which it did, through a whole turn in a few seconds.
@@ -4264,8 +4362,7 @@ class V34 extends EventEmitter {
         // worsened, and steps down; one swamped at once (both counts together) retrains.
         if (this._marginal > BAUD && !this._retraining && !this._noRetrain && this._unsat < this._marginal - BAUD / 2) {
           this._marginal = 0;
-          const to = this._dataCap();
-          if (to < this._rxD.bitRate) { this._ownStepDown = true; this._beginReneg(true, to); this._renegTx(); }
+          if (this._stepDown()) return;
         }
         if ((this.symIdx & (RX_FORWARD_EVERY - 1)) === 0 && this._ownStepDown && this._rxD.bitRate < this._configuredRate &&
             !this._retraining && !this._noRetrain && this._unsat === 0 && this._marginal === 0) {
@@ -4279,6 +4376,8 @@ class V34 extends EventEmitter {
           }
         }
         if (this._unsat > BAUD && !this._retraining && !this._noRetrain) { this._ownStepDown = true; this._beginRetrain('unsatisfactory'); return; }
+      }
+      {
         if ((!this._noRetrain || this._renegInData) && !(this._reneg && this._reneg.rxStarted) && this._sInData(xI, xQ)) {
           if (!this._reneg) { this._beginReneg(false); this._ownStepDown = false; }
           this._clamp104 = true;
@@ -4291,12 +4390,23 @@ class V34 extends EventEmitter {
       // fixed VIT_DEPTH of 4D symbols late, not the slicer's. The loops above keep
       // the slicer's, which they need now rather than later.
       this._vit.push([xI, xQ]);
-      this._vitHard.push(pt);
-      while (this._vit.out.length) this._rxPoint(this._vit.out.shift(), this._vitHard.shift());
+      this._vitHard.push(pt); this._vitLost.push(lost);
+      while (this._vit.out.length) this._rxPoint(this._vit.out.shift(), this._vitHard.shift(), this._vitLost.shift());
 
       const drop = Math.floor(this.base + (this.symIdx - SPAN - RN_REWIND) * SPS) - this.rxBase;
       if (drop > 512) this._dropRx(drop);
     }
+  }
+
+  /** A rate the line holds with margin, a rung down at least; none left is a retrain. True if retraining. */
+  _stepDown() {
+    const cur = this._rxD.bitRate;
+    let to = this._dataCap(RX_DOWN_MARGIN);
+    if (to >= cur) to = ladder().filter((r) => r < cur && r <= this._configuredRate).pop();
+    this._ownStepDown = true;
+    if (to == null) { this._beginRetrain('unsatisfactory'); return true; }
+    this._beginReneg(true, to); this._renegTx();
+    return false;
   }
 
   /** Whether the last RN_S_HELD data-mode points have been S's alternation. */
@@ -4314,10 +4424,17 @@ class V34 extends EventEmitter {
   }
 
   /** One decided data-mode point into the frame decoder (`hard` if it fell off the constellation). */
-  _rxPoint(decided, hard) {
+  _rxPoint(decided, hard, lost) {
+    if (lost) this._frameLost = true;
     let pt = decided;
     if (this._rxD.cfg.labelOf(invRot(pt).rep) < 0) pt = hard;
-    if (this._rxD.cfg.labelOf(invRot(pt).rep) < 0) { this.rxPts = []; return; }  // resync on stray point
+    // Still off it (a dropout's edge, a burst of noise): the point is replaced, not
+    // dropped. The frame boundary is fixed by count from B1 (§9.4), and a frame
+    // begun afresh here was misaligned from then on — every frame after a lost
+    // packet garbage, the slicer content, V.42 retransmitting into a receiver that
+    // never decoded again. Label 0 in the point's own rotation costs only the
+    // bits this symbol carried.
+    if (this._rxD.cfg.labelOf(invRot(pt).rep) < 0) { pt = P3.rotCW(this._rxD.cfg.quarter[0], invRot(pt).rot); this.strayPoints = (this.strayPoints || 0) + 1; }
     this.rxPts.push(pt);
     if (this.rxPts.length === SYMS_PER_FRAME) {
       // This frame's parity is fixed by the SWP-driven counter, aligned to the TX
@@ -4335,8 +4452,11 @@ class V34 extends EventEmitter {
       for (let b = 0; b < fbits.length; b++) {
         const bit = fbits[b];
         const r = this.des; const ob = bit ^ r[this._rxTap] ^ r[22]; r.unshift(bit); r.pop();
-        if (!inB1) held.push(this._clamp104 ? 1 : ob);
+        // A frame that read a dropout carries marks, as with no carrier: what it
+        // decoded is noise, and a call without V.42 would print it.
+        if (!inB1) held.push(this._clamp104 || this._frameLost ? 1 : ob);
       }
+      this._frameLost = false;
       // Held RN_REWIND symbols before the UART: the far end's renegotiation S is
       // found that late, and what was decoded of it is dropped (_renegRx).
       if (held.length) this._rxHold.push({ sym: this.symIdx, bits: held });

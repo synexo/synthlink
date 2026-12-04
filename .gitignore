@@ -26,3 +26,7 @@ tools/bridge/target/
 tools/sip/captures/
 # And tools/sip/runtests.ps1's batches of them, with their zips.
 tools/sip/runs/
+
+# libv90modem test peer (tools/libv90/build.sh): fetched source and the built peer.
+tools/libv90/src/
+tools/libv90/lvpeer

@@ -1,0 +1,17 @@
+# The m24 additions against the real modem: retrains and rate renegotiation from data
+# mode, asked by each end. runtests.ps1's fifth field holds the mid-call steps
+# ('/retrain' and '/reneg BPS' are answer.js asking; 'ATO1' is the Conexant asking,
+# from command mode); the echo after them says the call came through.
+#
+# Field order: answer.js options | AT commands | flood kB | times | mid-call steps
+--proto V22bis | AT&F;ATX0;AT+MS=V22B,1 | 4  | 2 | /retrain
+--proto V22bis | AT&F;ATX0;AT+MS=V22B,1 | 4  | 2 | ATO1
+--proto V32bis | AT&F;ATX0;AT+MS=V32B,1 | 8  | 2 | /reneg 9600; /reneg 14400
+--proto V32bis | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1 | /retrain
+--proto V32bis | AT&F;ATX0;AT+MS=V32B,1 | 8  | 2 | ATO1
+--proto V32    | AT&F;ATX0;AT+MS=V32,1  | 8  | 1 | ATO1
+--proto V34    | AT&F;ATX0              | 16 | 1 | /retrain
+--proto V34    | AT&F;ATX0              | 16 | 1 | /reneg 24000
+--proto V34    | AT&F;ATX0              | 16 | 1 | ATO1
+--proto V90    | AT&F;ATX0              | 16 | 1 | /retrain
+--proto V90    | AT&F;ATX0              | 16 | 1 | ATO1

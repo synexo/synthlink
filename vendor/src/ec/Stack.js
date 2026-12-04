@@ -105,6 +105,7 @@ class Stack {
     this.opened = false;
     this.xidDue = false; this.xidMs = 0; this.xidRetries = 0;
     this.roundTripMs = 0;
+    this.farLateMs = 0;
     this.heardText = false;
     this.unclaimed = [];
     this.watch = null;
@@ -135,7 +136,13 @@ class Stack {
     if (this.watch) this.watch = new Answerer(this._t400Ms(), Answer.ErrorControl);
     return this;
   }
-  _t400Ms() { return D.DEFAULT_T400_MS + this.roundTripMs; }
+  /** A far end whose data mode begins this much after ours (a V.22 caller): T400 waits for it too. */
+  farEndLater(ms) {
+    this.farLateMs = ms;
+    if (this.detect) this.detect = startDetect(this._role, this._t400Ms(), this._declining, this.lateFarEnd);
+    return this;
+  }
+  _t400Ms() { return D.DEFAULT_T400_MS + this.roundTripMs + this.farLateMs; }
   _xidLastWaitMs() { return Math.min(this.roundTripMs === 0 ? XID_LAST_WAIT_MS : this.roundTripMs, this.lapm.t401Ms()); }
 
   /** Offer compression in XID; what runs is the intersection. */

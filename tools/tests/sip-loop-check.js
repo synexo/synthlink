@@ -3,7 +3,9 @@
 // tools/tests/sip-loop-check.js — the real-modem test tool (tools/sip) proven
 // without hardware: this script plays the ATA and its modem, and the tool answers.
 //
-//   node tools/tests/sip-loop-check.js [V22bis V34 V90 V23:nov8 ...]   (default V22bis V34 V32bis:nov8)
+//   node tools/tests/sip-loop-check.js [V22bis V34 V90 V23:nov8 V34:wan V32bis:menu ...]
+//   (default V22bis V34 V32bis:nov8 V22bis:wan V32bis:menu V32bis:poor). :menu calls an answer.js
+//   that offers everything, as the page's speed menu offers on a SIP dial.
 //
 // DEVELOPMENT ONLY. Two parts:
 //  1. G.711 (tools/sip/lib/G711.js) is exact: every octet decodes and re-encodes to
@@ -88,8 +90,10 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
   const config = require(path.join(ROOT, 'vendor', 'synthlink-config'));
   // 'auto' here is a V.8 modem offering everything, as the real one will.
   const menu = proto === 'auto' ? ['V90', 'V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21'] : [proto];
-  config.modem.native.protocolPreference = menu.slice();
-  config.modem.native.v8ModulationModes = menu.slice();
+  // extra.menu: this side offers as a SIP dial from the page's speed menu does.
+  const offer = extra.menu ? require(path.join(ROOT, 'lib', 'sip', 'ModemLeg')).callOffer(extra.menu) : null;
+  config.modem.native.protocolPreference = offer ? offer.protocols.slice() : menu.slice();
+  config.modem.native.v8ModulationModes = offer ? offer.protocols.slice() : menu.slice();
   config.modem.native.v34Rate = 33600;
   // No V.8 at either end: a modem forced to the protocol with automode 0 calling an
   // answer.js run with --v8 off.
@@ -206,6 +210,8 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
   const pin = +rtpLine[1], pout = +rtpLine[2];
   ok(pin > 100 && Math.abs(pin - pout) <= 10, `${tag}: one packet back for each that arrived (${pin} in, ${pout} out)`);
   if (extra.noV8) ok(/\] V\.8 off/.test(callLog), `${tag}: call.log records V.8 off, for replay.js`);
+  if (extra.poor) ok(/rx gain -20 dB, noise -50 dBm0/.test(callLog), `${tag}: call.log records the line, for replay.js`);
+  if (extra.menu) ok(new RegExp(`CONNECT ${extra.menu} `).test(callLog), `${tag}: an answerer with everything settled on the menu's ${extra.menu}`);
   ok((callLog.match(/\] re-INVITE:/g) || []).length === 1, `${tag}: the duplicated INVITE was a retransmission, the one re-INVITE was the re-INVITE`);
   ok(/other-PT/.test(callLog) && !/ 0 other-PT/.test(callLog), `${tag}: the other payload type was counted and dropped`);
   if (fail) console.log(childOut.split('\n').slice(-30).join('\n'));
@@ -213,12 +219,17 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
 }
 
 (async () => {
-  // An argument may end in ':nov8' (V32bis:nov8): no V.8 at either end.
-  const protos = process.argv.slice(2).length ? process.argv.slice(2) : ['V22bis', 'V34', 'V32bis:nov8'];
+  // An argument may end in ':nov8' (V32bis:nov8): no V.8 at either end; in ':wan'
+  // (V34:wan): answer.js behind the product's jitter buffer and a simulated internet;
+  // or in ':poor': answer.js's --rx-gain and --noise.
+  const protos = process.argv.slice(2).length ? process.argv.slice(2) : ['V22bis', 'V34', 'V32bis:nov8', 'V22bis:wan', 'V32bis:menu', 'V32bis:poor'];
   let port = 25060, rtpBase = 31000;
   for (const a of protos) {
     const [p, how] = a.split(':');
-    const extra = how === 'nov8' ? { tag: 'no V.8', noV8: true, args: ['--v8', 'off'] } : {};
+    if (how === 'menu') { await oneCall('auto', port, rtpBase, { tag: `menu ${p}`, menu: p }); port += 2; rtpBase += 200; continue; }
+    const extra = how === 'nov8' ? { tag: 'no V.8', noV8: true, args: ['--v8', 'off'] }
+      : how === 'wan' ? { tag: 'over a simulated internet', args: ['--jitter', '60', '--sim', 'delay=40,jitter=20'] }
+      : how === 'poor' ? { tag: 'on a poor line', poor: true, args: ['--rx-gain', '-20', '--noise', '-50'] } : {};
     await oneCall(p, port, rtpBase, extra); port += 2; rtpBase += 200;
   }
   // The main thread held mid-call, with --tx-lead 60: 45 ms (a real host's stall at

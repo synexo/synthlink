@@ -118,10 +118,6 @@ const SYMS_PER_FRAME = 6;
 // Upstream is V.34 at its top rate. V.90 §6.1 makes 4800–28800 mandatory and
 // 31200/33600 optional; we have 33600, so we take it.
 const UPSTREAM_RATE = 33600;
-// Table 10 bits 34:36 name the upstream symbol rate as an index into V.34's own
-// labelling, and 33600 is 3429 baud, which is index 5. Derived rather than written:
-// the two must not be able to disagree.
-const UPSTREAM_SR_INDEX = P2.SYMBOL_RATES.indexOf(3429);
 
 // ── U_INFO — the codeword every Phase 3 downstream signal is built on ───────
 // Table 10/V.90 bits 25:31 carry it in INFO1a: "U_INFO: Ucode of the PCM
@@ -168,6 +164,9 @@ const TRN1D_SYMBOLS = P3.TRN1D_MIN_SYMBOLS;
 // so the count is whatever the procedure produces — see _analogueSSeen().
 // §8.4.3: J′d is twelve binary zeroes.
 const JPRIME_BITS = 12;
+// §9.3.2.7's S, read as the reply to Jd: a run this long (10 ms at 3200 baud) and
+// still going, since the analogue modem holds it until it hears J′d.
+const S_REPLY_SYMBOLS = 32;
 
 // ── The DIL this analogue modem requests (§8.4.1, Table 12) ────────────────
 // Every value here is a legal choice inside the Recommendation's own bounds
@@ -281,11 +280,23 @@ const P4_SEQ_MIN_REPS = 2, P4_MP_MAX_REPS = 24;
 const P4_MP_MAX_S = 8;
 // The digital modem's echo canceller (generateAudio): training ends where the far
 // end's power rises EC_FAR_RISE (12 dB) over the echo it has been hearing, or at
-// EC_TRAIN_MAX, and is not judged before EC_FAR_SETTLE (our echo is 100 ms away).
+// EC_TRAIN_MAX, and is not judged before EC_FAR_SETTLE (our echo is 100 ms away),
+// or a round trip, which is how late an echo through the internet comes back.
 const EC_FAR_RISE = 16, EC_TRAIN_MAX = 4 * 8000, EC_FAR_SETTLE = 2400;
 // The far-echo search starts once the furthest echo it looks for can have come
 // back: from the first sample sent, a window of 800 heard nothing but silence.
 const EC_SEARCH_AFTER = 2048;
+const P34_DEADLINE = 15 * SR;        // samples from INFO1a to data mode, the analogue modem
+const DIL_MISSES = 2;               // spoiled DIL groups in a row that end it
+const DIL_GAP_MAX = 54;             // silent DIL groups stepped over: two lost packets
+const R_MATCH = 5;                  // symbols of six that make a group R or R̄
+const START_RETRAINS = 2;          // V.34's own cap on retrains from a start-up
+// The analogue modem's line watch (libv90modem's line_watch), in data frames: the
+// slicer's error against the noise the constellation was designed for. DEVLOG 2026-12-03.
+const W_DEG = 1333, W_COL = 333, W_UP = 6667, W_GRACE = 6667, W_FORGET = 80000;
+const W_SMOOTH = 32;                // frames the error is averaged over
+const W_SETTLE = 64;                // frames after data begins before the level is taken
+const W_RETRAINS = 3;               // retrains without a minute of data between them
 
 const WARMUP_BITS = 48, UART_ARM_MARKS = 8;
 const RX_HI = 0.02, RX_LO = 0.004, RX_HANG = 400;
@@ -332,6 +343,9 @@ class V90 extends EventEmitter {
     // machine with V.90's own parts and V.90's own INFO sequences. `_phase2Profile`
     // is that, and V90Phase2.js is the transcription behind it.
     this.up.setPhase2Profile(this._phase2Profile());
+    // The digital modem: a start-up signal that never came (an INFO1a lost with a
+    // packet) is §9.5's retrain; left to V.34, which does not retrain V.90, it waited for ever.
+    if (this.isDigital) this.up._onStartupTimeout = (what) => this._startupRetrain(what);
     if (this.isDigital) {
       // §9.2.1's part is played through this class; §9.3.1's is not. The digital
       // modem's Phase 3 is Sd and TRN1d as PCM codewords, generated below, so the
@@ -593,8 +607,8 @@ class V90 extends EventEmitter {
       uinfo: this._uInfo,
       reserved32: 0,
       // Bits 34:36 — the upstream V.34's symbol rate, as an index into V.34's own
-      // labelling. 33600 runs at 3429, which is index 5.
-      upstreamSymbolRate: UPSTREAM_SR_INDEX,
+      // labelling (3 = 3000, 4 = 3200, 5 = 3429).
+      upstreamSymbolRate: P2.SYMBOL_RATES.indexOf(this._upRate = this._upstreamSymbolRate()),
       // Bits 37:39 — the integer 6: "V.90 operation is desired". This is the field
       // §9.2.1.1.8 branches the whole Recommendation on.
       mode: V90P2.MODE_V90,
@@ -630,6 +644,9 @@ class V90 extends EventEmitter {
       this.phase2ModeMismatch = `INFO1a asked for UINFO ${info1.uinfo}, outside Table 10's range`;
     }
     this.peerUpstreamSr = info1.upstreamSymbolRate;
+    // Table 10 bits 34:36: the upstream arrives at the rate the analogue modem named.
+    const S = P2.SYMBOL_RATES[info1.upstreamSymbolRate];
+    if (S === 3000 || S === 3200 || S === 3429) { this.up._useSymbolRate(S); this.up.negotiatedSymbolRate = S; }
   }
 
   /**
@@ -647,8 +664,27 @@ class V90 extends EventEmitter {
     return { phase: PHASE[st], signal: st };
   }
 
+  /**
+   * Table 10 bits 34:36 — the upstream symbol rate, 3000, 3200 or 3429. 3429 only
+   * where INFO0d bit 40 says the digital modem can receive it (Table 7); otherwise
+   * 3200, or 3000 where INFO1d gives 3200 no data rate and 3000 one.
+   */
+  _upstreamSymbolRate() {
+    const p2 = this.up._p2 || {};
+    const i0 = p2.peerInfo0, i1 = p2.peerInfo1;
+    if (i0 && i0.upstream3429) return 3429;
+    if (i1 && !(i1.maxDataRate3200 > 0) && i1.maxDataRate3000 > 0) return 3000;
+    return 3200;
+  }
+
   /** The analogue modem chose all of it, so there is nothing to read back. */
   _settlePhase2Analogue() {
+    // The upstream runs at the symbol rate INFO1a named.
+    if (this._upRate) { this.up._useSymbolRate(this._upRate); this.up.negotiatedSymbolRate = this._upRate; }
+    // INFO1d is Table 15/V.34's INFO1c: what the digital modem's receiver asks of
+    // this upstream transmitter at the rate it runs.
+    const i1 = this.up._p2 && this.up._p2.peerInfo1;
+    if (i1 && this._upRate) this.up._setTxShaping(i1[`preEmphasis${this._upRate}`], i1.minPowerReduction || 0);
     this.phase2Mode = V90P2.MODE_V90;
     // INFO0d names the digital modem's law (bit 39) and its Table 15 power limit
     // (bits 33:37); the DIL asked for and what is chosen from it depend on both.
@@ -838,6 +874,17 @@ class V90 extends EventEmitter {
     return true;
   }
 
+  /** A retrain from the start-up, at most START_RETRAINS a call. */
+  _startupRetrain(what) {
+    // A retrain's own start-up (resumeFrom) that stalls retrains again, on the same count.
+    if (this._retraining && !this._resumed) return true;
+    if (!(this.up._p2 && this.up._p2.peerInfo0) || (this._startupRetrains || 0) >= START_RETRAINS) return false;
+    this._startupRetrains = (this._startupRetrains || 0) + 1;
+    this._retraining = true; this._resumed = false;
+    this.emit('retrain', { why: `no ${what}` });
+    return true;
+  }
+
   /**
    * This instance continues a call `prev` was carrying: §9.5's silence, then
    * this modem's tone and Phase 2 from §9.2.1.1.3 (digital, tone B) or
@@ -848,7 +895,10 @@ class V90 extends EventEmitter {
     const was = prev.up && prev.up._p2;
     this.up._p2Retrain = true;
     this.up._p2.peerInfo0 = was && was.peerInfo0;
-    this._retraining = true;
+    this._retraining = true; this._resumed = true;
+    this._startupRetrains = prev._startupRetrains || 0;
+    this._watchRetrains = prev._watchRetrains || 0;
+    this._bestRate = prev._bestRate;
     if (this.isDigital) this.txByteQ = prev.txByteQ;
     else this.up.txByteQ = prev.up.txByteQ;
   }
@@ -1060,7 +1110,7 @@ class V90 extends EventEmitter {
       up._ecTx = before + count;
     }
     const e = up._ecSpan;
-    if (e.trnStart == null && (this.txStage === 'trn1d' || this.txStage === 'jd')) { e.trnStart = before; e.searchFrom = before + EC_SEARCH_AFTER; this._ecFar = null; }
+    if (e.trnStart == null && (this.txStage === 'trn1d' || this.txStage === 'jd')) { e.trnStart = before; e.searchFrom = before + Math.max(EC_SEARCH_AFTER, up._ec.maxLag); this._ecFar = null; }
     else if (e.trnStart != null && e.trnEnd == null && (this.txStage !== 'trn1d' && this.txStage !== 'jd')) e.trnEnd = up._ecTx;
     return out;
   }
@@ -1068,7 +1118,7 @@ class V90 extends EventEmitter {
   /** The far end's next burst, during the canceller's training: where training ends. */
   _ecWatchFar(f32) {
     const up = this.up, e = up._ecSpan;
-    if (e.trnStart == null || e.trnEnd != null || up._ecRx < e.trnStart + EC_FAR_SETTLE) return;
+    if (e.trnStart == null || e.trnEnd != null || up._ecRx < e.trnStart + Math.max(EC_FAR_SETTLE, up.rtdSamples + 400)) return;
     let p = 0;
     for (let i = 0; i < f32.length; i++) p += f32[i] * f32[i];
     p /= f32.length || 1;
@@ -1139,6 +1189,7 @@ class V90 extends EventEmitter {
             // §9.3.1.4: Jd follows. §8.4.2's differential encoder "shall be
             // initialized with the final symbol of the transmitted TRN1d".
             this.txStage = 'jd'; this.txJdRep = 0; this.txJdBits = null;
+            this._sAtJd = this.up && this.up.p3 ? this.up.p3.sCount : 0;
             c--; continue;
           }
           const sign = this._scramble3(1);
@@ -1361,14 +1412,17 @@ class V90 extends EventEmitter {
    * faster than `maxBps` (on the ladder, and offered in the digital modem's Jd) and
    * sends S, S̄ and CP at once; as responder it waits for Rd's turn to R̄d.
    */
-  _renegotiateAnalogue(maxBps) {
+  _renegotiateAnalogue(maxBps, noise) {
     if (!this._ready || this._retraining || this._reneg) return false;
     const offered = this._peerDownstreamRates && this._peerDownstreamRates.length ? this._peerDownstreamRates : legalRates();
     const rates = legalRates().filter((r) => r <= (maxBps || this._rate) + 1 && offered.some((o) => Math.abs(o - r) < 1));
     let cfg = null;
     if (this._route) {
-      // What the DIL measured carries the new rate on its own constellations.
-      const ch = DIL.choose(this._route, this._law || 'mu', this._maxPower || 0,
+      // What the DIL measured carries the new rate on its own constellations; `noise`
+      // (a level's spread, the line watch's) replaces any quieter spread it read.
+      let route = this._route;
+      if (noise) route = new DIL.Route(route.levels, route.spread.map((x) => Math.max(x, noise)), route.readings);
+      const ch = DIL.choose(route, this._law || 'mu', this._maxPower || 0,
         (drn) => rates.some((r) => Math.abs(r - (drn + 20) * 8000 / 6) < 1));
       if (ch) { cfg = configFromCP(ch.data.drn, 0); this._renegSets = ch.data.constellations.map((l) => maskFromUcodes(l)); }
     }
@@ -1401,7 +1455,7 @@ class V90 extends EventEmitter {
     this._desT = new Array(23).fill(0);
     this._p4Bits = []; this._p4Scan = 0;
     this._rMags = this._rdMagsNow;
-    this._p4Stage = 'r'; this._rPolarity = pol; this._rbarSeen = false;
+    this._p4Stage = 'r'; this._rPolarity = pol; this._rbarSeen = false; this._rUnits = 1;
     this._rxRn = true;
   }
 
@@ -1420,7 +1474,56 @@ class V90 extends EventEmitter {
     this.coder.reset();
     this.uState = 'hunt'; this.uArmed = false; this.uMarks = 0;
     this._reneg = null;
+    if (this._watch) this._watchData(this._watch.forLine ? 0 : W_GRACE);
     this.emit('renegotiated', { bps: this._rate, bpsUpstream: this._rateUp });
+  }
+
+  /** Data (again) on the downstream: the watch starts over on its constellations. */
+  _watchData(sinceAuto) {
+    const w = this._watch || (this._watch = { autoDown: false, clock: 0 });
+    // The noise the design allows: the closest levels DIL.SPACING noises apart, by interval.
+    w.d = this.C.reduce((t, c) => t + (c.dmin / DIL.SPACING) ** 2, 0);
+    w.e = 0; w.p = 0; w.pRef = 0; w.n = 0; w.deg = 0; w.col = 0; w.good = 0;
+    w.sinceAuto = sinceAuto; w.forLine = false;
+    if (!(this._bestRate >= this._rate)) this._bestRate = this._rate;
+  }
+
+  /** Once a data frame (libv90modem's line_watch). True when a retrain has begun. */
+  _lineWatch(v) {
+    if (this.isDigital || !this._ready || this._retraining || this._reneg || this.lineWatch === false) return false;
+    if (!this._watch || this._watch.d == null) this._watchData(W_GRACE);
+    const w = this._watch;
+    if (++w.clock >= W_FORGET) { w.clock = 0; if (this._watchRetrains > 0) this._watchRetrains--; }
+    if (w.sinceAuto < W_GRACE) w.sinceAuto++;
+    let p = 0;
+    for (let k = 0; k < SYMS_PER_FRAME; k++) p += v[k] * v[k];
+    const n = Math.min(++w.n, W_SMOOTH);
+    w.e += (this.coder.frameErr - w.e) / n; w.p += (p - w.p) / n;
+    if (w.n === W_SETTLE) w.pRef = w.p;
+    if (w.n < W_SMOOTH || !w.d) return false;
+    w.deg = w.e > 2 * w.d ? w.deg + 1 : 0;
+    w.good = 4 * w.e < w.d ? w.good + 1 : 0;
+    w.col = w.e > 16 * w.d ? w.col + 1 : 0;
+    if (w.deg >= W_DEG || w.col >= W_COL) {
+      const moved = w.pRef > 0 && (w.p > 2 * w.pRef || 2 * w.p < w.pRef);
+      const why = w.col >= W_COL ? 'collapsed' : moved ? 'level moved' : w.sinceAuto < W_GRACE ? 'still degraded' : null;
+      w.deg = 0; w.autoDown = true;
+      if (why && (this._watchRetrains || 0) < W_RETRAINS) {
+        this._watchRetrains = (this._watchRetrains || 0) + 1;
+        this._retraining = true;
+        this.emit('retrain', { why: `line ${why}` });
+        return true;
+      }
+      // Only the noise rose: a rate below this one, designed on the noise now read.
+      const lower = legalRates().filter((r) => r < this._rate - 1).pop();
+      const noise = Math.sqrt(w.e / SYMS_PER_FRAME) * PCM_TO_LEVEL;
+      if (lower && this._renegotiateAnalogue(lower, noise)) w.forLine = true;
+    } else if (w.good >= W_UP && w.autoDown && w.sinceAuto >= W_GRACE && this._rate < this._bestRate) {
+      // What brought the rate down has gone: up again, on the DIL's own reading.
+      w.good = 0;
+      if (this._renegotiateAnalogue(this._bestRate)) { w.autoDown = false; w.forLine = true; }
+    }
+    return false;
   }
 
   /** Both directions back in data: the renegotiation is over. */
@@ -1653,12 +1756,12 @@ class V90 extends EventEmitter {
     // start-up fails retrains there (§9.3's bounds), and a Conexant held its tone
     // for 40 s while this end, watching only from data mode, went on sending Jd.
     const p3on = this.up._p2Started && this.up._p2 && this.up._p2.settled;
-    if ((this._ready || p3on) && !this._retraining) {
+    // A retrain's own start-up (resumeFrom) listens too: the far end may retrain it again.
+    if ((this._ready || p3on) && (!this._retraining || this._resumed)) {
       if (!this._rtw) this._rtw = retrainWatch(this.isDigital ? P2V34.TONE_A_HZ : P2V34.TONE_B_HZ);
       for (let i = 0; i < f32.length; i++) {
-        if (this._rtw(f32[i])) { this._retraining = true; this.emit('retrain', { why: 'far end' }); break; }
+        if (this._rtw(f32[i])) { this._retraining = true; this._resumed = false; this.emit('retrain', { why: 'far end' }); return; }
       }
-      if (this._retraining) return;
     }
     if (this.isDigital) {
       this._rxSamples = (this._rxSamples || 0) + f32.length;
@@ -1687,6 +1790,13 @@ class V90 extends EventEmitter {
     // §9.6.2: no Ed "within 5000 ms plus 2 round-trip delays after sending the
     // S-to-S̄ transition" is a retrain (§9.5.2.1).
     this._rxSamples = (this._rxSamples || 0) + f32.length;
+    // Not in data mode 15 s plus five round trips after INFO1a (libv90modem's bound):
+    // a start-up retrain (§9.5.2.1), where it once sent CPt until the far end hung up.
+    if (this._p34At == null) this._p34At = this._rxSamples;
+    if (!this._ready && (!this._retraining || this._resumed) && this._rxSamples - this._p34At > P34_DEADLINE + 5 * (this.up.rtdSamples || 0)) {
+      this._p34At = this._rxSamples;
+      if (this._startupRetrain('data mode')) return;
+    }
     const rn = this._reneg;
     if (rn && rn.sbarAt != null && this._rxSamples - rn.sbarAt > RENEG_E_SAMPLES) {
       this._reneg = null; this._rxRn = false; this._renegCfg = null; this._renegSets = null;
@@ -1790,8 +1900,10 @@ class V90 extends EventEmitter {
             this._sdGroups++; continue;
           }
           // First group that is not Sd is TRN1d's first frame — its codeword is
-          // U_INFO, which is never near zero.
+          // U_INFO, which is never near zero. S̄d is behind it whether or not
+          // noise let it be read (§8.4.4), and Ja must not run over TRN1d.
           this._p3Stage = 'trn1d';
+          if (this._sdGroups > 0) this._sbarDSeen = true;
         }
         // §9.3.2.5 to §9.3.2.8: TRN1d, then Jd, then J′d, read as SIGNALS. TRN1d's
         // signs are scrambled ones and are NOT differentially encoded (§8.4.5),
@@ -1846,6 +1958,7 @@ class V90 extends EventEmitter {
       }
       const bits = this.coder.decodeFrame(v);
       this._framesDone++;
+      if (this._lineWatch(v)) return;
       for (const bit of bits) {
         const r = this.des;
         const ob = bit ^ r[this._rxTap] ^ r[22];
@@ -1901,17 +2014,24 @@ class V90 extends EventEmitter {
   _p4Downstream(v) {
     if (this._p4Stage === 'r') {
       const pol = rPolarityOf(v, this._rMags || this._riMags || MAG[this._uInfo]);
-      if (pol !== null) {
-        if (this._rPolarity === null) this._rPolarity = pol;
-        else if (pol !== this._rPolarity) {
-          this._rPolarity = pol; this._rbarSeen = true;
+      if (this._rbarSeen) {
+        // §9.4.1.2: R̄ is 24T, so TRN2d starts four groups after the first R̄ one.
+        if (++this._rbarGroups <= P4.RBAR_SYMBOLS / SYMS_PER_FRAME) return false;
+      } else if (pol !== null) {
+        // Two R groups before a flip counts (libv90modem's rule); a lone one may be a misread.
+        if (this._rPolarity === null || pol === this._rPolarity || this._rUnits < 2) {
+          this._rUnits = pol === this._rPolarity ? (this._rUnits || 0) + 1 : 1; this._rPolarity = pol;
+        } else {
+          this._rPolarity = pol; this._rbarSeen = true; this._rbarGroups = 1;
           // §9.6.2.2.2: on the Rd-to-R̄d transition, S, S̄ and CP.
           const r = this._reneg;
           if (r && !r.txStarted) { r.txStarted = true; r.sbarAt = this._rxSamples || 0; this.up.sendRenegV90(); }
         }
         return false;
       }
-      // The first group that is not R is TRN2d's first data frame.
+      // Before R̄ a group that is not R is the seam from DIL, not TRN2d: a real call
+      // put one zero symbol ahead of Ri, and taking it as TRN2d hid R̄ for good.
+      if (!this._rbarSeen) return false;
       this._p4Stage = 'mp'; this._p4StageSyms = 0;
       this._p4Bits.length = 0;
       this._p4Scan = 0;
@@ -1996,6 +2116,8 @@ class V90 extends EventEmitter {
       const jd = P3.parseJd(b.slice(i, i + P3.JD_BITS));
       if (!jd.sync || !jd.crcOk) continue;
       this._jdReceived = true;
+      // Jd follows S̄d (§8.4.4): a S̄d noise hid is past, or Ja would hold for ever.
+      this._sbarDSeen = true;
       this._peerDownstreamRates = jd.rates;
       this._p3Stage = 'jd';
       b.splice(0, i + P3.JD_BITS);
@@ -2018,7 +2140,7 @@ class V90 extends EventEmitter {
         this._dilSent = [];
         for (const seg of P3.dilSegments(this._dil)) for (const x of seg.syms) this._dilSent.push(x);
         this._dilAn = new DIL.Analysis(); this._dilFed = new Uint8Array(this._dilSent.length); this._dilFedN = 0;
-        this._dilCand = null; this._dilChosen = false;
+        this._dilCand = null; this._dilChosen = false; this._dilMiss = 0; this._dilGap = 0; this._dilOver = false;
         // Unknown, deliberately: the bit stream lags the symbol stream by whatever
         // is still queued behind J′d, so some DIL has already gone past by the time
         // twelve zeroes are visible. The phase is RECOVERED from the sequence rather
@@ -2110,11 +2232,25 @@ class V90 extends EventEmitter {
       this._dilCand = null;
       return true;
     }
+    if (this._dilOver) return false;
     const p = this._dilPos;
     // The DIL ends where a group stops fitting: its signs, its gain, or, in a quiet
     // segment with no sign worth reading, a level far above what was asked for.
     const f = fit(p, 2 * Math.exp(this._dilGain));
-    if (!f || (f.n && Math.abs(f.g - this._dilGain) > 0.3)) return false;
+    if (!f || (f.n && Math.abs(f.g - this._dilGain) > 0.3)) {
+      // A lost packet plays as silence and a hit symbol spoils one group: step over
+      // them in place, as libv90modem reads through a bad DIL symbol. Two spoiled
+      // groups in a row are the DIL's end, and no later group is read as DIL.
+      let silent = true;
+      for (let k = 0; k < SYMS_PER_FRAME && silent; k++) if (Math.abs(v[k]) > 2) silent = false;
+      if (silent ? ++this._dilGap <= DIL_GAP_MAX : ++this._dilMiss < DIL_MISSES) {
+        this._dilPos = (p + SYMS_PER_FRAME) % L;
+        return true;
+      }
+      this._dilOver = true;
+      return false;
+    }
+    this._dilMiss = 0; this._dilGap = 0;
     for (let k = 0; k < SYMS_PER_FRAME; k++) {
       const e = exp[(p + k) % L];
       this._dilAn.feed(e.ucode, e.sign > 0, k, v[k] * PCM_TO_LEVEL);
@@ -2189,7 +2325,7 @@ class V90 extends EventEmitter {
     this.sdLocked = false; this.dataStart = -1; this._sdGroups = 0; this._framesDone = 0;
     this._p3Stage = 'sd';
     this._sbarDSeen = false; this._jdReceived = false; this._jprimeDSeen = false;
-    this._p4Stage = null; this._rPolarity = null; this._rbarSeen = false;
+    this._p4Stage = null; this._rPolarity = null; this._rbarSeen = false; this._rUnits = 0;
     this._mpPrimeSeen = false; this._desSettle = 0; this._cpPrimeSeen = false;
     if (this._p4Bits) this._p4Bits.length = 0;
     this._p4Scan = 0;
@@ -2243,8 +2379,11 @@ class V90 extends EventEmitter {
   }
 
   _analogueSSeen() {
+    // Only an S begun after our Jd is §9.3.2.7's reply, and it lasts until our J′d
+    // reaches it: a short S-like run heard earlier (one in a far end's TRN or Ja,
+    // libv90modem's) once ended our Jd after one sequence.
     const p3 = this.up && this.up.p3;
-    return !!p3 && p3.sCount >= 2;
+    return !!p3 && p3.sCount > (this._sAtJd || 0) && p3.runKind === 's' && p3.runLen >= S_REPLY_SYMBOLS;
   }
 
   /**
@@ -2343,14 +2482,15 @@ function sdMatches(v, W, inverted) {
 function rPolarityOf(v, mags) {
   const magOf = (k) => (typeof mags === 'number' ? mags : mags[k]);
   const near = (a, b, mag) => Math.abs(a - b) <= Math.max(mag * 0.15, 32);
-  let ok = true, inv = true;
+  // Five of six, as libv90modem reads R: one symbol hit on the line does not hide R̄.
+  let ok = 0, inv = 0;
   for (let k = 0; k < SYMS_PER_FRAME; k++) {
     const mag = magOf(k);
     const want = P4.R_SIGNS[k] ? mag : -mag;
-    if (!near(v[k], want, mag)) ok = false;
-    if (!near(v[k], -want, mag)) inv = false;
+    if (near(v[k], want, mag)) ok++;
+    if (near(v[k], -want, mag)) inv++;
   }
-  return ok ? 1 : inv ? 0 : null;
+  return ok >= R_MATCH ? 1 : inv >= R_MATCH ? 0 : null;
 }
 
 /** Sd repetitions carry the zero symbol at intervals 1 and 4; data frames cannot. */

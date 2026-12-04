@@ -43,5 +43,61 @@ for (const who of ['a', 'o']) {
   ok(rx.o === 'A HELLO\r\nA AFTER\r\n' && rx.a === 'O HELLO\r\nO AFTER\r\n', `text exact both ways after, over the same V.42 link — ${JSON.stringify(rx)}`);
 }
 
+// INFO1a lost on the line (a packet, through SIP): the digital modem's wait for it
+// runs out, and that is §9.5's retrain, not a wait for ever. The control takes
+// the retrain away, and the analogue modem's Phase 4 deadline too (it would rescue
+// the call 15 s later), and must not connect.
+for (const control of [false, true]) {
+  console.log(`\n[INFO1a lost${control ? ': negative control, no retrain on the timeout' : ''}]`);
+  const o = wholeModem('originate', 'V90'), a = wholeModem('answer', 'V90');
+  const up = { o: [], a: [] };
+  o.on('ready', (i) => up.o.push(i)); a.on('ready', (i) => up.a.push(i));
+  const proto = () => a.dsp._handshake._protocol;
+  let firstA = null, blanked = 0;
+  for (let b = 0; b < 40 * 50; b++) {
+    const p = proto();
+    if (!firstA && p && p.up) { firstA = p; if (control) p.up._onStartupTimeout = null; }
+    const po = o.dsp._handshake._protocol;
+    if (control && po && po.up && !po._held) { po._held = true; Object.defineProperty(po, '_p34At', { get: () => Infinity, set: () => {} }); }
+    const x = o.generateAudio(160), y = a.generateAudio(160);
+    const d = p && p === firstA && p.up.describe();
+    const lose = d && d.signal === 'wait INFO1a';
+    if (lose) blanked++;
+    a.receiveAudio(lose ? new Float32Array(160) : x); o.receiveAudio(y);
+    if (up.o.length && up.a.length) break;
+  }
+  ok(blanked > 0, `INFO1a blanked (${blanked * 20} ms)`);
+  if (control) ok(!(up.o.length && up.a.length), 'without the retrain: no connection in 40 s');
+  else {
+    ok(proto() !== firstA && proto()._startupRetrains === 1, 'the digital modem retrained once, on a fresh instance');
+    ok(up.o.length && up.a.length, `both connected after (${up.a[0] ? Math.round(up.a[0].bps) : '-'} bps)`);
+  }
+}
+
+// Phase 4 stalled (a real call sent CPt for 29 s): the digital modem's first instance
+// never reads CPt, so its Ri never ends. The analogue modem's deadline (15 s plus five
+// round trips after INFO1a) is a start-up retrain; the control holds it off.
+for (const control of [false, true]) {
+  console.log(`\n[Phase 4 stalled${control ? ': negative control, no analogue deadline' : ''}]`);
+  const o = wholeModem('originate', 'V90'), a = wholeModem('answer', 'V90');
+  const up = { o: [], a: [] };
+  o.on('ready', (i) => up.o.push(i)); a.on('ready', (i) => up.a.push(i));
+  const proto = (m) => m.dsp._handshake._protocol;
+  let firstO = null, firstA = null;
+  for (let b = 0; b < 70 * 50; b++) {
+    const po = proto(o), pa = proto(a);
+    if (!firstA && pa && pa.up) { firstA = pa; Object.defineProperty(pa, '_cptSeen', { get: () => false, set: () => {} }); }
+    if (!firstO && po && po.up) { firstO = po; if (control) Object.defineProperty(po, '_p34At', { get: () => Infinity, set: () => {} }); }
+    const x = o.generateAudio(160), y = a.generateAudio(160);
+    a.receiveAudio(x); o.receiveAudio(y);
+    if (up.o.length && up.a.length) break;
+  }
+  if (control) ok(!(up.o.length && up.a.length), 'without the deadline: no connection in 70 s');
+  else {
+    ok(proto(o) !== firstO && proto(o)._startupRetrains === 1, 'the analogue modem retrained once, on a fresh instance');
+    ok(up.o.length && up.a.length, `both connected after (${up.o[0] ? Math.round(up.o[0].bps) : '-'} bps)`);
+  }
+}
+
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);
