@@ -73,15 +73,26 @@ in data (`Resync.js`, PROTOCOLS.md §6). Every capture replays back to 0.08 with
 caught the slip every time; 13 of 14 outbound V.32-family calls passed, the one loss a
 §8 renegotiation the Conexant asked for and then missed our R5 in (fixed in m36).
 
-**m36 (not yet on the real modem).** V.32/V.32bis fall back rather than collapse
+**m36.** V.32/V.32bis fall back rather than collapse
 when the far end cannot read a rate (outbound 04: after V.8 the Conexant cannot read
 our 14 400; read test-full's `bulk` set for calls settling at 12 000 or 9600). V.42 takes the
 terminal's writes as one stream: LAPM cuts I frames to N401 as they go out, the
 compressor runs at transmit time and flushes only when nothing more waits, and the
 XID's agreed N401 and k now apply (they never did; we offer the defaults). A new
-site list, `webSkipCompressionProtocols` (default the same five as
-`webSkipV42Protocols`), runs a browser call's V.42 without V.42bis or V.44; the page
-shows it as `AT+DS=0` / `AT+DS44=0`.
+site list, `webSkipCompressionProtocols`, runs a browser call's V.42 without
+V.42bis or V.44; the page shows it as `AT+DS=0` / `AT+DS44=0`.
+
+**The 2026-12-04/05 real-modem batteries:** m36-check 9/9, clean 33/33,
+internet 25/25, m24 15/15, degraded 25/27, outbound 19/20; Netstalgia V.22bis and
+V.32bis, V.8 and not, 5/5 by the board's screens (the script's verdict was fixed
+after). What failed, read in DEVLOG (m42): degraded 12, our V.22bis answerer
+waiting for a SABME for good (fixed: it falls back after N400 + 1 T401s); degraded
+24, a V.34 renegotiation on a lossy line still retraining at `/bye` (the line's);
+outbound 04 again. The `bulk` set passed 3/16: its no-V.42 rows were the rig's RTP
+stall (now avoided, PROTOCOLS.md §0.1), and after V.8 the Conexant still cannot
+read our 14 400: m36's fall-back works (AT#UD: final 12 000, 9600 or 7200), but
+V.42 never comes up at 14 400 and the damage before the step down shows. A rerun of
+`bulk` is next, to see what is left once the rig's stall is gone.
 
 **m24 (now run).** V.22bis's §6.4 retrain (both ways, against
 libv90modem too), V.32bis's §8 rate renegotiation (against libv90modem's responder,
@@ -107,8 +118,9 @@ Every transmitter is at −10 dBm0 (`LineLevel.js`). 2-wire mode
 loss.
 
 **Browser calls.** config/site.json's `webSkipV8Protocols` (shipped: Bell103, V21,
-V22, V22bis, V23), `webSkipV42Protocols` (shipped: those and V32, V32bis) and
-`webSkipCompressionProtocols` (shipped: the first five) decide per protocol; the page names its choice in every dial and the server runs what the
+V22, V22bis, V23), `webSkipV42Protocols` (shipped: Bell103, V21; V.42 never runs on
+V.23) and `webSkipCompressionProtocols` (shipped: the first five and V32, V32bis)
+decide per protocol, so V.22 to V.32bis run LAPM without compression; the page names its choice in every dial and the server runs what the
 dial says. The page echoes them as `AT+MS=<carrier>,<automode>,…` and `AT+ES=3,0,2`
 / `1,0,1`; typed, only those exact forms are accepted (an override is not built).
 V.34 and V.90 always run V.8 (it is their Phase 1). The menu offers everything but
@@ -219,6 +231,17 @@ loaded after: all up in 9–15 s). If it comes back, keep the log.
   what the dial says). Let `AT+MS=<mod>,<0|1>` and `AT+ES=3,0,2` / `1,0,1` (V.250
   6.5.1) set the choice for the session in prefs. V.34 and V.90 stay automode 1
   (`V8_REQUIRED`).
+
+- **V.42 after V.8 at 14 400 against the Conexant** (decision first). It never
+  establishes (XID unanswered) and the call steps down unprotected; one bulk call
+  spent 92 s in SABME across two retrains before CONNECT 9600 NONE. Options: start
+  V.32bis after V.8 at 12 000, or hold V.42 until a first step-down. One modem's
+  fault, so possibly not worth it; read the `bulk` rerun first.
+- **dial.js's RESULT names the CONNECT rate**, not the rate a later retrain left
+  (small, tooling): the bulk calls that fell to 7200 reported 14 400.
+- **The jitter buffer's far clock at its ±500 ppm limit** against Netstalgia on
+  three of five calls (watch): no slip followed, but a real clock that far off is
+  unusual; see whether it recurs or costs a call.
 
 **3. Robustness** (medium each; the real modem already connects)
 - **The data-mode resync for the other QAM protocols** (medium each). V.32bis's

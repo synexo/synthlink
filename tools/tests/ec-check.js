@@ -665,6 +665,14 @@ section('stack-far-ends', () => {
     const ans = a.farAnswer(); const up = a.isConnected() && b.isConnected(); a.send(bytes('login: cactus\r\n')); settle(a, b, 20000);
     ok(det && ans && ans.kind === 'ErrorControl' && up && longestOnes(fb) >= 8 && eq(b.takeReceived(), bytes('login: cactus\r\n')), 'an answerer that skips detection still answers an ODP'); }
   { const b = mk(A).bypassingDetection(); idle(b, 200, 4000, 100); ok(b.phase() === Phase.Transparent && b.settled(), 'a bypassed answerer still falls back when the far end does no V.42'); }
+  // An answerer in protocol whose far end's SABME never decodes: N400 + 1 T401s, then start-stop.
+  { const toProtocol = () => { const b = new Stack(A, new L.Params({ t401Ms: 1000 })).declaredLapm(); while (b.phase() !== Phase.Protocol) idle(b, 1, 24, 10); return b; };
+    const b = toProtocol(); idle(b, 390, 24, 10); const held = b.phase() === Phase.Protocol && !b.settled();
+    idle(b, 20, 24, 10); ok(held && b.phase() === Phase.Transparent && b.settled() && !b.isConnected(), 'an answerer never sent a SABME it can read falls back to start-stop');
+    const c = toProtocol(); idle(c, 390, 24, 10); wire(c, F.encodeFrame({ type: 'SABME', poll: true }, 0, O, F.COMMAND)); idle(c, 200, 24, 10);
+    ok(c.isConnected() && c.phase() === Phase.Protocol, 'a SABME inside the wait establishes, and the wait ends');
+    const d = toProtocol(); d.suspend(); idle(d, 1000, 24, 10); d.resume(); idle(d, 100, 24, 10);
+    ok(d.phase() === Phase.Protocol && !d.settled(), 'a retrain (suspended) does not count against the wait'); }
 });
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);

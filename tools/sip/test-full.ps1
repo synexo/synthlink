@@ -16,7 +16,8 @@
 #   bulk       test-outbound.ps1 -Parts bulk: 60 s of lines echoed, V.8 and not, V.42
 #              on and off (needs -Ata; about 35 min)
 #   netstalgia test-outbound.ps1 -Parts netstalgia (needs -Netstalgia), only the
-#              cases matching -NsOnly (default the V.34 and V.90 menus: 3 calls)
+#              cases matching -NsOnly (default the V.34 and V.90 menus: 3 calls);
+#              -NsHold s and -NsSend '5:n,55:ESC' hold each call and type timed keys
 # About three and a half hours with every set. At the end it lists the zips: send them all.
 # Run from the synthlink folder, synthmodem stopped. Windows PowerShell 5.1.
 
@@ -25,7 +26,9 @@ param(
   [string]$Ata = '',
   [string]$Netstalgia = '',
   [string]$Sets = 'clean,degraded,internet,m24,outbound,bulk,netstalgia',
-  [string]$NsOnly = 'V.34 menu|V.90 menu'
+  [string]$NsOnly = 'V.34 menu|V.90 menu',
+  [int]$NsHold = 45,
+  [string]$NsSend = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,7 +61,7 @@ Step 'bulk' {
 }
 Step 'netstalgia' {
   if (-not $Netstalgia) { Write-Host '  skipped: no -Netstalgia'; return }
-  & (Join-Path $sip 'test-outbound.ps1') -Port $Port -Netstalgia $Netstalgia -Parts netstalgia -Only $NsOnly
+  & (Join-Path $sip 'test-outbound.ps1') -Port $Port -Netstalgia $Netstalgia -Parts netstalgia -Only $NsOnly -NsHold $NsHold -NsSend $NsSend
 }
 
 $new = @(Get-ChildItem -Path $runs -Filter '*.zip' | Where-Object { $before -notcontains $_.Name } | Sort-Object Name)

@@ -37,9 +37,12 @@
 // Script mode (for test-outbound.ps1; stdin is not read): --say TEXT sends TEXT and
 // a CR 2 s after CONNECT; --expect A|B needs each in what the far end sends;
 // --min-bytes N needs N bytes from it; --hold s gives up that long after CONNECT
-// (default 30). --bulk s sends numbered lines for s seconds at 95% of the line rate
+// (default 30). --bulk s sends numbered lines for s seconds at 95% of the line rate,
+// starting --bulk-after s (default 2) after CONNECT,
 // and checks the echo line by line (lib/Bulk.js), into call.log second by second;
-// it passes at 99% back intact. One "RESULT pass|fail <protocol> <bps> <ec> <bytes>"
+// it passes at 99% back intact. --send-at 5:n,55:ESC sends those keys that many
+// seconds after CONNECT (ESC, CR, LF, SP name control keys) and holds the call to
+// --hold before judging. One "RESULT pass|fail <protocol> <bps> <ec> <bytes>"
 // line, then hang up.
 
 const fs = require('fs');
@@ -189,11 +192,18 @@ class G711Wav {
     setTimeout(async () => { await stack.stop(); if (logFd !== null) fs.closeSync(logFd); process.exit(code); }, 1500);
   };
   board.on('error', (e) => { say(`failed: ${e.code} ${e.message}`); if (scripted) result(false); else finish(1); });
-  board.on('close', () => { say('call ended'); if (scripted && !finished) result(false); else finish(up ? 0 : 1); });
+  // A far end that hangs up after the last timed key (a board's log-off) is judged, not failed.
+  board.on('close', () => { say('call ended'); if (scripted && !finished) result(keysSent > 0 && keysSent === sends.length && met()); else finish(up ? 0 : 1); });
   const sayText = opt('--say', null), expects = (opt('--expect', '') || '').split('|').filter(Boolean);
   const bulkSecs = +opt('--bulk', 0);
-  const minBytes = +opt('--min-bytes', 0), scripted = sayText !== null || expects.length > 0 || minBytes > 0 || bulkSecs > 0;
-  let heard = '', bulk = null;
+  const KEYS = { ESC: '\x1b', CR: '\r', LF: '\n', SP: ' ' };
+  const sends = (opt('--send-at', '') || '').split(',').filter(Boolean).map((e) => {
+    const m = /^([\d.]+):(.*)$/.exec(e);
+    if (!m) { console.error(`--send-at: "${e}" is not secs:keys`); process.exit(2); }
+    return { at: +m[1], text: m[2] in KEYS ? KEYS[m[2]] : m[2] };
+  });
+  const minBytes = +opt('--min-bytes', 0), scripted = sayText !== null || expects.length > 0 || minBytes > 0 || bulkSecs > 0 || sends.length > 0;
+  let heard = '', bulk = null, keysSent = 0;
   let told = false;
   const result = (pass) => {
     if (told) return; told = true;
@@ -201,7 +211,9 @@ class G711Wav {
     say(`RESULT ${pass ? 'pass' : 'fail'} ${i.protocol || '-'} ${Math.floor(i.bps || 0)} ${i.errorControl || '-'} ${bulk ? bulk.bytesIn : heard.length}`);
     finish(pass ? 0 : 1);
   };
-  const check = () => { if (scripted && !bulkSecs && up && !finished && heard.length >= minBytes && expects.every((e) => heard.includes(e))) setTimeout(() => result(true), 1000); };
+  const met = () => heard.length >= minBytes && expects.every((e) => heard.includes(e));
+  // With timed keys the call is held to --hold, so the capture covers them all.
+  const check = () => { if (scripted && !bulkSecs && !sends.length && up && !finished && met()) setTimeout(() => result(true), 1000); };
   board.on('connect', () => {
     up = true;
     const i = board.info;
@@ -209,7 +221,8 @@ class G711Wav {
     if (bulkSecs) { runBulk(i); return; }
     if (scripted) {
       if (sayText !== null) setTimeout(() => board.write(Buffer.from(sayText + '\r', 'latin1')), 2000);
-      setTimeout(() => { if (!finished) result(false); }, (+opt('--hold', 30)) * 1000);
+      for (const k of sends) setTimeout(() => { if (finished) return; say(`sending ${JSON.stringify(k.text)}`); board.write(Buffer.from(k.text, 'latin1')); keysSent++; }, k.at * 1000);
+      setTimeout(() => { if (!finished) result(sends.length > 0 && met()); }, (+opt('--hold', 30)) * 1000);
       return;
     }
     if (process.stdin.isTTY) process.stdin.setRawMode(true);
@@ -236,7 +249,7 @@ class G711Wav {
       say(bulk.summary());
       result(bulk.sent > 0 && bulk.good.size >= 0.99 * bulk.sent);
     }, 50);
-  }, 2000);
+  }, (+opt('--bulk-after', 2)) * 1000);
   board.on('data', (b) => { process.stdout.write(b); if (bulk) bulk.feed(b, Date.now()); else if (scripted) { heard += b.toString('latin1'); check(); } });
   process.on('SIGINT', () => finish(130));
   setTimeout(() => { say('timeout'); finish(1); }, (+opt('--timeout', 300)) * 1000).unref();

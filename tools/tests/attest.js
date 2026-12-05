@@ -214,7 +214,8 @@ eq(P('at+es = 3 , 0 , 2'), { k: 'es', fields: ['3', '0', '2'] }, 'spaces and cas
 eq(P('AT+ES?'), { k: 'es', read: true }, 'AT+ES? reads');
 err('AT+ES='); err('AT+ES=1,0,1,0'); err('AT+ES=x'); err('AT+ES=10'); err('AT+ES');
 // What each protocol runs, from the shipped list.
-eq(esFieldsFor('V22bis', SHIPPED.webSkipV42Protocols), '1,0,1', 'shipped: V.22bis without V.42');
+eq(esFieldsFor('V21', SHIPPED.webSkipV42Protocols), '1,0,1', 'shipped: V.21 without V.42');
+eq(esFieldsFor('V22bis', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.22bis with V.42');
 eq(esFieldsFor('V32bis', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.32bis with V.42');
 eq(esFieldsFor('V34', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.34 with V.42');
 eq(esFieldsFor('V90', SHIPPED.webSkipV42Protocols), '3,0,2', 'shipped: V.90 with V.42');

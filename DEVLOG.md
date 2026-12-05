@@ -15,6 +15,52 @@ digest. When sessions move there, condense them the same way.
 
 ---
 
+## Session — the 2026-12-04/05 real-modem batteries read; SABME timeout (m42)
+
+Asked: read the batteries (m36-check, clean, degraded, internet, m24, outbound,
+bulk, Netstalgia), name what matters without chasing edge cases, then a Netstalgia
+capture run at V.22bis and V.32bis, then fix what was found.
+
+- Passed whole: m36-check 9/9, clean 33/33, internet 25/25, m24 15/15.
+- Netstalgia 0/3 was the dial string: test-full's header placeholder
+  (`sip:NUMBER@…;user=NAME`) was run as written, and the proxy answered 407 twice.
+- Degraded 12 (V.22bis, 60 ms jitter, 0.5 % loss): our answerer sat in `v42-sabme`
+  from 8 s until the Conexant hung up at 124 s, carrier up throughout (replay showed
+  `carrying` true, so not a suspended timer). Stack.js gave the answerer no timer in
+  protocol before a SABME; only the caller counts N400. Now (N400 + 1) × T401 while
+  carrying, then Transparent (`gaveUp`): the replay connects NONE at 33.4 s.
+  ec-check: the fallback, a SABME inside the wait, a suspended wait; without the
+  fix the first fails. The Conexant never gave up either (AT#UD: one renegotiation,
+  no EC); what it was sending was not traced.
+- Degraded 24 (V.34, same line): connected and flooded; the Conexant renegotiated
+  as `/bye` went out, ours missed MP, retrained a symbol rate down and was still in
+  Phase 3/4 when the script hung up. The line's.
+- Outbound 19/20: 04 (V.8 ladder to V.32bis) again, 14 400 NONE.
+- Bulk 3/16, two causes. (1) Every no-V.42 row had an RTP stall of 0.5–1 s about
+  0.4 s after test-outbound's first echo write, which held the ~2 kB received since
+  CONNECT; the rx captures are exact zero fill (jitter-buffer gaps) and the packets
+  came late in a burst. m36's "rig's, cause unknown" stall, now timed: it follows the
+  backlog write. dial.js `--bulk-after` (default 2 s); test-outbound passes 8, after
+  its echo loop starts. Not yet rerun. (2) After V.8 at 14 400 V.42 never comes up
+  (XID unanswered: 05, 09, 10, 13, 14 NONE); m36's step-down works (AT#UD final
+  12 000/9600/7200, noise field 0x0C–0x12 against 0x23 without V.8), but the damage
+  before it shows without V.42. Call 06 spent 92 s in SABME across two retrains, then
+  CONNECT 9600 NONE; dial.js's RESULT names the CONNECT rate, not the final one.
+- Netstalgia capture run (test-outbound `-NsSend '5:n,55:ESC' -NsHold 60`, new
+  `dial.js --send-at`, and a "V.22bis menu with V.8" case): all five connected with
+  LAPM and drew the board; three logged off on Esc. Two "failed" because the board
+  hung up after Esc before the hold ran out: a hang-up after the last key is now
+  judged by what was received. The V.22bis call without V.8 lost 26 packets on the
+  internet (gaps of 0.5 and 1 s), retrained, and was hung up. Far clock at +500 ppm
+  (the buffer's limit) on three calls.
+- Browser defaults changed by the owner: `webSkipV42Protocols` Bell103, V21;
+  `webSkipCompressionProtocols` adds V32, V32bis (lib/site.js and
+  site.json.example). HANDOFF had said V32/V32bis were on the V.42 list; the code
+  and example never had them. sitetest and attest pin the shipped lists and follow
+  them (V.22bis now `+ES=3,0,2`; V.21 holds the without-V.42 case).
+
+---
+
 ## Session — SIP 4a and 5, then shrinking the test suite (m38)
 
 Asked: SIP.md's 4a (a simulated dial before a SIP board's audio) and 5 (REGISTER),

@@ -197,6 +197,22 @@ more sensitive signal, for a reason not found. Hence answer.js's default sender:
 the modem's own thread, 20 ms packets, no lead (`--tx-lead 0`); `--tx-lead N` puts
 the socket on a worker thread and costs N ms of round trip.
 
+**A rig trap: a backlog written to the Conexant stalls the PC's RTP.** In every
+no-V.42 call of test-outbound's `bulk` set (m36's matrix and 2026-12-05's), RTP from
+the ATA stopped for 0.5–1 s about 0.4 s after the script's first echo write, which
+carried the 2 kB that had arrived since CONNECT; the captures show the jitter
+buffer's zero fill and the late packets arriving in one burst. V.42 calls and
+localhost never did it. The bulk lines now start 8 s after CONNECT
+(`dial.js --bulk-after`), once the echo loop runs; a stall that remains is the rig.
+
+**Netstalgia over the internet (2026-12-05, `-NsSend '5:n,55:ESC'`, 60 s held).**
+V.32bis 14 400 and V.22bis 2400, with V.8 and without, all with LAPM, all drew the
+board menu; three logged off on Esc (V.32bis with V.8 sent it inside a retrain the
+60 s ended before). The V.22bis call without V.8 lost 26 packets in
+two gaps (0.5 and 1 s) on the internet path, retrained after the first and was hung
+up after the second. The jitter buffer read Netstalgia's clock at its +500 ppm
+limit on three of five calls without a slip.
+
 ---
 
 ## 1. Common DSP machinery
@@ -2821,6 +2837,15 @@ in `ErrorControl.js` by ONE deframer from the detection phase's own bits onward,
 so a far end that started typing at once loses nothing at the change. Called
 that way, the far end's terminal sees our ODP's DC1s before our text, which is
 what a real V.42 modem does to a non-V.42 one.
+
+**An answerer that never reads a SABME falls back too.** Only the caller sends
+SABME and gives up after its N400 retries; an answerer once in protocol waited for
+it with no timer at all, and a V.22bis call across a lossy simulated internet sat
+in `v42-sabme` for 116 s until the Conexant hung up (degraded 12, 2026-12-04).
+`Stack.js` now gives the answerer N400 + 1 T401s (about 25 s at 2400 bps; 4 T401s
+where detection confirmed nothing), counted only while carrying, then start-stop
+and `CONNECT … NONE`, as the caller does; `ec-check` holds it with a SABME inside
+the wait and a suspended wait as controls.
 
 **Timers are the modem's own**, counted in samples generated (`tick` from
 Handshake's data-mode generate), and frozen while the pump is not carrying data

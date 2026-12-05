@@ -50,6 +50,9 @@ const XID_LAST_WAIT_MS = L.PROPAGATION_MS;
 // Undecodable compressed streams answered by re-establishing (5.8, 7.15) before
 // the next releases the link: a far end that fails the same way every time.
 const UNDECODABLE_RESETS = 3;
+// An answerer waits for SABME as long as the originator's N400 retries take, and one
+// T401 more; then start-stop, as the originator itself falls back (8.3, 9.2.2).
+const answererWaitMs = (lapm) => (lapm.params.n400 + 1) * lapm.t401Ms();
 const LOG_FRAMES = 4096;
 // Characters handed to the compressor at a time: its test window's size, V.44's 512.
 const ENCODE_CHUNK = 512;
@@ -107,6 +110,7 @@ class Stack {
     this.gaveUp = false;
     this.opened = false;
     this.xidDue = false; this.xidMs = 0; this.xidRetries = 0;
+    this.sabmeWaitMs = null;      // answerer, in protocol, before the far end's SABME
     this.roundTripMs = 0;
     this.farLateMs = 0;
     this.heardText = false;
@@ -238,6 +242,9 @@ class Stack {
           if (this.xidMs >= this.lapm.t401Ms()) { this.xidRetries++; this.xidDue = true; }   // 8.10.3
         } else if (this.xidMs >= this._xidLastWaitMs()) this._beginProtocol();            // 8.10.3's other ending
       }
+    } else if (this.sabmeWaitMs !== null) {
+      if (this.established || this.lapm.state() !== State.Disconnected) this.sabmeWaitMs = null;
+      else if ((this.sabmeWaitMs += dtMs) >= answererWaitMs(this.lapm)) { this.sabmeWaitMs = null; this.gaveUp = true; this._phase = Phase.Transparent; }
     }
     // 7.2.1.3's T400, still running behind a bypass.
     if (this.watch && this.watch.tick(dtMs) === Outcome.TimedOut) this._bypassFailed();
@@ -434,7 +441,7 @@ class Stack {
       this.decoder.acceptEither();
       if (this._role === ORIGINATOR) this.encoder.setFcs(FCS32);
     }
-    if (this._role === ORIGINATOR) this.lapm.connect();
+    if (this._role === ORIGINATOR) this.lapm.connect(); else this.sabmeWaitMs = 0;
   }
 
   _drain() {

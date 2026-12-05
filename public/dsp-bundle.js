@@ -11185,6 +11185,7 @@ var SynthModemDSP = (() => {
       var XID_N400 = 1;
       var XID_LAST_WAIT_MS = L.PROPAGATION_MS;
       var UNDECODABLE_RESETS = 3;
+      var answererWaitMs = (lapm) => (lapm.params.n400 + 1) * lapm.t401Ms();
       var LOG_FRAMES = 4096;
       var ENCODE_CHUNK = 512;
       var Phase = Object.freeze({ Detecting: "Detecting", Negotiating: "Negotiating", Protocol: "Protocol", Transparent: "Transparent" });
@@ -11269,6 +11270,7 @@ var SynthModemDSP = (() => {
           this.xidDue = false;
           this.xidMs = 0;
           this.xidRetries = 0;
+          this.sabmeWaitMs = null;
           this.roundTripMs = 0;
           this.farLateMs = 0;
           this.heardText = false;
@@ -11490,6 +11492,13 @@ var SynthModemDSP = (() => {
                   this.xidDue = true;
                 }
               } else if (this.xidMs >= this._xidLastWaitMs()) this._beginProtocol();
+            }
+          } else if (this.sabmeWaitMs !== null) {
+            if (this.established || this.lapm.state() !== State.Disconnected) this.sabmeWaitMs = null;
+            else if ((this.sabmeWaitMs += dtMs) >= answererWaitMs(this.lapm)) {
+              this.sabmeWaitMs = null;
+              this.gaveUp = true;
+              this._phase = Phase.Transparent;
             }
           }
           if (this.watch && this.watch.tick(dtMs) === Outcome.TimedOut) this._bypassFailed();
@@ -11722,6 +11731,7 @@ var SynthModemDSP = (() => {
             if (this._role === ORIGINATOR) this.encoder.setFcs(FCS32);
           }
           if (this._role === ORIGINATOR) this.lapm.connect();
+          else this.sabmeWaitMs = 0;
         }
         _drain() {
           var _a, _b;

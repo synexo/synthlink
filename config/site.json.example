@@ -422,8 +422,8 @@
   "splashFadeSeconds": 4,
 
   "webSkipV8Protocols":  ["Bell103", "V21", "V22", "V22bis", "V23"],
-  "webSkipV42Protocols": ["Bell103", "V21", "V22", "V22bis", "V23"],
-  "webSkipCompressionProtocols": ["Bell103", "V21", "V22", "V22bis", "V23"],
+  "webSkipV42Protocols": ["Bell103", "V21"],
+  "webSkipCompressionProtocols": ["Bell103", "V21", "V22", "V22bis", "V23", "V32", "V32bis"],
 
   "googleClientId": "",
 

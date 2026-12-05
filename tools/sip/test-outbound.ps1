@@ -15,10 +15,14 @@
 # Part 'bulk' (not in the default): the same, but dial.js --bulk sends numbered lines
 # for -BulkSecs and checks the echo line by line, a matrix at 14 400: our V.8 off, V.8
 # offering V.34, V.8 offering V.32bis, and V.8 with --v32-mirror 1; each with and
-# without V.42. call.log has good and damaged lines second by second.
+# without V.42. call.log has good and damaged lines second by second. The lines start
+# 8 s after CONNECT, once this script is echoing: a backlog written to the modem at
+# once stalled this PC's RTP for 0.5-1 s in every no-V.42 call.
 #   ... -Parts bulk -BulkSecs 60
 # Part 'netstalgia': dial.js calls a Netstalgia board and must receive -MinBytes of
-# its screen. A dial string with ;user= and no ;pass= is asked for once here, kept
+# its screen. -NsSend '5:n,55:ESC' instead types those keys at those seconds after
+# CONNECT (no CR at 2 s) and holds every call -NsHold seconds, for captures.
+# A dial string with ;user= and no ;pass= is asked for once here, kept
 # in this process's environment (SIP_PASS) for dial.js, and removed at the end.
 # Every call keeps dial.js's capture (rx.wav, tx.wav, call.log) in its folder:
 #   tools\sip\runs\out-<date>\NN\  dial.out dial.err modem.txt <capture>\
@@ -40,6 +44,8 @@ param(
   [int]$PauseBetween = 5,
   [int]$Repeat = 1,
   [int]$BulkSecs = 60,
+  [int]$NsHold = 45,
+  [string]$NsSend = '',
   [string]$Only = ''
 )
 
@@ -86,6 +92,7 @@ $NsCases = @(
   @('V.34 menu',                                  '--menu V34',              'V34',     2),
   @('V.90 menu (does its JM offer PCM?)',         '--menu V90',              'V90|V34', 1),
   @('V.32bis menu with V.8',                      '--menu V32bis',           'V32bis',  1),
+  @('V.22bis menu with V.8',                      '--menu V22bis',           'V22bis',  1),
   @('our V.32bis without V.8 to its ANSam (AA)',  '--menu V32bis --v8 off',  'V32bis',  2),
   @('our V.22bis without V.8',                    '--menu V22bis --v8 off',  'V22bis',  1),
   @('our V.21 without V.8',                       '--menu V21 --v8 off',     'V21',     1)
@@ -174,7 +181,7 @@ try {
       foreach ($cmd in (@('AT&F', 'ATS0=0') + $at.Split(';'))) { if ($cmd.Trim()) { Command $cmd.Trim() 5 | Out-Null } }
       $script:buf = ''
       $hello = "HELLO-FROM-SYNTHLINK-$n"; $back = "HELLO-FROM-CONEXANT-$n"
-      $script_ = if ($isBulk) { "--bulk $BulkSecs" } else { "--say $hello --expect `"$hello|$back`" --hold 60" }
+      $script_ = if ($isBulk) { "--bulk $BulkSecs --bulk-after 8" } else { "--say $hello --expect `"$hello|$back`" --hold 60" }
       $p = StartDial "sip:$AtaNumber@$Ata" "$opts $script_" $dir
       if (-not (WaitFor @('RING') 45 $p)) { $modem = 'no RING' }
       else {
@@ -199,8 +206,9 @@ try {
       Start-Sleep -Milliseconds 500
       if ($Diag) { Command $Diag 8 | Out-Null }
     } else {
-      $p = StartDial $Netstalgia "$opts --say `"`" --min-bytes $MinBytes --hold 45" $dir
-      for ($i = 0; $i -lt 1500 -and -not $p.HasExited; $i++) { Start-Sleep -Milliseconds 100 }
+      $keys = if ($NsSend) { "--send-at $NsSend" } else { '--say ""' }
+      $p = StartDial $Netstalgia "$opts $keys --min-bytes $MinBytes --hold $NsHold" $dir
+      for ($i = 0; $i -lt (10 * ($NsHold + 105)) -and -not $p.HasExited; $i++) { Start-Sleep -Milliseconds 100 }
       if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
     }
     $d = DialResult $dir

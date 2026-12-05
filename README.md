@@ -155,8 +155,8 @@ sent picks the protocol for you.
 **YMODEM-G** is offered and never withheld, with one caveat worth knowing: it
 removes the per-block acknowledgement, so it was built for modems with error
 correction. Over **Telnet** it is the fastest thing here and completely safe, and
-so it is over a carrier that runs **V.42**. As shipped that is V.34 and V.90 (see
-Protocols, and `webSkipV42Protocols`). On a call without error correction it
+so it is over a carrier that runs **V.42**. As shipped that is V.22 and up; V.21,
+Bell 103 and V.23 run without it (see Protocols, and `webSkipV42Protocols`). On a call without error correction it
 works until something jitters the audio, and then the whole transfer ends rather
 than retrying a block. Pick ZMODEM there if you want both speed and recovery.
 
@@ -305,8 +305,8 @@ board, which also removes manual host:port entry and `ATDT`.
 | `noDialTimeoutSeconds` / `carrierTimeoutSeconds` | 60 / 120 | close a socket that never dials, and a dial that never reaches carrier |
 | `splashFadeSeconds` | 5 | pre-roll splash fade, range 0..30 |
 | `webSkipV8Protocols` | Bell103, V21, V22, V22bis, V23 | browser calls on these start without V.8, on V.25's plain answer tone |
-| `webSkipV42Protocols` | those, V32, V32bis | browser calls on these run without V.42 error control and compression |
-| `webSkipCompressionProtocols` | Bell103, V21, V22, V22bis, V23 | where V.42 runs, browser calls on these run it without V.44/V.42bis compression |
+| `webSkipV42Protocols` | Bell103, V21 | browser calls on these run without V.42 error control and compression |
+| `webSkipCompressionProtocols` | Bell103, V21, V22, V22bis, V23, V32, V32bis | where V.42 runs, browser calls on these run it without V.44/V.42bis compression |
 | `directRequireListed` | true | telnet bypass dials only boards the directory offers |
 | `directMinIntervalSeconds` | 10 | one bypass dial server-wide per this long, as a silent delay |
 | `directMaxBitsPerSecond` | 128000 | bypass payload cap, both directions, silent |
@@ -317,7 +317,7 @@ board, which also removes manual host:port entry and `ATDT`.
 
 0 disables any of the numbers.
 
-The two protocol lists take the speed menu's names (`Bell103`, `V21`, `V22`,
+The three protocol lists take the speed menu's names (`Bell103`, `V21`, `V22`,
 `V22bis`, `V23`, `V32`, `V32bis`, `V34`, `V90`; case is free). V34 and V90 cannot
 be in the V.8 list, because V.8 is the first phase of their start-up, and an
 unknown name stops the server starting. They apply to browser calls only. The
@@ -477,9 +477,9 @@ adapter, with and without V.8 wherever a protocol can start either way
 
 **Error correction and compression.** V.22, V.22bis, V.32, V.32bis, V.34 and V.90
 can run **V.42** (LAPM) once the carrier is up, as a real modem of the period did.
-The site's `webSkipV42Protocols` decides which do, and as shipped V.34 and V.90
-do while V.22 to V.32bis do not; `webSkipCompressionProtocols` runs it without
-compression on the protocols it names. Where it runs, it is
+The site's `webSkipV42Protocols` decides which do, and as shipped all of them do;
+`webSkipCompressionProtocols` runs it without compression on the protocols it
+names, as shipped V.22 to V.32bis, so only V.34 and V.90 compress. Where it runs, it is
 the detection phase, an XID exchange, then error-corrected frames with **V.44**
 compression where both ends offer it, else **V.42bis**. Text crosses many times
 faster than the line rate — a repetitive screen that takes 25 s at V.22's 1200
