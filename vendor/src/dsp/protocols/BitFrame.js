@@ -6,16 +6,9 @@
  * then 17-bit groups of a start bit 0 plus 16 payload bits, fields written at
  * literal bit positions, a CRC group, and fill.
  *
- * Factored out when V34Phase4 became the second user; V90Phase4 was the first and
- * still re-exports these under its own names so its callers did not have to move.
- *
- * The CRC is §10.1.2.3.2/V.34, which V.90 defers to: generator x¹⁶ + x¹² + x⁵ + 1,
- * shift register preset to all ones, covering every information bit of the sequence
- * except the frame sync bits, the start bits and the fill bits, remainder emitted
- * as-is — neither inverted nor reversed — bit 0 first, bit 0 being the LSB. The one
- * thing that clause does not restate is the register's shift direction, which lives
- * only in its Figure 14 — and that figure has now been read: see crc16 below. The
- * convention has no unverified degree of freedom left.
+ * The CRC is §10.1.2.3.2/V.34, which V.90 defers to: x¹⁶ + x¹² + x⁵ + 1, preset all
+ * ones, over every bit but frame sync, start and fill bits, remainder as-is, bit 0
+ * first as the LSB. The shift direction is Figure 14's (crc16).
  */
 
 const SYNC_BITS = 17;                 // frame sync: seventeen ones
@@ -52,28 +45,12 @@ function putQ3_13(bits, lo, value) {
 function getQ3_13(bits, lo) { return getUInt(bits, lo, lo + 15) / 8192; }
 
 /**
- * CRC-16, generator x¹⁶ + x¹² + x⁵ + 1, register preset to all ones, as Figure
- * 14/V.34 draws it.
- *
- * The FIGURE is the whole of this function's content, and it is the one thing
- * §10.1.2.3.2's prose does not restate. It draws sixteen stages labelled 15 down
- * to 0 from left to right, in three blocks of five, seven and four, with an adder
- * between each pair and a third adder at the right-hand end where "Information
- * Bits In" arrives. So the information bit is combined with the bit leaving stage
- * 0, that sum is the feedback, and the feedback enters stage 15 and the two
- * adders — which is to say the taps are stages 15, 10 and 3.
- *
- * 0x8408 is exactly those three stages, and it is the bit reversal of 0x1021: the
- * register shifts DOWN in stage number, so the polynomial appears reversed. This
- * file carried the other orientation — MSB-first, `reg << 1` with 0x1021 — for as
- * long as it has existed, on the stated grounds that the figure would not
- * transcribe. It does transcribe: the block boundaries are 5, 7 and 4, which puts
- * the adders at 15, 10 and 3 and can be read off the page image directly.
- *
- * Both orientations round-trip perfectly against themselves, and every INFO, MP
- * and CP sequence in this repository is checked by the same generator at both
- * ends, so nothing here could ever have failed on it. `v34-phase2-check` holds
- * the figure itself rather than a round trip, which is the only thing that can.
+ * CRC-16, x¹⁶ + x¹² + x⁵ + 1, preset all ones, as Figure 14/V.34 draws it: stages
+ * 15 to 0 in blocks of five, seven and four, the information bit added to stage
+ * 0's output as feedback into stage 15 and the adders, so taps 15, 10 and 3. The
+ * register shifts down, hence 0x8408, 0x1021 reversed. The other orientation ran
+ * here for long: both round-trip against themselves, so only v34-phase2-check's
+ * test of the figure itself can catch it.
  */
 const CRC_TAPS = 0x8408;             // stages 15, 10 and 3 — Figure 14's adders
 
@@ -92,11 +69,8 @@ function crc16(bits) {
 }
 
 /**
- * The bits the CRC covers: everything in [from, to) that is not a start bit. The
- * frame sync precedes `from` and the fill follows the CRC, so excluding the start
- * bits here is the whole of the clause's "except the frame sync bits, the start
- * bits, and the fill bits". Structural bits are outside the check by design — a
- * corrupted start bit is a framing failure, not a CRC failure.
+ * The CRC's bits: everything in [from, to) but start bits. Sync precedes `from`
+ * and fill follows, so this is the clause's whole exclusion.
  */
 function crcCoverage(bits, startBits, from, to) {
   const skip = skipSet(startBits);
@@ -118,13 +92,9 @@ function skipSet(startBits) {
 }
 
 /**
- * crc16 over crcCoverage's bits, without building them.
- *
- * Identical arithmetic to `crc16(crcCoverage(...))` — the same bits in the same
- * order — but it walks the source instead of copying out of it, and it takes an
- * `at` so a candidate sequence inside a receive buffer can be checked in place.
- * Both matter: a hunt tests one position per bit received, and the array the old
- * pair allocated was the largest single source of garbage in a connect.
+ * crc16 over crcCoverage's bits without copying them, checkable in place at `at`:
+ * a hunt tests a position per bit received, and the copy was a connect's largest
+ * source of garbage.
  */
 function crcOf(bits, startBits, from, to, at = 0) {
   const skip = skipSet(startBits);
@@ -139,28 +109,14 @@ function crcOf(bits, startBits, from, to, at = 0) {
 }
 
 /**
- * The next parameter sequence at or after `from`: a run of `sync` ones, the start
- * bit 0 that every one of these tables puts immediately after it, then whatever
- * `accept(at)` makes of the candidate.
- *
- * Returns `{ at, scanned }` — `at` is -1 when none was found, and `scanned` is the
- * first position not yet fully testable, which the caller keeps as its cursor. A
- * position that has been tested against a complete window can never become valid
- * later, because bits already received do not change, so resuming there is exact
- * and not an approximation.
- *
- * A sequence whose length is not known in advance (V.90's CP: one to six
- * constellations) breaks that: `len` can only be the shortest, and a candidate
- * whose longer forms have not all arrived has NOT been fully tested. `accept`
- * returns null for that — "not yet" — and the scan stops there, so the candidate
- * is tested again once the rest is in. Returning false for it, as this once did,
- * rejected every six-constellation CP as its sync went by, 800 bits before its
- * CRC had arrived; BinModem's CPt was never read.
- *
- * The start-bit test is what makes this cheap, and it is not an optimisation of
- * convenience: a training signal descrambles to constant ones, so EVERY position in
- * it opens a valid-looking frame sync and the CRC alone would run at all of them.
- * One comparison rejects the lot.
+ * The next parameter sequence at or after `from`: `sync` ones, the start bit 0
+ * after them, then accept(at). Returns { at (−1 for none), scanned }, scanned the
+ * first position not yet fully testable, which the caller resumes from: received
+ * bits do not change. For a sequence of unknown length (V.90's CP, one to six
+ * constellations) accept returns null for "not yet", stopping the scan there;
+ * false once rejected every six-constellation CP before its CRC arrived. The
+ * start-bit test is what keeps this cheap: a training signal descrambles to ones,
+ * so every position in it looks like a frame sync.
  */
 function findSequence(bits, from, len, sync, accept) {
   let i = Math.max(0, from);

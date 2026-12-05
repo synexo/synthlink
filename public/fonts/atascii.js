@@ -2,31 +2,11 @@
  * fonts/atascii.js - the ATASCII encoding: which glyph a byte draws, and which
  * character it copies as.
  *
- * TWO TABLES, BECAUSE THE TWO HALVES OF ATASCII ARE ONE SET TWICE. On an Atari
- * a byte with bit 7 set is the same character as the byte without it, drawn in
- * inverse video - the glyph IS the inversion, not an attribute - and SyncTERM's
- * Atari font carries it that way: its cells 128-255 are the bit-for-bit inverse
- * of 0-127. So:
- *
- *   ATASCII_DRAW   the codepoint the atlas builder hands fillText. 0-127 are
- *                  real characters; 128-255 are U+E000 + byte, private-use
- *                  glyphs that tools/atasciisubset.py mints as the inverse of
- *                  their low-half twin. fillText needs 256 distinct codepoints
- *                  to draw 256 distinct cells, which is the only reason the
- *                  private-use half exists.
- *   ATASCII_TEXT   the character a selection copies as - the low half's
- *                  character for both halves, so inverse text reaches the
- *                  clipboard as text rather than as private-use codepoints.
- *
- * The low half is CTerm's `atascii_ext_table` (SyncTERM's utf8_codepages.c),
- * the table SyncTERM itself renders and copies ATASCII through. Four of its
- * codepoints are not in the upstream face under that number and are aliased to
- * the glyph that is pixel-identical - see tools/atasciisubset.py.
- *
- * DRAW 128-255 IS NOT "LOW HALF + 0xE000". Byte 0x9B is EOL, and CTerm's table
- * gives it NO-BREAK SPACE rather than ESCAPE's symbol; it still draws the
- * inverse of 0x1B's cell, because that is what SyncTERM's font holds there.
- * Copy follows CTerm's table; drawing follows its font.
+ * Bytes 128-255 are 0-127 in inverse video, in the glyph. ATASCII_DRAW gives
+ * them private-use codepoints U+E000 + byte (minted by tools/atasciisubset.py)
+ * so fillText has 256 distinct cells; ATASCII_TEXT copies them as their
+ * low-half letters. The low half is CTerm's atascii_ext_table. 0x9B (EOL) copies
+ * as NBSP per CTerm but draws 0x1B's inverse, as SyncTERM's font does.
  *
  * SynthLink's own code, GPL-3.0-or-later.
  */
@@ -66,18 +46,9 @@ export const ATASCII_DRAW_CHARS = ATASCII_DRAW.map((c) => String.fromCodePoint(c
 export const ATASCII_TEXT_CHARS = ATASCII_TEXT.map((c) => String.fromCodePoint(c));
 
 /**
- * Line graphics: the cells whose ink must MEET their neighbours.
- *
- * The box and block characters of the low control range, the bar at 0x7C, and
- * the WHOLE inverse half - an inverse cell is a filled background with a
- * letter cut out of it, so every one of them reaches all four edges, and a
- * seam between two inverse cells is a visible stripe through a highlighted
- * word. The fully-inked clause in classifyStretch() would catch most of them
- * anyway; stating it here means none depends on that.
- *
- * Deliberately NOT graphics: 0x14 (a disc), 0x1B-0x1F (ESC's symbol and the
- * arrows), 0x60 and 0x7B (diamond, spade), 0x10 (club), 0x00 (heart) and
- * 0x7D-0x7F - symbols with their own margins, which must stay inside the cell.
+ * Line graphics: the low range's box and block characters, the bar at 0x7C, and
+ * the whole inverse half, whose filled cells must not seam. Symbols with their
+ * own margins (suits, arrows, the disc, ESC's symbol) stay in the cell.
  */
 const LOW_GRAPHICS = new Set([
   0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,

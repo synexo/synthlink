@@ -20,7 +20,7 @@
  *      starts and then rejects the operator's own password for ever.
  *
  * Like httptest.js and directtest.js the only thing faked is `ws`: a persistent
- * WebSocket server in the process tree hangs the sandbox (CLAUDE.md). The HTTP
+ * WebSocket server in the process tree hangs the sandbox. The HTTP
  * listener is a plain one and is what we want to talk to.
  *
  * It writes a scratch config/site.json and restores the real one on exit, the
@@ -102,7 +102,7 @@ for (const bad of ['', 'hunter2', 'scrypt$x$8$1$aa$bb', 'scrypt$16384$8$1$aa',
 
   // ─── Now the server ───────────────────────────────────────────────────────
   // A scratch site.json with the feature ON. Complete and valid, because
-  // anything less is a server that will not start (CLAUDE.md).
+  // anything less is a server that will not start.
   const real = fs.readFileSync(SITE, 'utf8');
   fs.writeFileSync(BACKUP, real);
   const restore = () => {

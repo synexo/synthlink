@@ -2,57 +2,17 @@
 /*
  * boxjointest.js — do box-drawing characters actually JOIN?
  *
- * Renders tools/tests/boxsheet.js through the real render stack, in a real browser,
- * for every font the Aa button offers, at several device sizes, and measures
- * the one thing a screenshot cannot be argued with about: whether a stroke that
- * crosses a cell boundary has a hole in it.
+ * Renders tools/tests/boxsheet.js through the real render stack in a real
+ * browser, for every font the Aa button offers, at several device sizes, and
+ * measures whether a stroke crossing a cell boundary has a hole: the corners
+ * and tees, which reach only one edge, not just `─` and `█`.
  *
- * WHY A SEPARATE HARNESS
- * ======================
- * The older render check verified that `─` (0xC4) is continuous across a row
- * and that `█` tiles. Both passed throughout the defect this file was written
- * to find, because both of those characters span their whole cell and the
- * stretch classifier therefore handles them. The characters that break are the
- * ones that reach only ONE edge — every corner, every tee — and nothing was
- * looking at those. So this is not a duplicate: it is the same property tested
- * over the whole junction alphabet instead of two representatives.
- *
- * WHAT COUNTS AS A GAP, AND WHAT DOES NOT
- * =======================================
- * A double-line corner has a designed hole in it. `╔` is two strokes meeting at
- * a right angle with an empty square between them, so on the row of its INNER
- * horizontal stroke there is ink at the outer vertical, then background, then
- * ink again. Counting every background pixel between the first and last ink of
- * a stroke row therefore reports the whole double-line and mixed-line
- * alphabet as broken, which is how this harness first read them.
- *
- * The discriminator is the CELL BOUNDARY. A designed notch lives inside one
- * glyph and so contains no boundary; a join failure is by definition centred on
- * one. So a run of background is a gap only if a cell edge falls inside it.
- * Nothing about the tolerance changes — a single background pixel across a
- * boundary is still a failure — only which holes are the font's own business.
- *
- * TWO DISTINCT FAILURES, MEASURED SEPARATELY
- *   GAP      a background pixel inside a stroke. The stroke stopped short of
- *            the cell edge, or the next cell started late.
- *   SOFT     a partially-covered pixel where the glyph should be solid. Comes
- *            from a full-cell glyph being drawn with fillText (antialiased)
- *            instead of from the thresholded bitmap — FONTS.md It reads as
- *            a faint seam rather than a hole, and only outline fonts can have
- *            it, which is why this defect looked TTF-specific.
- *
- * SIZES, and why these three
- *   exact      a device width that is an exact multiple of the column count,
- *              so every cell rect is exactly inkW wide and there is NO residue
- *. This is the control: a failure here
- *              cannot be a scaling artefact.
- *   1920x1080  height-constrained, so the pitch goes fractional and the residue
- *              appears. The difference between this and `exact` isolates
- *              everything the residue is responsible for.
- *   1080 wide  a phone, 13.5 px per cell — the worst fractional case.
- *
- * Serves public/ from memory like urltest.js, so no
- * server.js and no WS-listener hang.
+ * A run of background is a GAP only if a cell edge falls inside it (a double
+ * corner's designed notch does not). SOFT is a partially-covered pixel where a
+ * full-cell glyph should be solid: an antialiased fillText instead of the
+ * thresholded bitmap. Sizes: `exact` (cols * inkW == width, no residue, the
+ * control), 1920x1080 (fractional pitch, residue), 1080 wide (a phone, 13.5 px
+ * a cell). public/ is served from memory, as urltest.js does.
  *
  *   npm install --no-save playwright-core
  *   node tools/tests/boxjointest.js               # measure, and write PNGs
@@ -79,32 +39,17 @@ function eq(a, e, what) {
 }
 function ok(cond, what) { eq(!!cond, true, what); }
 
-// Which fonts, and how wide a device makes their cell rects exact. A cell is
-// `inkW` device pixels and the residue vanishes when cols * inkW == Dw, so any
-// multiple of the column count does it — 24 px a cell is picked because it is
-// big enough to see a one-pixel notch in a PNG.
-//
-// `romCols` is the font's own ROM cell width, which for an OUTLINE entry is not
-// its registry cellW — that states an aspect and a rasterization resolution and
-// is 16 on flexi160, 27 on flexi135, for faces whose ROM cell is nine columns.
-// Some shade cases only apply at nine (boxsheet.js's `nineWide`), so the width
-// has to be stated rather than inferred.
+// Fonts, and an exact device width for each (24 px a cell: big enough to see a
+// one-pixel notch in a PNG). `romCols` is the ROM cell width, which an outline
+// entry's cellW is not; boxsheet's `nineWide` cases need it.
 const SUBJECTS = [
   { id: 'flexi160',  label: 'Modern (desktop) — Flexi False 1.60', romCols: 9 },
   { id: 'flexi135',  label: 'Modern (mobile) — Flexi True', romCols: 9 },
   { id: 'astpx8x19', label: 'Pixel — AST PremiumExec outline', romCols: 8 },
   { id: 'vga9x14px', label: 'Squat — IBM VGA 9x14 outline', romCols: 9 },
-  // The bitmap arm of the 40-column slot. Hidden from the UI, kept here for two
-  // reasons: it is the only 9-wide BITMAP on the hybrid path, so it is the only
-  // subject that exercises fontscale.js's 2-byte glyph-row stride through a
-  // real render — and it is the POSITIVE CONTROL for the shade cases.
-  //
-  // Its glyph data is the untouched IBM ROM, blank ninth column and all, so it
-  // still has the gutter the outline fonts were re-pitched to remove. That is
-  // deliberate and it is asserted: `shadeGutter` says this subject MUST fail
-  // the shade cases. A check that only ever passes is not evidence, and this is
-  // the one subject that can prove the shade case has teeth. If it ever comes
-  // back clean, the data was changed and this flag has to go with it.
+  // The 9-wide bitmap on the hybrid path: the only subject exercising the
+  // 2-byte stride, and the POSITIVE CONTROL for the shade cases. Its untouched
+  // ROM keeps the blank ninth column, so `shadeGutter` says it MUST fail them.
   { id: 'vga9x14hr', label: 'Squat reference — IBM VGA 9x14 hybrid bitmap',
     romCols: 9, shadeGutter: true },
 ];
@@ -324,21 +269,8 @@ const SIZES = [
                                   area: (x1 - x0) * (y1 - y0) });
             }
           } else if (cs.kind === 'shade') {
-            // A dithered field: background is everywhere by design, so the
-            // `solid` measure is meaningless here. What must not exist is a
-            // blank device column or row ON A CELL BOUNDARY — that is the
-            // gutter, one cell's edge showing through a fill that should be
-            // seamless.
-            //
-            // THE BOUNDARY CLAUSE IS THE WHOLE TEST, and the version without
-            // it was wrong. "No blank column ANYWHERE in the region" assumes
-            // the shade glyph inks every column of its cell, which is a
-            // property of some faces and not others: a dither whose period does
-            // not align with the device cell leaves interior columns blank and
-            // still tiles perfectly. `nineWide` below is the same observation
-            // made narrowly for one glyph; this is it made generally. The
-            // discriminator is the one this harness already applies to every
-            // run and solid case — a hole counts only if a cell edge is in it.
+            // A dithered field: only a blank device column or row ON A CELL
+            // BOUNDARY is the gutter; interior blanks are the dither and tile.
             if (cs.col + cs.w > cols) continue;
             if (cs.nineWide && sub.romCols !== 9) continue;
             const x0 = X[cs.col], x1 = X[cs.col + cs.w];

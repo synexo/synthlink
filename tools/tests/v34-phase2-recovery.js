@@ -2,42 +2,17 @@
 /**
  * §11.2.2 — does Phase 2 complete without falling back on a recovery bound?
  *
- * Two things here have to be the way they are, and both were found by a harness
- * that was green while `bundle-smoke` was failing beside it.
+ * In REAL TIME (a lockstep loop keeps the two sample clocks together, hiding the
+ * failure) and one call per COLD CHILD PROCESS (by the second call in a process
+ * V8 has optimised the receiver; a fresh page load is cold). The originate end
+ * is the bundle, so `npm run build` first.
  *
- * ONE: the pump must be REAL TIME. Phase 2's steps are counted on the transmit
- * sample clock while their end conditions arrive on the receive one, and a
- * synchronous loop keeps those two in lockstep — which is exactly the condition
- * under which this failure does not happen. So both modems are started and left to
- * their own timers, audio↔audio.
+ * Per run and end: data mode inside the deadline, `phase2Incomplete` false, and
+ * `phase2TimedOut` empty: with no propagation delay, a fired recovery bound is a
+ * defect however well it recovered. It does not prove a recovery works.
  *
- * TWO: each call runs in a COLD CHILD PROCESS, and that is the load. Twelve calls
- * in one process are twelve clean connects: by the second one V8 has optimised the
- * receiver and there is CPU to spare. A fresh process spends its first seconds in
- * unoptimised code, which is where the two ends' sample clocks separate — and a
- * fresh process is also what a real visitor gets, one per page load. Running the
- * calls in a loop in one process measures the wrong thing and says PASS.
- *
- * The originate end is the browser BUNDLE and the answer end the vendored source,
- * which is the arrangement that ships. `npm run build` first or this runs a stale
- * DSP against fresh source.
- *
- * What is asserted, per run and per end:
- *   - both ends reach data mode inside the deadline;
- *   - `phase2Incomplete` is false — INFO1 was received;
- *   - `phase2TimedOut` is empty. Every name in it is a §11.2.2 bound that expired
- *     and a recovery action that ran. On this transport there is no propagation
- *     delay and nothing for a bound to absorb, so a recovery here is a defect
- *     however well it recovered — which is why a run that fires one and still
- *     connects prints its list and fails.
- *
- * RUNS=<n> (default 12), SECS=<n> (per-call deadline, default 20), AT_ONCE=<n> (3). It does not
- * prove a recovery WORKS; that wants a fault injected on purpose and is not here.
- *
- * PROTO=V90 runs the same assertions over §9.2/V.90, which is the same procedure
- * with the two modems renamed and runs on the same machine — so the same harness is
- * the right one, and a bound that fires there means what it means here. The V.34
- * instance it inspects is the one V90.js owns.
+ * RUNS=<n> (12), SECS=<n> (per-call deadline, 20), AT_ONCE=<n> (3). PROTO=V90
+ * runs §9.2/V.90, the same procedure, on the V.34 instance V90.js owns.
  */
 const path = require('path');
 

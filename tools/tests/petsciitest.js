@@ -1,44 +1,12 @@
 #!/usr/bin/env node
-// PETSCII tables and the BESCII face — the assertions that can be made before
-// anything is wired up.
+// PETSCII tables, the BESCII face and the PETSCII dialect.
 //
-// ttftest.js owns the outline-font invariants for every entry in the registry.
-// This is its counterpart for a font and a charset that are NOT in the registry
-// yet: fonts/petscii.js and tools/datasource/Bescii_PETSCII.ttf exist, nothing
-// imports them, and PETSCII.md is the plan for the part that does. Everything
-// here holds regardless of how that lands, so it is worth having now — a table
-// with a wrong codepoint does not crash, it draws the wrong box-drawing
-// character on a board nobody here can dial.
-//
-//   1. EVERY POSITION RESOLVES. All 192 printable positions of both sets must
-//      name a codepoint the shipped file actually has a glyph for. This is the
-//      same assertion ttftest section 1 makes about CP437, and the same reason:
-//      a missing glyph is a .notdef box in the middle of somebody's art.
-//
-//   2. THE STRUCTURAL RULES HOLD. The shifted set must differ from the unshifted
-//      one only where PETSCII says it does — the three letter runs and the
-//      positions BESCII v1.2 defines a separate glyph for. A generator bug that
-//      shifted a run by one would otherwise be invisible.
-//
-//   3. THE CONTROL RANGES ARE BLANK. 0x00-0x1F and 0x80-0x9F are PETSCII control
-//      codes in both sets. If one of them ever resolves to a character, some
-//      board's colour change is about to be drawn as a glyph.
-//
-//   4. THE CELL-ASPECT INVARIANT, for the entry PETSCII.md proposes. cellW *
-//      (ascent + descent) == cellH * advance, read out of the FILE rather than
-//      restated, so a re-minted asset that lost the aspect correction fails here
-//      rather than presenting stretched.
-//
-//   5. lsb == xMin FOR EVERY GLYPH. FONTS.md 7.1. besciisubset.py scales X
-//      uniformly precisely so this cannot break, which is the kind of claim that
-//      should be checked rather than believed.
-//
-// Reading the .ttf needs no font library, for the reason ttftest gives: this
-// parses the tables it needs directly and so cannot be fooled by a stale cache
-// in some toolchain.
-//
-//  15. PETSCII 80 — the C128 80-column entry, its file, the CGA palette, the
-//      parser's colour mode, and a real board's capture against its screenshot.
+// A wrong codepoint draws the wrong glyph without crashing, so: every printable
+// position of both sets resolves to a glyph in the shipped file; the shifted set
+// differs from the unshifted only where PETSCII says; the control ranges are
+// blank; the cell-aspect invariant holds, read from the file; and lsb == xMin
+// for every glyph. Then the dialect against real captures (sections 11 and 15),
+// the send direction, and PETSCII 80. The .ttf is parsed directly, as ttftest does.
 //
 // No DOM, no sockets, instant. `node tools/tests/petsciitest.js`
 
@@ -167,14 +135,9 @@ console.log('PETSCII tables + BESCII face');
   for (let i = 0xC1; i <= 0xDA; i++) if (LC[i] !== i - 0x80) bad.push('0x' + i.toString(16));
   eq(bad, [], '2. shifted letter positions are the case swap');
 
-  // THE ALIASING RULE, in full and in both sets. sta.c64.org's PETSCII table:
-  // "Codes $60-$7F and $E0-$FE are not used. Although you can print them, these
-  // are, actually, copies of codes $C0-$DF and $A0-$BE." $FF copies $DE.
-  //
-  // So 0xC0-0xDF and 0xA0-0xBF are the CANONICAL positions and the other two
-  // runs are echoes of them. Worth asserting rather than assuming: the table is
-  // generated from a font's cmap, and a font that gave one of the copies its
-  // own glyph would put a character on screen that no C64 can produce.
+  // The aliasing rule (sta.c64.org): "$60-$7F and $E0-$FE ... are, actually,
+  // copies of codes $C0-$DF and $A0-$BE"; $FF copies $DE. The table comes from a
+  // cmap, so a copy with its own glyph would fail here.
   const echoes = [];
   for (let i = 0x60; i <= 0x7F; i++) {
     if (UC[i] !== UC[i + 0x60] || LC[i] !== LC[i + 0x60]) echoes.push(`0x${i.toString(16)}`);
@@ -234,12 +197,8 @@ console.log('PETSCII tables + BESCII face');
 
 
 
-// ── 6-11: the WIRED surface ─────────────────────────────────────────────────
-//
-// Sections 1-5 above hold whether or not any of this is plumbed in, which is
-// why they were written first and why they stand alone. Everything below needs
-// the registry, the charset descriptors, the dialect and a Terminal, all of
-// which are ES modules — hence the async import, the same shape ttftest uses.
+// ── 6-11: the WIRED surface: registry, charsets, dialect and a Terminal (ES
+// modules, hence the async import). Sections 1-5 stand without it.
 (async () => {
   const CS = await import('../../public/fonts/charsets.js');
   const IDX = await import('../../public/fonts/index.js');
@@ -296,15 +255,9 @@ console.log('PETSCII tables + BESCII face');
   eq(PETSCII_UC.blank === PETSCII_LC.blank, true,
      '7. ...but share one blank policy: the control ranges are control in both');
 
-  // ── 8. The echo fold ─────────────────────────────────────────────────────
-  //
-  // 0x60-0x7F and 0xE0-0xFE are COPIES of 0xC0-0xDF and 0xA0-0xBE, and 0xFF
-  // copies 0xDE. The capture has eleven bytes in the first echo range, so this
-  // is traffic rather than theory.
-  //
-  // The assertion that matters is not the arithmetic — it is that the fold
-  // lands on a byte naming the SAME CHARACTER, in BOTH sets. A fold that were
-  // off by one would still look like a fold.
+  // ── 8. The echo fold ───────────────────────────────────────────────────────
+  // The fold must land on a byte naming the same character in both sets (the
+  // capture uses the echo range eleven times).
   {
     const badU = [], badL = [];
     for (let b = 0; b < 256; b++) {
@@ -333,12 +286,8 @@ console.log('PETSCII tables + BESCII face');
   eq(new Set(C64_PALETTE).size, 16, '9. ...all distinct');
   eq(C64_PALETTE.filter((c) => /^#[0-9A-F]{6}$/.test(c)).length, 16,
      '9. ...each a six-digit hex colour');
-  // The twelve MEASURED off a SyncTERM screenshot of the target board, at the
-  // attribute indices CTerm's own colour map puts them at. Pinned literally
-  // because they are evidence rather than a choice: a palette edit that moved
-  // one of these is a departure from what the board was authored against. The
-  // other four (yellow, orange, brown, light red) do not appear on that screen
-  // and are Colodore's own, so they are deliberately NOT asserted here.
+  // Twelve colours measured off a SyncTERM screenshot of the board, pinned as
+  // evidence. The other four are Colodore's and not asserted.
   eq([C64_PALETTE[0], C64_PALETTE[1], C64_PALETTE[2], C64_PALETTE[3],
       C64_PALETTE[4], C64_PALETTE[5], C64_PALETTE[6], C64_PALETTE[11],
       C64_PALETTE[12], C64_PALETTE[13], C64_PALETTE[14], C64_PALETTE[15]],
@@ -369,17 +318,10 @@ console.log('PETSCII tables + BESCII face');
      '10. ...and the two maps are not copies of each other');
   eq(C64_START_ATTR, 15, '10. a Commodore mode starts on light grey, set explicitly');
 
-  // ── 11. The dialect, against a real board ────────────────────────────────
-  //
-  // tools/datasource/wordbbs-petscii.bin is a SyncTERM Alt-C capture of a full
-  // session on WORD BBS (wordbbs.hopto.org:64128) — connect to logoff, 4350
-  // bytes, and NOT ONE ESC byte in it. It is the PETSCII counterpart of
-  // bell103-capture.wav and it is here for the same reason: it is the only
-  // thing that can fail on a wrong control code. A loopback cannot — feed this
-  // parser its own output and any self-consistent dialect passes.
-  //
-  // What is asserted is the SCREEN, against the printed screenshot the capture
-  // was taken beside. Deliberately not a round trip.
+  // ── 11. The dialect, against a real board ──────────────────────────────────
+  // tools/datasource/wordbbs-petscii.bin: a SyncTERM capture of a whole WORD BBS
+  // session, 4350 bytes, no ESC. Asserted against the screenshot taken beside
+  // it, never a round trip.
   const CAP = path.join(ROOT, 'tools', 'datasource', 'wordbbs-petscii.bin');
   if (!fs.existsSync(CAP)) {
     console.log('  SKIP 11: no capture at tools/datasource/wordbbs-petscii.bin');
@@ -412,11 +354,8 @@ console.log('PETSCII tables + BESCII face');
     const screen = [];
     for (let r = 0; r < 25; r++) screen.push(line(r));
 
-    // The three lines the screenshot shows, at the rows it shows them. Note the
-    // MIXED CASE: the board sends 0x0E before them, so these bytes decode
-    // through the SHIFTED table. Read through the unshifted one the same bytes
-    // are `gET READY, ENTERING word bbs!` — which is what makes this a real
-    // check of the page flag rather than of the tables alone.
+    // MIXED CASE: 0x0E precedes these, so they decode through the SHIFTED table
+    // (unshifted gives `gET READY, ENTERING word bbs!`).
     eq(screen.includes('Get ready, entering WORD BBS!'), true,
        '11. the pre-login screen decodes to the printed screenshot');
     eq(screen.includes('Press any key to continue...'), true,
@@ -465,13 +404,8 @@ console.log('PETSCII tables + BESCII face');
        '11. ...and the capture proves they arrive in practice');
   }
 
-  // ── 12. The send direction ───────────────────────────────────────────────
-  //
-  // CTerm's petscii_keys table, and the rule around it: a key NOT in the table
-  // is sent raw and unchanged (raw_lo 0, raw_hi 256), with no case swapping.
-  // This is the half that was missing when the font first went in, and the
-  // symptom was Backspace PRINTING a character — see the note on Backspace in
-  // petsciiterm.js.
+  // ── 12. The send direction ─────────────────────────────────────────────────
+  // CTerm's petscii_keys; anything else raw, no case swap.
   {
     const K = PT.petsciiNamedSeq;
     const b = (name) => { const s = K(name); return s == null ? s : s.charCodeAt(0); };
@@ -533,13 +467,7 @@ console.log('PETSCII tables + BESCII face');
     ok(names.size >= 20, `12. ...and that is ${names.size} names, read out of main.js`);
   }
 
-  // ── 13. The letter map on send ───────────────────────────────────────────
-  //
-  // PETSCII does not put its letters where ASCII does. In the shifted set —
-  // the one a board selects with 0x0E and the one nearly all of them run in —
-  // 0x41-0x5A is LOWERCASE and 0xC1-0xDA is UPPERCASE. A C64 keyboard sends
-  // 0x41 unshifted and 0xC1 shifted; a PC keyboard hands us ASCII. Sent raw,
-  // every letter arrives one case out.
+  // ── 13. The letter map on send: a-z to 0x41-0x5A, A-Z to 0xC1-0xDA ─────────
   {
     const enc = PT.petsciiEncodeByte;
     const chr = (c) => enc(c.charCodeAt(0));
@@ -581,13 +509,8 @@ console.log('PETSCII tables + BESCII face');
        '13. petsciiEncode over a string: letters mapped, the rest verbatim');
   }
 
-  // ── 14. ...and it is WIRED, which is a different claim ───────────────────
-  //
-  // Section 13 proves the map in isolation. The bug it fixes was in neither the
-  // map nor the keyboard but in the byte path between them, and it hit the
-  // physical keyboard, the on-screen keyboard and the paste box alike — because
-  // all three arrive at modemWrite(). That is what is driven here, extracted by
-  // name from main.js so a rename throws rather than testing a stale copy.
+  // ── 14. ...and wired: modemWrite(), extracted from main.js by name, is where
+  // all three input paths meet ─────────────────────────────────────────────
   {
     const src = fs.readFileSync(path.join(ROOT, 'public', 'main.js'), 'utf8');
     const at = src.indexOf('function modemWrite(');
@@ -656,13 +579,9 @@ console.log('PETSCII tables + BESCII face');
        '14. the !carrier branch runs BEFORE the encoder — the AT line is ours');
   }
 
-  // ── 15. PETSCII 80: SyncTERM's C128_80X25 ──────────────────────────────
-  //
-  // The same face on the C128's 80-column pixel, the CGA palette and the c80
-  // colour map. The fixture is a SyncTERM Alt-C capture of Wrong Number IV
-  // (Image BBS 3.0) in C128 80x25, taken beside a screenshot; what is asserted
-  // is that screenshot — its text, its row positions and the colours measured
-  // off it — never a round trip.
+  // ── 15. PETSCII 80: SyncTERM's C128_80X25 ──────────────────────────────────
+  // A capture of Wrong Number IV (Image BBS 3.0) beside a screenshot; its text,
+  // rows and measured colours are asserted.
   {
     const f80 = FONTS.find((f) => f.id === 'petscii80');
     ok(!!f80, '15. the registry carries petscii80');

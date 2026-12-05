@@ -23,9 +23,6 @@
  *
  * This is the authentic IBM VGA BIOS ROM font used by DOS, meticulously
  * modified. Provenance: PROVENANCE.md.
- *
- * (Was public/font.js; split out when a second font was added. The sheet
- * builder now lives in fonts/index.js.)
  */
 
 export const CELL_W = 8;

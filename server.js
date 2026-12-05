@@ -1,29 +1,16 @@
 'use strict';
-// SynthLink server.
-//
-// Per browser connection it runs an *answer*-role software modem (synthmodem's
-// native V.21 DSP). The browser runs the *originate* side. The two negotiate a
-// real modem handshake by exchanging PCM audio over the WebSocket; once the
-// carrier is up, the demodulated byte stream is proxied to an arbitrary telnet
-// BBS. Nothing but audio crosses the socket during the call.
-//
-// Telnet is terminated HERE, not in the browser (see DEVLOG.md): IAC
-// negotiation never crosses the modem link, and the server answers TTYPE/NAWS
-// with the terminal's real fixed constants (80×25, ANSI) because the renderer
-// is fixed at that grid.
+// SynthLink server. Per browser connection it runs the answer-side software modem;
+// the browser runs the originate side, and the two train over PCM on the
+// WebSocket. Once the carrier is up the byte stream is proxied to a telnet BBS.
+// Telnet ends here, so IAC never crosses the modem link and TTYPE/NAWS are
+// answered with the terminal's fixed 80×25 ANSI.
 //
 //   browser (originate DSP) ⇄ [PCM audio over WS] ⇄ server (answer DSP + telnet) ⇄ telnet BBS
 //
-// Wire protocol:
-//   client → server : first a JSON text frame {type:'dial', host, port, link}
-//                      thereafter binary frames = Int16LE PCM @ 8 kHz (client TX audio)
-//   server → client : JSON text frames  {type:'status'|'connected'|'carrier'|'closed', ...}
-//                      binary frames = Int16LE PCM @ 8 kHz (server TX audio)
-//
-// With {link:'direct'} the modem is bypassed entirely: no DSP is constructed and
-// binary frames carry raw payload bytes in both directions instead of PCM. The
-// telnet filter, the pending queue and teardown are unchanged — only the
-// transport differs. See DEVLOG.md.
+// Wire: client → server a JSON {type:'dial', host, port, link}, then Int16LE PCM
+// at 8 kHz; server → client JSON {type:'status'|'connected'|'carrier'|'closed'}
+// and PCM. With {link:'direct'} there is no DSP and binary frames carry payload
+// bytes; telnet, queueing and teardown are the same.
 
 const http = require('http');
 const net  = require('net');
@@ -55,25 +42,12 @@ const { ModemDSP } = require('./vendor/src/dsp/ModemDSP');
 // Frame tags on a SIP board's byte link when the page asked for the call's audio.
 const FRAME_PAYLOAD = Buffer.from([0]), FRAME_FAR = Buffer.from([1]), FRAME_OURS = Buffer.from([2]);
 
-// ─── Configuration must be valid, or this does not start ────────────────────
-// Both files, every setting, uniformly: missing, unparseable, an unknown key, or
-// a value of the wrong shape stops the server here — before anything binds a
-// port, opens a socket, or writes a log line.
-//
-// This used to degrade to defaults and carry on, and the argument for that was
-// about cosmetic settings: a brand name with a stray comma should not take a
-// server down. What it actually did was broader and worse. A single misplaced
-// comma is a JSON parse error, and the answer to that was to discard the
-// operator's ENTIRE configuration — every security setting with it — and run on
-// defaults without stopping. `trustProxy: "no"` was kept as a truthy string, so
-// an operator turning off header trust turned off nothing. A key with a typo in
-// it was ignored in silence, which is the cheapest way there is to end up with
-// an unarmed control and a config file that reads as though it is armed.
-//
-// Every one of those leaves an operator believing in protection they do not
-// have, and that is worse than any refusal to start. There is deliberately no
-// cosmetic exemption: a carve-out for the harmless-looking settings is exactly
-// the cover a security setting slips through under.
+// ─── Configuration must be valid, or this does not start ─────────────────────
+// Missing, unparseable, an unknown key or a wrong shape stops the server before
+// it binds or logs. Falling back to defaults once threw away an operator's whole
+// config, security settings included, for one stray comma; a typo'd key was
+// ignored and `trustProxy: "no"` was truthy. No cosmetic exemption: that is the
+// cover a security setting slips through under.
 for (const [what, why] of [['site', site.fatal()], ['logging', logger.fatal()]]) {
   if (!why) continue;
   process.stderr.write(`[config] ${why}\n`);
@@ -128,18 +102,10 @@ const MIME = {
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
   '.mp4': 'video/mp4', '.webm': 'video/webm', '.woff2': 'font/woff2',
 };
-// Extensions answered with byte ranges, for the splash video: Safari will not
-// START a video the server cannot serve a range of — it asks for `bytes=0-1`
-// first and treats a 200 as "ranges unsupported", which on iOS means the element
-// never plays and nothing is logged anywhere.
-//
-// These carry NO Cache-Control. They used to go out `max-age=604800, immutable`,
-// and that produced a splash stuck on its still frame in any browser that had
-// been here before: a 206 cached under an immutable, validator-less entry can be
-// reused as the whole file, and two bytes of MP4 never play. It cannot be
-// revalidated or busted either, so the bad entry outlived the deploy. Caching
-// media is the deployment's business (the CDN in front of this) rather than
-// something to reproduce here badly.
+// Served with byte ranges for the splash video: Safari will not start a video
+// without them (a 200 to `bytes=0-1` means no ranges, and on iOS it never plays).
+// No Cache-Control: an immutable cached 206 was reused as the whole file and the
+// splash stuck on its still frame past the deploy. Media caching is the CDN's job.
 const MEDIA_EXT = new Set(['.mp4', '.webm']);
 // Access logging wrapper. res.end is patched once per request so the combined
 // line can carry the real byte count and final status, whichever branch below
@@ -171,15 +137,10 @@ const httpServer = http.createServer(withAccessLog((req, res) => {
   // A NUL truncates the path for some syscalls but not for the checks below it.
   if (rel.indexOf('\0') >= 0) { res.writeHead(400); return res.end('bad request'); }
   if (rel === '/') rel = '/index.html';
-  // BBS directory: curated tier + the cached Telnet BBS Guide list. Built in
-  // memory and only rebuilt when something actually changes, so a request never
-  // parses a 1000-entry list (and never triggers a network fetch — see
-  // lib/bbslist.js). Served gzipped with an ETag; the body is ~65 KB raw and
-  // ~17 KB compressed, and revalidates to a 304 for repeat visitors.
-  // Server load, for the page's own default. Tiny, uncached and deliberately
-  // impersonal: how many callers are on and whether a modem call dialled now
-  // would be simulated — nothing about who or where. The directory payload
-  // beside it is cached behind an ETag and must not carry a volatile field.
+  // /status.json: caller count and whether a dial now would be simulated, for
+  // the page's default. Uncached and impersonal; the ETag'd directory (rebuilt
+  // only on change, never fetching per request, ~17 KB gzipped) must not carry a
+  // volatile field.
   if (rel === '/status.json') {
     const body = Buffer.from(JSON.stringify({
       sessions: _sessions, simulate: simulateNow(1),
@@ -245,12 +206,8 @@ const httpServer = http.createServer(withAccessLog((req, res) => {
       return res.end(req.method === 'HEAD' ? undefined : body);
     });
   }
-  // Board font overrides. A handful of lines, so it is served whole rather than
-  // queried per dial: the page holds the map before it dials, which is what
-  // lets an override settle the font — and therefore the column count — BEFORE
-  // the window size rides out on the dial message. It also means a hand-typed
-  // address and a shared link get the same answer a directory entry does.
-  // Tiny, no-cache, no gzip: 304 on the ETag is the whole optimisation.
+  // Board font overrides, served whole so the page has them before it dials and
+  // the font (hence the column count) settles before the window size is sent.
   if (rel === '/altfonts.json') {
     const body = Buffer.from(JSON.stringify(altfonts.current()), 'utf8');
     const etag = '"' + require('crypto').createHash('sha1')
@@ -274,12 +231,8 @@ const httpServer = http.createServer(withAccessLog((req, res) => {
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404); return res.end('not found'); }
     const ext = path.extname(file);
-    // Branding is substituted on the way out, not baked into the files: every
-    // .html under public/ (the page itself and the two injected fragments)
-    // writes {{BRAND}} / {{TAGLINE}} / {{TITLE}} / {{FAVICON}} and gets the
-    // configured values here. Doing it server-side rather than in the browser
-    // is what keeps the tab title and the panels from ever painting the wrong
-    // name. → lib/site.js, config/site.json.
+    // {{BRAND}} / {{TAGLINE}} / {{TITLE}} / {{FAVICON}} filled in here, server-side,
+    // so no panel or tab title ever paints the wrong name (lib/site.js).
     let body = data;
     if (ext === '.html') body = Buffer.from(site.apply(data.toString('utf8')), 'utf8');
     const type = MIME[ext] || 'application/octet-stream';
@@ -331,33 +284,17 @@ function int16ToFloat(buf) {
   return out;
 }
 
-// ─── WebSocket / per-call session ───────────────────────────────────────────
-// maxPayload matters more than it looks. A modem frame is a few hundred bytes;
-// `ws` defaults this to 100 MiB, and int16ToFloat() allocates a Float32Array of
-// TWICE the byte count, so one frame could ask for 200 MB of live heap. 64 KB is
-// four seconds of 8 kHz 16-bit audio in a single frame — generous for anything
-// real, and nowhere near a number that can be used to exhaust memory.
-//
-// Note what this does NOT bound: the frame RATE. receiveAudio() is sample-driven
-// with no limiter, so a client can still spend CPU on demodulation as fast as
-// its socket carries frames. maxSessions below is what bounds that, this being
-// a single-threaded process.
+// ─── WebSocket / per-call session ──────────────────────────────────────────
+// ws defaults maxPayload to 100 MiB and int16ToFloat() allocates twice the bytes;
+// 64 KB is 4 s of audio in one frame. It does not bound frame rate:
+// maxSessions bounds the CPU a client can spend on demodulation.
 const WS_MAX_PAYLOAD = 64 * 1024;
 
-// How much received audio to hold before handing it to the answer-side
-// demodulator, in 20 ms frames. The browser's own constant is RX_JITTER_BLOCKS
-// in public/main.js; the two are independent on purpose, because the two
-// directions do not have to be impaired the same way and a caller behind a
-// proxy hop is not the same path as the hop back. rxjitter.js has the why.
-//
-// 0 disables it and restores the unbuffered path exactly. Costs one timer per
-// LIVE CALL, alongside the transmit timer maxSessions is already sized against
-// — worth knowing before raising maxSessions a long way.
-//
-// Deliberately NOT a config/site.json key yet: configload.js is strict, so a
-// new setting has to default correctly for every deployment that has not edited
-// its file, and this wants measurements from a real path before it is offered
-// to operators as a knob. Promoting it later is a small change.
+// Received audio held before the answer demodulator, in 20 ms frames, independent
+// of the browser's RX_JITTER_BLOCKS since the two directions differ (rxjitter.js).
+// 0 is the unbuffered path. One timer per live call. Not a site.json key until a
+// real path has measured it: configload is strict and a key must default right
+// everywhere.
 const RX_JITTER_BLOCKS = 0;
 
 const wss = new WebSocketServer({ server: httpServer, maxPayload: WS_MAX_PAYLOAD });
@@ -365,18 +302,11 @@ const wss = new WebSocketServer({ server: httpServer, maxPayload: WS_MAX_PAYLOAD
 let _sessionSeq = 0;
 let _sessions = 0;                      // live WebSocket sessions, for maxSessions
 
-// ─── Live session registry ──────────────────────────────────────────────────
-// id -> a record describing one open WebSocket, for the sysop page and nothing
-// else. `_sessions` above is the LIMIT's counter and stays exactly as it was: it
-// is incremented and decremented on paths that must not be able to go wrong, and
-// making a dialling limit depend on the size of a map that exists to draw a table
-// would be trading a correct control for a display convenience.
-//
-// Every field here is a reference to, or a copy of, something the session was
-// already keeping. Nothing is computed for this map and nothing reads back out
-// of it — a record is created on connection, mutated where the session already
-// records the same fact for its log lines, and deleted in uncount(), which is
-// the one path guaranteed to run exactly once per socket.
+// ─── Live session registry ─────────────────────────────────────────────────
+// For the sysop page only. The limit counts `_sessions`, not this map: a control
+// must not depend on a display structure. Records only reference or copy what
+// the session already keeps, and are deleted in uncount(), which runs once per
+// socket.
 const _live = new Map();
 const _startedAt = Date.now();
 
@@ -397,22 +327,12 @@ function noteEnded(live, reason, endedAt) {
   if (_recent.length > RECENT_MAX) _recent.length = RECENT_MAX;
 }
 
-// ─── Per-board concurrency ──────────────────────────────────────────────────
-// How many connections this server currently holds to each destination, keyed on
-// the RESOLVED address and port. This is the limit that protects the boards
-// rather than this server, and it is the only limit here a real visitor can
-// meet: a popular board during a door-game tournament is exactly the case, which
-// is why exceeding it SPEAKS (a reorder tone) instead of hanging silently, and
-// why the number is generous.
-//
-// Keyed on the resolved address on purpose. A hostname key counts one board
-// twice when it answers to two names, and a wildcard DNS record would multiply
-// the allowance without limit.
-//
-// Rate is NOT limited here and does not need to be: a modem dial is paced by its
-// own handshake (the answer side's transmit is wall-clocked, so a scripted
-// client cannot fast-forward it), and telnet bypass has its own explicit
-// interval. This is concurrency only.
+// ─── Per-board concurrency ─────────────────────────────────────────────────
+// Connections per resolved address:port, protecting the boards. A real visitor
+// can meet it (a door-game tournament), so it is generous and answers with a
+// reorder tone. Resolved, not by name: one board with two names would count
+// twice and wildcard DNS would multiply it. Concurrency only: a modem dial paces
+// itself and bypass has its own interval.
 const _perBoard = new Map();            // 'ip:port' -> count
 
 function boardKey(ip, port) { return `${ip}:${port}`; }
@@ -449,20 +369,10 @@ function describeDest(host, port) {
   return { name: '', tier: 'manual' };
 }
 
-// ─── Name resolution, with a deadline ───────────────────────────────────────
-// dns.lookup() has no timeout of its own. It inherits the system resolver's, and
-// a name that does not exist can take a very long time to say so — `options
-// timeout:2 attempts:3` with a search domain or two is fifteen seconds, and an
-// unreachable resolver is longer. Two reasons that is not acceptable here:
-//
-//   - the caller is listening to a dial tone that has to end sometime. The
-//     browser holds one for six seconds; past that it is silence, which is the
-//     thing the tone was added to remove;
-//   - getaddrinfo runs on the libuv THREADPOOL, four threads by default and
-//     shared with every file write this process makes. Slow lookups are the
-//     cheapest way to stall a server that otherwise never blocks.
-//
-// The callback runs exactly once either way.
+// ─── Name resolution, with a deadline ──────────────────────────────────────
+// dns.lookup() has no timeout and a missing name can take 15 s or more: the
+// caller's dial tone ends at 6 s, and getaddrinfo holds one of libuv's four
+// threadpool threads, shared with file writes. The callback runs exactly once.
 function lookupWithDeadline(host, cb) {
   const ms = site.config().resolveTimeoutMs || 0;
   let done = false;
@@ -478,24 +388,11 @@ function lookupWithDeadline(host, cb) {
     finish(e);
   }, ms) : null;
   if (timer && timer.unref) timer.unref();
-  // The lookup itself is NOT cancellable — the threadpool slot is held until
-  // getaddrinfo returns whatever the resolver eventually says. This bounds what
-  // the CALLER waits for, not what the pool does; keeping the deadline well
-  // under the resolver's own is what keeps the two from diverging.
-  //
-  // IPv4 IS PREFERRED, and `all` is how that is asked for. A bare dns.lookup()
-  // returns whatever the resolver put first, and Node has passed that order
-  // through unchanged since v17 (`verbatim` defaults true), which on a
-  // dual-stacked board is usually the AAAA. Boards are old machines behind home
-  // connections and their v4 address is the one that answers; the v6 is often a
-  // record with nothing listening on it. So: the first A record, and the first
-  // address of any family only when there is no A at all.
-  //
-  // This is a constant with no config key, like netguard.js's address policy.
-  // It is also the ONE place either half of the server resolves a name — the
-  // dial and the `resolve` message the browser shows both come through here —
-  // so the address quoted to the caller and the address dialled agree, which
-  // two independent lookups need not have.
+  // The lookup cannot be cancelled; this bounds the caller's wait, not the pool.
+  // IPv4 first (all: true): Node passes the resolver's order through, often AAAA
+  // first, and a board's v4 is the address that answers. This is the one place
+  // either half resolves a name, so the address shown and the address dialled
+  // agree.
   dns.lookup(host, { all: true }, (err, addrs) => {
     if (err) return finish(err);
     const list = Array.isArray(addrs) ? addrs : [];
@@ -509,31 +406,13 @@ function lookupWithDeadline(host, cb) {
   });
 }
 
-// ─── Telnet-bypass abuse gates ──────────────────────────────────────────────
-// A modem call paces itself: V.8, a handshake and a 300–33600 bps link mean a
-// visitor cannot turn this server into a fast connection machine even if they
-// want to. Telnet bypass has none of that — the TCP connect happens the moment
-// the dial arrives — so it carries the two limits the modem path gets for free:
-//
-//   1. the destination must be a board the directory actually offers (either
-//      tier, after the blacklist), so bypass can never be pointed at an
-//      arbitrary host;
-//   2. one bypass dial SERVER-WIDE per `directMinIntervalSeconds`.
-//
-// The second is deliberately global rather than per client. Per-client is the
-// usual shape and it is the wrong one here: the limiter's whole job is to make
-// abuse unrewarding, and an abuser has more addresses than a real visitor has
-// patience — a per-IP bucket is exactly what a rotating source defeats and a
-// single user never notices. Global inverts that. This is a small service and
-// the modem path, which is what it is for, is not limited at all, so the worst
-// case is that telnet bypass queues up for a while under attack while every
-// modem speed keeps working.
-//
-// It DELAYS rather than refuses, and says nothing: dialling again too soon
-// simply takes longer to answer, the way a real line would, and gives an abuser
-// no signal to calibrate against. The reservation is taken when the dial
-// arrives rather than when it completes, so hanging up early buys back none of
-// the interval.
+// ─── Telnet-bypass abuse gates ─────────────────────────────────────────────
+// Bypass connects the moment a dial arrives, without a modem's pacing, so it
+// gets two limits: only boards the directory offers, and one bypass dial
+// server-wide per directMinIntervalSeconds. Global, not per client: an abuser has
+// more addresses than a visitor has patience, and the modem path stays
+// unlimited. It delays silently, giving nothing to calibrate against, and the
+// reservation is taken at dial, so hanging up buys nothing back.
 let _directNextAt = 0;                  // earliest permitted bypass dial, ms
 
 function directDialDelay() {
@@ -545,35 +424,21 @@ function directDialDelay() {
   return at - now;
 }
 
-// ── High-traffic mode: a simulated modem call ────────────────────────────────
-// The answer-side DSP and its 5 ms transmit timer are the per-call cost of a
-// modem call, and V.90 is the most expensive of them. Above the configured
-// number of live sessions a modem call is SIMULATED instead: no DSP here, no
-// audio on the socket, the browser plays the handshake and the carrier locally,
-// and payload rides binary frames paced at the protocol's own bit rate.
-//
-// A simulated caller is a MODEM caller, not a bypass caller, and the difference
-// is what it pays to dial: bypass connects the instant the dial lands, which is
-// why it is gated to listed boards and one dial server-wide per interval. This
-// caller sits through the dial tone, the digits, the ringing and a handshake —
-// so it is treated like the modem call it is imitating, and neither bypass gate
-// applies. The FLOORS below are what make that true on the server rather than
-// only in the browser: the steps are announced, each one has a minimum time
-// after the one before it, and the board is not dialled until the last arrives.
+// ── High-traffic mode: a simulated modem call ──────────────────────────────
+// Above the configured number of live sessions a modem call is simulated: no DSP
+// or audio here, the browser plays handshake and carrier, and payload is paced
+// at the protocol's rate. It is a modem caller, so the bypass gates do not apply;
+// what makes it pay like one is server-side: announced steps, each with a
+// minimum time, and the board dialled only after the last.
 const SIM_STEPS = ['offhook', 'dial', 'ring', 'handshake', 'carrier'];
 
-// The protocols a dial may name. A value not in here falls back to V.21, which
-// is what a missing `server.js` entry has always done — and is why CLAUDE.md
-// lists this as one of the five places a new protocol must be wired.
+// The protocols a dial may name; anything else falls back to V.21. A new protocol
+// must be added here.
 const PROTOS_OK = ['V21', 'V22', 'V23', 'V22bis', 'V29', 'V32', 'V32bis', 'V34', 'V90', 'Bell103'];
 
-// Minimum seconds from the previous step. Measured against what the client
-// actually plays (tools/connect-timing.js, and the dial sequence in main.js:
-// 1 s of dial tone, ~0.13 s per digit, 0.5 s pause, 1 s ringback, 0.4 s pause)
-// and set BELOW it, so an honest client never trips a floor and a client that
-// skips the audio still pays most of the time. The handshake floor is one flat
-// second — V.29's, the shortest handshake here — rather than a per-protocol
-// table: the point is that the call cannot be free, not that it be exact.
+// Minimum seconds from the previous step, just under what the client plays
+// (tools/connect-timing.js), so an honest client never trips one. The handshake
+// floor is V.29's one flat second: the call must not be free, not exact.
 const SIM_FLOOR_MS = { dial: 800, ring: 1200, handshake: 1200, carrier: 1000 };
 
 // Payload bit rate per protocol, downstream and upstream. What the pacer is set
@@ -595,18 +460,9 @@ function simBps(proto, v34Rate) {
 }
 
 /**
- * Does a modem call dialled RIGHT NOW get simulated?
- *
- * Read at off-hook and never again, so a call cannot change kind while it is
- * being set up. A caller already HAS a session by then — the socket is what
- * carries the off-hook — so `_sessions` includes them, which is what makes 1
- * mean "every call" and N mean "at N callers".
- *
- * `pending` is for asking the question on someone's behalf before they have
- * one. /status.json is the caller: a visitor who has not pressed Connect holds
- * no session, so the same test would answer "no" for a server configured to
- * simulate every call, and the menu would never take the hint. Counting the
- * asker is what makes the page's default agree with what their dial will do.
+ * Does a modem call dialled now get simulated? Read once at off-hook. The caller
+ * already holds a session then, so 1 means every call. `pending` counts an asker
+ * without one (/status.json), so the page's default matches their dial.
  */
 function simulateNow(pending = 0) {
   const at = site.config().simulateModemAtSessions || 0;
@@ -696,18 +552,10 @@ wss.on('connection', (ws, req) => {
   };
   _live.set(id, live);
 
-  // ── Idle disconnect ───────────────────────────────────────────────────────
-  // A modem link is a continuous signal: an abandoned tab keeps both this
-  // socket and a connection to someone else's BBS open for as long as the
-  // browser is left running. Boards have had idle timers since the eighties for
-  // exactly that reason, so this one is ours.
-  //
-  // "Idle" is measured on PAYLOAD, in either direction — a keystroke from the
-  // user or a byte from the board — and deliberately NOT on the audio, which
-  // never stops: a modem carrier is sent continuously whether or not anyone is
-  // typing, so an audio-based timer would never fire. It is armed at link-up
-  // rather than at connect, so the handshake (nine seconds at 300 bps) can
-  // never be mistaken for silence.
+  // ── Idle disconnect ────────────────────────────────────────────────────
+  // An abandoned tab holds this socket and someone's BBS connection open. Idle is
+  // payload in either direction, not audio (the carrier never stops), armed at
+  // link-up so the handshake never counts.
   const IDLE_MS = Math.max(0, (site.config().idleDisconnectMinutes || 0) * 60000);
   let idleTimer = null;
   function idlePoke() {
@@ -723,16 +571,11 @@ wss.on('connection', (ws, req) => {
     if (idleTimer.unref) idleTimer.unref();
   }
 
-  // ── Abandoned calls ───────────────────────────────────────────────────────
-  // Two states the idle timer above cannot see, because it is armed at link-up:
-  // a socket that connects and never dials, and a dial whose carrier never comes
-  // up. The second is the expensive one — it owns a live ModemDSP and its 5 ms
-  // transmit timer for as long as the socket is held open.
-  //
-  // Neither costs a visitor anything. public/main.js opens a NEW WebSocket for
-  // every Connect (and dial() below accepts one dial per socket, ever), so a
-  // session in either state is one nobody is on: closing it can only ever
-  // reclaim a modem, never interrupt a call.
+  // ── Abandoned calls ──────────────────────────────────────────────────────
+  // Two states the idle timer cannot see: a socket that never dials, and a dial
+  // whose carrier never comes (holding a ModemDSP and its 5 ms timer). The page
+  // opens a new socket per Connect and a socket dials once, so closing either
+  // only ever reclaims a modem.
   const NO_DIAL_MS  = Math.max(0, (site.config().noDialTimeoutSeconds || 0) * 1000);
   const CARRIER_MS  = Math.max(0, (site.config().carrierTimeoutSeconds || 0) * 1000);
   let noDialTimer = null, carrierTimer = null;
@@ -762,22 +605,11 @@ wss.on('connection', (ws, req) => {
 
   function sendJSON(o) { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(o)); }
 
-  // ── The one answer to "the call did not go through" ───────────────────────
-  // Refused, timed out, unresolvable, an unlisted board, the per-board cap —
-  // every one of them produces the SAME message, and the client answers it with
-  // a reorder tone and BUSY.
-  //
-  // That uniformity is the point, twice over. For the visitor it is one honest
-  // signal instead of four different failure strings. For everyone else it
-  // closes an oracle: this used to ship `e.message` to the client, so a caller
-  // could tell ECONNREFUSED from ETIMEDOUT from "not listed" — which is exactly
-  // the distinction a port scanner needs, and it was being handed over for free.
-  // The real code still goes to the logs, where the operator wants it.
-  //
-  // (Timing still distinguishes a refusal from a black hole. Closing that needs
-  // a uniform delay on every failure, which would make the honest case worse for
-  // no gain worth having now that the interesting destinations are refused
-  // outright.)
+  // ── The one answer to "the call did not go through" ──────────────────────
+  // Refused, timed out, unresolvable, unlisted, over the per-board cap: one
+  // message, answered with reorder and BUSY. Sending e.message told a port scanner
+  // ECONNREFUSED from ETIMEDOUT; the real code goes to the logs. Timing still
+  // tells refusal from a black hole; a uniform delay is not worth its cost.
   function noConnect(reason) {
     sendJSON({ type: 'busy', reason });
     teardown(reason);
@@ -812,43 +644,21 @@ wss.on('connection', (ws, req) => {
   }
 
   // ── The transport, as a swappable sink ────────────────────────────────────
-  // Everything BBS→client goes through toClient(), and everything client→BBS
-  // arrives via toBBS(). The client-facing side is either the modem (payload is
-  // modulated to PCM) or, in direct mode, a raw binary WebSocket frame — the
-  // socket handlers below don't know the difference. See DEVLOG.md.
+  // BBS→client through toClient(), client→BBS through toBBS(); the client side is
+  // the modem or, in direct mode, raw binary frames, invisibly to the handlers.
   const PENDING_CAP = 256 * 1024;   // sanity bound on the pre-link queue
 
-  // ── Bypass rate pacing ────────────────────────────────────────────────────
-  // A modem call is paced by its carrier and cannot be made to go faster.
-  // Bypass has no carrier, so the two TCP connections would run at whatever
-  // speed they manage — which an ANSI "movie" or a file send will happily take
-  // all of. Both directions are capped at `directMaxBitsPerSecond`.
-  //
-  // Nothing is dropped and nothing is said. Each pacer queues what it cannot
-  // send yet, and when its queue gets deep it PAUSES the source rather than
-  // growing: the board's socket for the downstream, the WebSocket for the
-  // upstream. That turns a cap into real backpressure on the sender, which is
-  // what keeps a fast peer from turning this server's memory into its buffer.
-  //
-  // The upstream is capped too even though no human types at 128 kbps: a paste,
-  // an X/ZMODEM upload and a client written to flood all arrive the same way,
-  // and there is no reason for the two directions to have different rules.
-  // ── Modem flow control ────────────────────────────────────────────────────
-  // The modem path is NOT rate-limited and should not be: a carrier paces
-  // itself. What it lacks is backpressure. The DSP's transmit queue is the only
-  // record of the difference between what the board sends and what 300 bps can
-  // carry, and a board outruns Bell 103 by a factor of 100000 — so that queue
-  // grew until V8 refused to grow the array and took the whole process down
-  // with every call on it. See DEVLOG.md.
-  //
-  // The fix is the same shape as the pacer's, minus the token bucket: pause the
-  // board's socket when the modem is far enough behind, resume when it has
-  // caught up. Nothing is dropped, nothing is said, and no rate is configured —
-  // the queue depth is measured rather than predicted, so this stays correct
-  // for a protocol whose framing nobody here has done the arithmetic for.
-  //
-  // A board therefore blocks on its own writes while a slow caller reads, which
-  // is what a real line does to it.
+  // ── Bypass rate pacing ───────────────────────────────────────────────────
+  // Bypass has no carrier, so both directions are capped at
+  // directMaxBitsPerSecond (uploads and floods arrive like pastes). Nothing is
+  // dropped: a deep queue pauses its source, the board's socket or the WebSocket,
+  // which is real backpressure rather than this server's memory as a buffer.
+  // ── Modem flow control ───────────────────────────────────────────────────
+  // A carrier paces itself but has no backpressure: a board outruns Bell 103 by
+  // 100 000×, and the DSP's transmit queue once grew until V8 refused the array
+  // and took the process down. So the board's socket pauses when the modem falls
+  // far enough behind, measured from the queue rather than predicted, and blocks
+  // on its writes as on a real line.
   const MODEM_QUEUE_SECONDS = 10;
   let modemHigh = 0, modemLow = 0, modemFull = false;
 
@@ -936,10 +746,8 @@ wss.on('connection', (ws, req) => {
   filter.onData = (bytes) => toClient(bytes);
   filter.onSend = (bytes) => toBBS(Buffer.from(bytes));   // never via the modem
 
-  // Shared by both transports: the moment the client can actually be spoken to.
-  // Both modes now reach it from the socket's connect callback — the modem only
-  // dials the BBS once its carrier is up, so the board's clock starts when the
-  // user can type. See openSocket() and DEVLOG.md.
+  // The moment the client can be spoken to, from the socket's connect callback
+  // in both modes (the modem dials only at carrier).
   function linkUp(what) {
     if (connected) return;
     connected = true;
@@ -951,21 +759,11 @@ wss.on('connection', (ws, req) => {
     if (carrierTimer) { clearTimeout(carrierTimer); carrierTimer = null; }
     if (noDialTimer) { clearTimeout(noDialTimer); noDialTimer = null; }
     idlePoke();          // arm the idle timer only now — see IDLE_MS above
-    // Counted here, on a link that actually came up, rather than at dial: a
-    // dead board a hundred people tried shouldn't look popular. The failures
-    // are in telnetFailLog instead.
-    //
-    // The per-board key is only minted for a board the DIRECTORY offers. It used
-    // to be minted for every destination, which made cache/bbsStats.json an
-    // ever-growing record of every address anyone ever reached — manual dials
-    // and ATDT are real features, so that grew in normal use, not just under
-    // abuse — and that map is rewritten whole every few seconds AND served to
-    // every visitor inside /bbs.json. The counts are only ever displayed for
-    // directory entries, so nothing is lost by not keeping the rest.
-    //
-    // `total` still counts EVERY connect: it is what the ready line means by
-    // "dials total from all users", and that should not quietly become "dials to
-    // boards we happen to list".
+    // Counted on a link that came up, so a dead board does not look popular
+    // (failures go to telnetFailLog). Per-board only for directory boards:
+    // otherwise bbsStats.json, rewritten every few seconds and served in
+    // /bbs.json, recorded every address anyone dialled. `total` counts every
+    // connect.
     bbsstats.record(dest.host, dest.port, { perBoard: isListed(dest.host, dest.port) });
     logger.connect(peer, id, dest.host, dest.port, what);
     log(`link up: ${what}`);
@@ -977,13 +775,9 @@ wss.on('connection', (ws, req) => {
   }
 
   /**
-   * One announced step of a simulated call's dial sequence.
-   *
-   * Steps must arrive in order and no faster than SIM_FLOOR_MS allows. Early is
-   * HELD, not refused: `simGateAt` only ever moves forward, so the time a step
-   * was announced early is paid before the next one counts, and the board is
-   * dialled at the gate rather than on arrival. Out of order, unknown, or from a
-   * call that is not simulated: ignored.
+   * A simulated call's announced step, in order and no faster than SIM_FLOOR_MS.
+   * Early is held, not refused (simGateAt only moves forward); the board is
+   * dialled at the gate. Out of order, unknown or not simulated: ignored.
    */
   function simStep(name) {
     if (!simulated || torndown) return;
@@ -1038,12 +832,8 @@ wss.on('connection', (ws, req) => {
       live.host = host; live.port = port;
     }
 
-    // The host is a string off the wire and nothing has looked at it yet. It is
-    // about to reach dns.lookup(), net.createConnection() and — the reason the
-    // length bound matters as much as the character set — several log lines,
-    // where a newline in it would forge whole records in the operator's only
-    // account of what happened. Checked before it is assigned to `dest`, so
-    // nothing downstream can see an unvalidated one.
+    // Validated before it reaches dest, DNS, connect and the logs, where a
+    // newline would forge records.
     if (!sipDest && !netguard.isValidHost(host)) {
       logger.warn('dial', `id=${id} ${peer} rejected a malformed host (${String(host).length} chars)`);
       return noConnect('bad-host');
@@ -1143,13 +933,9 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
-    // ── High-traffic mode: the modem is simulated ───────────────────────────
-    // Everything a bypass call does with the transport, and everything a modem
-    // call does with the gates. No DSP is built, so none of the per-call cost
-    // this mode exists to remove is paid; the browser owns the handshake, the
-    // audio and the scope. The pacer stands in for the carrier, which is what
-    // keeps a 300 bps call carrying 300 bps rather than everything the socket
-    // will take.
+    // ── High-traffic mode: the modem is simulated ────────────────────────────
+    // Bypass's transport with a modem call's gates; no DSP. The pacer stands in
+    // for the carrier, so 300 bps carries 300 bps.
     if (simulated) {
       const [downBps, upBps] = simBps(PROTOS_OK.includes(protocol) ? protocol : 'V21', v34Rate);
       const proto = PROTOS_OK.includes(protocol) ? protocol : 'V21';
@@ -1206,12 +992,8 @@ wss.on('connection', (ws, req) => {
 
     // Answer-side modem.
     dsp = new ModemDSP('answer');
-    // Built with the modem and torn down with it. It has to be at steady depth
-    // before Phase 2's reversal exchange, because §11.2.1.2.4's round trip
-    // delay is measured there once and every bound written as a constant plus
-    // that measurement is sized off it — a buffer still filling at that instant
-    // adds delay the bounds do not know about. Built at dial, it is steady long
-    // before. See rxjitter.js.
+    // Built at dial so it is at steady depth before Phase 2's reversals, where
+    // §11.2.1.2.4 measures the round trip once and its bounds are sized off it.
     rxBuf = RX_JITTER_BLOCKS > 0
       ? new RxJitter({ depthBlocks: RX_JITTER_BLOCKS,
                        deliver: (f32) => { if (dsp) dsp.receiveAudio(f32); } })
@@ -1246,35 +1028,8 @@ wss.on('connection', (ws, req) => {
 
   }
 
-  // Connect to the telnet BBS.
-  //
-  // **Called when the link is ready** — at carrier for the modem, at dial for
-  // direct mode — NOT at dial time in both cases. Dialling the board early means
-  // it is talking, and running any "press a key" window or menu timeout, through
-  // the whole 2–3 s handshake (far longer at 300 bps) with `pending` swallowing
-  // its banner; a board waiting on input can drop the node before the user can
-  // type at all.
-  //
-  // The cost of doing it this way: connection failures (refused, host down)
-  // surface AFTER the handshake rather than instantly. They are answered with a
-  // reorder tone — see noConnect() — which is what a switchboard that could not
-  // complete a call did, and is deliberately the SAME answer every other kind of
-  // failure gets.
-  //
-  // The address is resolved HERE, once, and the socket is opened to the resolved
-  // IP rather than to the name. That is not a tidy-up: isListed() and every other
-  // check operate on a hostname, while net.createConnection() would perform its
-  // OWN lookup, so the thing checked and the thing connected to were different
-  // data and a short TTL could make them disagree. The directory holds thousands
-  // of names whose DNS belongs to strangers — including lapsed domains anyone may
-  // register — so "this name is in the guide" cannot be allowed to mean "this
-  // address is safe to reach".
-  //
-  // `onConnect` is where the link comes up, and it must be the socket's connect
-  // callback rather than anything earlier: linkUp() negotiates, and negotiation
-  // replies need a socket to be written to.
-  // One FAIL line per call, to both the access log and telnetFailLog. Guarded
-  // because a refused connect can fire both the timeout and an error.
+  // One FAIL line per call, to the access log and telnetFailLog; guarded, as a
+  // refused connect can fire both timeout and error.
   function noteFail(host, port, code) {
     if (failLogged) return;
     failLogged = true;
@@ -1282,6 +1037,13 @@ wss.on('connection', (ws, req) => {
     logger.telnetFail(peer, id, host, port, code, describeDest(host, port));
   }
 
+  // Connect to the BBS when the link is ready (carrier, or dial for direct), not
+  // at dial: a board talking through the handshake runs its menu timeout while
+  // `pending` swallows its banner. Failures then surface after the handshake, as
+  // a reorder tone (noConnect). Resolved once, here, and connected to the IP:
+  // net.createConnection's own lookup could disagree with what was checked, and
+  // the directory's names include lapsed domains anyone can register. onConnect
+  // is the socket's connect callback, as linkUp's negotiation writes to it.
   function openSocket(host, port, onConnect) {
     if (sipDest) return openSip(host, port, onConnect);
     // One lookup, and everything downstream uses its answer.
@@ -1429,16 +1191,10 @@ wss.on('connection', (ws, req) => {
   ws.on('message', (data, isBinary) => {
     if (!isBinary) {
       let msg; try { msg = JSON.parse(data.toString()); } catch (_) { return; }
-      // Resolve the destination host → IP so the browser can "dial" the numeric
-      // address in DTMF before the carrier handshake. Cosmetic — openSocket()
-      // does its own authoritative lookup and connects to THAT answer, never to
-      // this one — but not therefore unchecked:
-      //
-      //   - the host is validated first, because unvalidated it reached
-      //     getaddrinfo on the libuv threadpool (four threads, shared with fs),
-      //     for any string, any number of times, before any dial;
-      //   - the ANSWER is put through the same address policy as a dial, so this
-      //     cannot be used to map the operator's internal DNS from outside.
+      // The host's IP, for the browser to dial in DTMF. Cosmetic (openSocket
+      // resolves for real) but validated first, as it reaches the threadpool, and
+      // its answer goes through the dial's address policy so internal DNS cannot
+      // be mapped from outside.
       if (msg.type === 'resolve') {
         if (!netguard.isValidHost(msg.host)) {
           return sendJSON({ type: 'resolveError', host: '', error: 'invalid host' });
@@ -1473,13 +1229,8 @@ wss.on('connection', (ws, req) => {
                                     msg.cols, msg.rows, msg.v8, msg.v42, msg.minBps, msg.audio, msg.comp);
       return;
     }
-    // Binary frames mean different things per transport: PCM audio for the
-    // modem's RX, or raw payload straight to the BBS in direct mode.
-    // Escaped HERE, on the way in, rather than at the pacer's write: what the
-    // cap is supposed to limit is what reaches the wire, and escaping is what
-    // decides how many bytes that is. The pacer is therefore handed bytes that
-    // are already escaped, which is why its write is toBBS and not
-    // toBBSPayload — see the Pacer construction above.
+    // PCM for the modem, or payload for the BBS in direct mode. Escaped here,
+    // before the pacer, since escaping decides how many bytes reach the wire.
     if (dataLink) {
       idlePoke();
       toBBSPayload(Buffer.from(data));

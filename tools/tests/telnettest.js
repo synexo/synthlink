@@ -2,8 +2,7 @@
 /**
  * tools/tests/telnettest.js — unit tests for lib/telnet.js
  *
- * In-process, no sockets, no WS listener (see CLAUDE.md: a persistent `ws`
- * server in the process tree hangs the sandbox). Runs in well under a second.
+ * In-process, no sockets, no WS listener. Runs in well under a second.
  *
  *   node tools/tests/telnettest.js
  */
@@ -260,11 +259,8 @@ section('escapeIAC');
 // telnet parser at the far end byte for byte. A BBS runs one of these, so this
 // stands in for it.
 //
-// The negative control is the point of the section. A round trip cannot show
-// that the escaping is NEEDED — only that our two halves agree — so the same
-// payload is also sent RAW, and that case is asserted to come out WRONG. A
-// check that cannot fail is not a check. → CLAUDE.md standing rule 5 and the
-// four times a round trip hid a wrong constant in this repo.
+// A round trip shows only that our two halves agree, not that escaping is
+// NEEDED, so the same payload is also sent RAW and must come out WRONG.
 {
   // Deliberately full of the bytes a transfer carries: IAC itself, and the
   // command bytes that follow one, so a parser reading them as commands

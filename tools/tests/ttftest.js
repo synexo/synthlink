@@ -1,31 +1,10 @@
 #!/usr/bin/env node
-// Outline (TTF) font path — FONTS.md's parallel assertions.
-//
-// fonttest.js owns the bitmap invariants and skips `kind: 'ttf'` entries,
-// because an outline font has no glyph bytes to assert against. This is its
-// counterpart. It checks the things that can be wrong about an outline entry
-// without anything throwing:
-//
-//   1. THE CP437 TABLE. Every one of its 256 entries must resolve to a real
-//      glyph in the shipped file. A wrong entry does not crash — it draws the
-//      wrong character, and it will be a box-drawing character nobody inspects
-//      closely.
-//
-//   2. THE CELL-ASPECT INVARIANT, which arrived with the second outline font
-//      and is the one that silently ruins a new entry. For a TTF the registry's
-//      cellW/cellH are not pixels; they state the cell's ASPECT and the
-//      resolution deriveOutlineBitmap() rasterizes at. layout() sizes the atlas
-//      cell from cellH/cellW while outlineMetrics() typesets into a cell of
-//      (ascent + descent)/advance — so unless those two ratios are equal, every
-//      glyph overflows or underfills its cell by exactly the discrepancy. It is
-//      also what stops a variant being declared at another variant's grid,
-//      which would present it stretched. Asserted for every outline font.
-//
-// Reading the woff2 needs no font library: this parses the SFNT tables it needs
-// directly, which also means the harness cannot be fooled by a stale cache in
-// some toolchain. woff2's table data is brotli-compressed as a block, so the
-// .ttf in tools/datasource is the file parsed for metrics, and the .woff2 is
-// checked for identity against it by way of the registry.
+// Outline (TTF) font path: the assertions fonttest.js cannot make for an
+// entry with no glyph bytes. Chiefly (1) every charset entry resolves to a real
+// glyph in the shipped file, and (2) cellH/cellW equals (ascent +
+// descent)/advance, or every glyph over- or underfills its atlas cell. The SFNT
+// tables are parsed here directly from the .ttf in tools/datasource; the .woff2
+// is tied to it by its decompressed size.
 //
 // No DOM, no sockets, instant. `node tools/tests/ttftest.js`
 
@@ -70,14 +49,9 @@ function readMetrics(buf) {
 }
 
 /**
- * Decode every simple glyph's outline points: { x, y, onCurve }.
- *
- * Enough of the `glyf` format to rasterize and to read an xMin, and no more —
- * composites are reported as null rather than resolved, because neither font
- * here has any and a half-implemented composite would compare equal for the
- * wrong reason. Deliberately a second, independent implementation of nothing:
- * no other code in the repo reads glyf, so this has nothing to agree with by
- * accident.
+ * Every simple glyph's points { x, y, onCurve }; composites are null (neither
+ * font has any). Nothing else in the repo reads glyf, so nothing to agree with
+ * by accident.
  */
 function readOutlines(buf) {
   const t = sfnt(buf);
@@ -164,14 +138,7 @@ function cmapCoverage(buf) {
   return covered;
 }
 
-/**
- * codepoint -> glyph id, from the same two cmap formats cmapCoverage reads.
- *
- * cmapCoverage answers "is it there"; the shade check below needs "which glyph
- * is it", and resolving that by glyph NAME would go through `post`, which is
- * not guaranteed to carry names at all. Separate function rather than a flag on
- * cmapCoverage so that coverage keeps its one job.
- */
+/** codepoint -> glyph id, from cmapCoverage's two formats (names via `post` are not guaranteed). */
 function cmapLookup(buf) {
   const t = sfnt(buf);
   const base = t.cmap.off;
@@ -215,20 +182,9 @@ function cmapLookup(buf) {
 }
 
 /**
- * Rasterize a glyph onto its font's ROM PIXEL grid: `rows` x `cols` booleans.
- *
- * Even-odd crossing count at each pixel's CENTRE. That is enough because every
- * font on this path is a pixel trace — axis-aligned polygons on whole-pixel
- * boundaries — so a centre sample is exact rather than approximate, and it does
- * not care whether the tracer emitted one rectangle per pixel, per run, or one
- * L-shaped contour per region. (An earlier version of this assumed rectangles
- * and was wrong about the AST's ▓, which is merged into larger polygons.)
- *
- * Off-curve points would make it approximate, so they are refused instead.
- *
- * The grid is the font's own ROM cell — 9x14, 9x16, 8x19 — NOT the registry's
- * cellW/cellH, which for an outline entry state an aspect and a rasterization
- * resolution and are 27x64 on flexi135. See PIXEL_CELL.
+ * Rasterize a glyph onto its ROM pixel grid (`rows` x `cols`, not the registry's
+ * cellW/cellH; see PIXEL_CELL) by even-odd crossings at pixel centres: exact for
+ * a pixel trace however its polygons are merged. Off-curve points are refused.
  */
 function pixelGrid(points, advance, ascent, descent, cols, rows) {
   if (!points || !points.ends || !points.length) return null;
@@ -275,14 +231,9 @@ const SOURCE = {
   atascii40: 'Atari_ATASCII.ttf',
 };
 
-// Registry id -> the font's own ROM cell in PIXELS, [cols, rows].
-//
-// Not the same thing as the registry's cellW/cellH, and the difference is the
-// trap: for an outline entry those two state the cell ASPECT and the resolution
-// deriveOutlineBitmap() rasterizes at, which on flexi135 is 27x64 for a face
-// whose ROM cell is 9x16. §9 has to work on the ROM grid — "the ninth column"
-// is only a thing there — so the real cell is recorded here, and asserted below
-// against the file's own cell height.
+// Registry id -> the ROM cell in pixels, [cols, rows]: an outline entry's
+// cellW/cellH are an aspect and a raster resolution (27x64 on flexi135 for a
+// 9x16 face). Checked below against the file's cell height.
 const PIXEL_CELL = {
   flexi160:  [9, 16],
   flexi135:  [9, 16],
@@ -317,20 +268,13 @@ const PIXEL_CELL = {
   }
   pass++;
 
-  // ── 1b. The Latin-1 table, and the charset default ───────────────────────
-  //
-  // Same three properties as CP437's, re-derived here rather than trusted:
-  // Latin-1 IS the identity map, so the table can be checked against
-  // arithmetic instead of against a second transcription of itself.
+  // ── 1b. The Latin-1 table, and the charset default ─────────────────────────
+  // Latin-1 is the identity, so it is checked against arithmetic.
   eq(LATIN1_TO_UNICODE.length, 256, 'the Latin-1 table has 256 entries');
   eq(new Set(LATIN1_TO_UNICODE).size, 256, '...and is a bijection onto 256 DISTINCT codepoints');
   {
-    // The ONE position that is not the identity, and why it must not be. 0xAD
-    // is U+00AD SOFT HYPHEN, which a text shaper draws as nothing at all — the
-    // glyph exists in the file and fillText still produces an empty cell. It
-    // maps to U+2010 HYPHEN, and the shipped face carries a cmap entry for that
-    // codepoint pointing at the same glyph. Delete this and byte 0xAD goes
-    // blank on every Amiga board, looking like a missing glyph.
+    // 0xAD maps to U+2010: a SOFT HYPHEN draws nothing, and the face points
+    // U+2010 at the same glyph. Without it 0xAD goes blank on Amiga boards.
     const off = [];
     for (let i = 0; i < 256; i++) if (LATIN1_TO_UNICODE[i] !== i) off.push(i);
     eq(off, [0xAD], 'Latin-1 is the identity map at every position but 0xAD');
@@ -338,16 +282,8 @@ const PIXEL_CELL = {
        '0xAD maps to U+2010 HYPHEN — U+00AD is invisible to every shaper');
   }
 
-  // THE DEFAULT, which is the whole reason this feature cannot reach anything
-  // that shipped before it. A registry entry with no `charset` resolves to
-  // CP437 — whose members are the constants the code used when CP437 was the
-  // only encoding — so the rasterizer is handed byte-for-byte what it always
-  // was. If this ever fails, an existing font has silently changed encoding.
-  // Extended when PETSCII arrived, and NOT weakened: the property protected
-  // here is that a font declaring nothing still resolves to CP437, and that is
-  // asserted at full strength below. What is new is a font that declares a
-  // charset ARRAY rather than a single one, for which the defined answer is its
-  // FIRST page — the set a PETSCII call opens on.
+  // An entry naming no charset must resolve to CP437, or an existing font has
+  // changed encoding; one naming `charsets` resolves to its first page.
   for (const f of FONTS) {
     const named = f.charsets ? `${f.charsets[0].id} (page 0 of ${f.charsets.length})`
                 : f.charset ? f.charset.id : '(none)';
@@ -396,15 +332,8 @@ const PIXEL_CELL = {
     eq(f.cellW * (f.ascent + f.descent), f.cellH * f.advance,
        `${f.id}: cellH/cellW == (ascent+descent)/advance — atlas cell and typeset cell agree`);
 
-    // Coverage: nothing falls through to .notdef. Asserted against the font's
-    // OWN charset, which for every CP437 entry is the same 256 codepoints this
-    // always checked. The blanks are skipped because they are drawn by nobody:
-    // the atlas builder never calls fillText for them, so a missing glyph there
-    // is not a defect (CP437 skips NUL and NBSP, Latin-1 the C0/C1 ranges and
-    // DEL — and DEL is a real absence in Topaz, recorded in fonts/latin1.js).
-    // EVERY page, not just the first. A two-page font that covered its
-    // unshifted set and not its shifted one would draw .notdef boxes through
-    // half of somebody's art and pass a single-page check.
+    // No codepoint of ANY page falls to .notdef; the blanks are never drawn
+    // (DEL is a real absence in Topaz).
     const covered = cmapCoverage(buf);
     for (const cs of pagesOf(f)) {
       const missing = [];
@@ -416,11 +345,7 @@ const PIXEL_CELL = {
          `${f.id}: every drawn codepoint of ${cs.id} resolves to a real glyph`);
     }
 
-    // The woff2 must actually be the same font, not a stale build. woff2
-    // header: 0 signature, 4 flavor, 8 length, 12 numTables, 16 totalSfntSize.
-    // totalSfntSize is the size the font decompresses back to, so it is the
-    // field that ties the shipped woff2 to the ttf beside it — a stale woff2
-    // left behind after the source was replaced would disagree.
+    // The woff2's totalSfntSize (offset 16) must match the .ttf: a stale build disagrees.
     const w = fs.readFileSync(SHIP(f.file));
     eq(w.readUInt32BE(16), buf.length,
        `${f.id}: woff2 totalSfntSize matches the source ttf — it was built from THIS file`);
@@ -435,45 +360,15 @@ const PIXEL_CELL = {
   eq(new Set(outlines.map((f) => f.file)).size, outlines.length,
      '...and points at a distinct file');
 
-  // ── 9. THE SHADES TILE. 0xB0-0xB2, on every NINE-wide outline ────────────
-  //
-  // These three are the only glyphs in CP437 whose job is to be invisible at
-  // the cell boundary: a run of them must read as one texture. In a nine-dot
-  // font they did not, and it was in the DATA, not the renderer — IBM's 9-dot
-  // text mode duplicates column 8 into the ninth dot only for 0xC0-0xDF, so a
-  // faithful nine-wide font draws the shades with a blank ninth column and a
-  // run of them comes out gutterred. tools/shadefix.py re-pitches them; this is
-  // what says it worked, and what stops a future font asset re-introducing it.
-  //
-  // WHY IT IS HERE AND NOT IN boxjointest. That harness fails on a background
-  // run crossing a cell boundary, which is exactly wrong for a dithered field —
-  // background crossing the boundary is what a checkerboard DOES. Its shade
-  // section was therefore marked "by eye only", and the eye that looked was
-  // looking at the eight-wide AST, which never had the defect. A structural
-  // check on the glyph is the right instrument: the gutter is a COLUMN WITH NO
-  // INK IN IT, and that is a property of one glyph, statable exactly.
-  //
-  // TWO MEASURES, because one does not fit both cell widths.
-  //
-  // (a) NO BLANK RUN IS CREATED BY THE JOIN. Take the fully-blank columns of
-  //     the cell; the longest RUN of them must not get longer when the cell is
-  //     laid beside a copy of itself. This is the one that is true of every
-  //     shade in every font: the eight-wide AST's ░ legitimately has six blank
-  //     columns in runs of three, and still tiles, because its period-4 lattice
-  //     divides eight. It is also what catches the nine-wide ░, whose blank
-  //     column 0 and blank column 8 become a two-wide black gutter at the join.
-  //
-  // (b) ON A NINE-WIDE CELL, NO BLANK COLUMN AT ALL. Stronger, and it applies
-  //     only there — but it is derived, not arbitrary. The periods a shade
-  //     lattice can use are 2 and 4; neither divides 9, so on a nine-wide cell
-  //     an empty column cannot be part of a tiling lattice. It is a dislocation
-  //     by construction, and one column of solid black against a 50% field is
-  //     the most visible form the defect takes. (b) is what the old ▒ and ▓
-  //     fail — their single blank ninth column passes (a), because its
-  //     neighbour across the join carries ink.
-  //
-  // The eight-wide AST is a CONTROL here rather than an exemption: it runs (a)
-  // and passes, which is what says (a) is measuring tiling and not just width.
+  // ── 9. The shades 0xB0-0xB2 tile on every nine-wide outline ────────────────
+  // 9-dot text mode duplicates column 8 only for 0xC0-0xDF, so a faithful
+  // nine-wide face leaves the shades a blank ninth column (tools/shadefix.py
+  // re-pitches them). A structural check on the glyph, since background across
+  // a boundary is what a dither does:
+  //   (a) the longest run of blank columns must not grow when the cell is laid
+  //       beside itself (true of every shade; the 8-wide AST's ░ is the control);
+  //   (b) on a nine-wide cell, no blank column at all: shade periods 2 and 4
+  //       do not divide 9.
   {
     const SHADES = { 0xB0: '░ light', 0xB1: '▒ medium', 0xB2: '▓ dark' };
     const longestRun = (flags, wrap) => {
@@ -493,13 +388,7 @@ const PIXEL_CELL = {
     for (const f of outlines.filter((f) => charsetOf(f) === CP437)) {
       ok(!!PIXEL_CELL[f.id], `${f.id}: has a ROM pixel cell recorded in PIXEL_CELL`);
       const [cols, rows] = PIXEL_CELL[f.id];
-      // The recorded cell must agree with the file, or §9 measures a grid the
-      // font does not have and every assertion below is vacuous. Only the ROWS
-      // are asserted to divide exactly: flexi160's columns are 88.89 units
-      // wide, because fontaspect.py narrowed a 900-unit advance by 8/9 and 800
-      // is not nine whole anything. The rasterizer samples centres and does not
-      // care; a whole-number check here would only be asserting that no font
-      // was ever aspect-scaled.
+      // Only the rows must divide exactly: flexi160's columns are 88.89 units.
       eq((f.ascent + f.descent) % rows, 0,
          `${f.id}: the ROM cell's ${rows} rows divide the file's cell height exactly`);
 
@@ -544,24 +433,9 @@ const PIXEL_CELL = {
     }
   }
 
-  // ── 10. hmtx lsb agrees with glyf xMin, on every glyph ───────────────────
-  //
-  // These two say the same thing twice, and nothing forces them to agree. A
-  // rasterizer is entitled to position a glyph by the lsb phantom point, so
-  // when they disagree the outline is drawn shifted by the difference — with
-  // no error, no missing glyph, and nothing obviously wrong on screen.
-  //
-  // THIS IS NOT HYPOTHETICAL. It is the bug that survived the first pass of the
-  // shade re-pitch: ░ is the one shade whose original outline starts a column
-  // in from the cell edge, so it is the one that ships with a non-zero lsb, and
-  // re-drawing it to reach the edge without updating hmtx moved every ░ one
-  // design column right and pushed its last column out of the cell. ▒ and ▓
-  // start at 0 either way and looked perfect throughout. What it presented as
-  // was a black gutter down one side of ░ and nothing else — "just one glyph".
-  //
-  // Asserted over the WHOLE font rather than the three shades, because the
-  // property is not about shades: any future glyph edit can do this, and the
-  // check costs nothing.
+  // ── 10. hmtx lsb agrees with glyf xMin, on every glyph ─────────────────────
+  // A rasterizer may place a glyph by its lsb, so a mismatch shifts it silently
+  // (the ░ re-pitch did exactly that). Asserted for every glyph.
   {
     for (const f of outlines) {
       const { buf, m } = parsed[f.id];

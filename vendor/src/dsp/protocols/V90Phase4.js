@@ -1,73 +1,21 @@
 'use strict';
 
 /**
- * V90Phase4 — the CP and MP parameter-exchange sequences of ITU-T V.90 (09/98),
- * built to the Recommendation's own bit layouts (Table 14/V.90 for CP, Table
- * 16/V.90 for MP) rather than to an invented framing.
+ * V.90 (09/98) CP and MP, at Table 14's and Table 16's literal bit positions. CP
+ * (analogue → digital) configures the downstream: rate, Sr, lookahead, shaper
+ * coefficients, codec, the constellations and each interval's choice. MP (digital
+ * → analogue) gives the upstream rate and the analogue transmitter's coding.
  *
- * CP travels analogue→digital and is what actually configures the downstream:
- * the selected rate, the shaping redundancy Sr, the lookahead depth lₐ, the
- * spectral shaper coefficients, the µ-law/A-law codec selection, the
- * constellations themselves and which constellation each of the six data frame
- * intervals uses. MP travels digital→analogue and reports the upstream rate the
- * digital modem will accept plus the analogue transmitter's coding parameters.
+ * Both: 17 ones of frame sync, then 17-bit groups (start bit 0 + 16), a CRC group
+ * and fill. CP: 19 CPt/CP, 20:24 drn, 30 silence request, 31:32 Sr, 33 ack, 35
+ * law, 36:48 upstream mask, 49:50 lₐ, 52:67 TRN1d RMS ratio, 69:101 a₁ a₂ b₁ b₂
+ * (Q1.6), 103:127 six constellation indices, 128 codec output differs, then one
+ * eight-group Uchord mask per constellation. MP type 0: 18 type, 24:27 drn
+ * (×2400), 29:30 trellis, 31 Θ, 32 shaping, 33 ack, 36:49 mask, 69:84 CRC.
  *
- * ── Sequence structure ──────────────────────────────────────────────────────
- * Both sequences are a run of 17 ones (frame sync) followed by 17-bit groups,
- * each group being a start bit 0 plus 16 payload bits, and ending with a CRC
- * group and fill. Every field below is placed at the literal bit position the
- * table gives, so the layout can be audited against the printed Recommendation
- * line by line.
- *
- *   CP (Table 14):
- *     0:16    frame sync, 17 ones          17      start bit 0
- *     18      reserved (0)                 19      0 = CPt, 1 = CP
- *     20:24   drn, rate = (drn+20)·8000/6  25:29   reserved (0)
- *     30      silent-period request        31:32   Sr, shaping redundancy
- *     33      acknowledge (MP seen)        34      start bit 0
- *     35      codec: 0 = µ-law, 1 = A-law  36:48   upstream rate capability mask
- *     49:50   lₐ lookahead frames          51      start bit 0
- *     52:67   TRN1d RMS ratio, uQ3.13      68      start bit 0
- *     69:76   a₁, signed Q1.6              77:84   a₂, signed Q1.6
- *     85      start bit 0                  86:93   b₁, signed Q1.6
- *     94:101  b₂, signed Q1.6              102     start bit 0
- *     103:127 six 4-bit constellation indices (one per data frame interval,
- *             with a start bit 0 at 119 splitting intervals 3 and 4)
- *     128     transmitter constellations differ from codec output
- *     129:135 reserved (0)
- *     136…271 constellation 0: eight 17-bit groups, each a start bit 0 plus a
- *             16-bit Uchord mask (chord 1 = Ucodes 0..15, … chord 8 = 112..127)
- *     …       one per index the six intervals use (max index + 1, indices 0..5),
- *             then, when bit 128 is set, as many codec-output constellations again
- *     then    start bit 0, 16-bit CRC, fill 000
- *
- *   MP (Table 16), Type 0 (no precoder coefficients):
- *     0:16    frame sync, 17 ones          17      start bit 0
- *     18      MP type (0 = no precoder)    19:23   reserved (0)
- *     24:27   drn, upstream rate = drn·2400 (drn 2..14 ⇒ 4800..33600)
- *     28      reserved (0)                 29:30   trellis select (0 = 16 state)
- *     31      nonlinear encoder Θ select   32      shaping select
- *     33      acknowledge (CP seen)        34      start bit 0
- *     35      reserved (0)                 36:49   upstream rate capability mask
- *     50      reserved (0)                 51      start bit 0
- *     52:67   reserved (0)                 68      start bit 0
- *     69:84   CRC                          85…     fill to a multiple of 6
- *
- * ── The two honest gaps ─────────────────────────────────────────────────────
- *   1. **Transport.** Real CP/MP are modulated by the Phase 4 signalling of the
- *      startup sequence. Here the finished bit sequence is packed into bytes and
- *      carried over the already-established link (CP over the upstream V.34, MP
- *      in the downstream data stream). The CONTENT is bit-exact to the tables;
- *      the way it crosses the wire is not. This matters for real-modem interop
- *      and is recorded in PROTOCOLS.md.
- * ── and one that is now closed ──────────────────────────────────────────────
- *   The CRC. §10.1.2.3.2/V.34 is transcribed — generator x¹⁶ + x¹² + x⁵ + 1,
- *   register preset to all ones, covering every information bit *except* the
- *   frame sync bits, the start bits and the fill bits, remainder emitted as-is,
- *   bit 0 first and bit 0 the LSB — and its Figure 14, which was thought not to
- *   transcribe, has since been read off the page image: the register shifts DOWN
- *   in stage number with the information bit entering at stage 0, so the taps are
- *   stages 15, 10 and 3. See BitFrame.js's crc16 and v34-phase2-check.
+ * CRC (§10.1.2.3.2/V.34): x¹⁶ + x¹² + x⁵ + 1, preset all ones, over everything but
+ * sync, start and fill bits, bit 0 first as the LSB; Figure 14's register shifts
+ * down with the input at stage 0, taps 15, 10 and 3 (BitFrame.js's crc16).
  */
 
 const CP_SYNC_BITS = 17;
@@ -115,14 +63,10 @@ function cpStartBitsOf(nConstellations) {
 }
 
 /**
- * How many constellations the CP at `at` carries, from its own fixed fields: the
- * transmitter's, one per index bits 103:127 name (the highest plus one — "only
- * the number of different constellations need to be sent"), and when bit 128 says
- * the codec's output differs, the codec's as many again. Each index is "an integer
- * between 0 and 5", so a CP carries 1 to 6, or 2 to 12 with the codec's; an index
- * past 5 is not a CP. As BinModem's Cp::from_bits (v90/sequences.rs, rev 623f935).
- * A Conexant sends four and four (intervals indexing 0..3, bit 128 set): 1 244
- * bits. Null while the fixed fields have not all arrived; 0 for no CP.
+ * How many constellations the CP at `at` carries: the highest index in 103:127
+ * plus one, doubled when bit 128 is set; indices are 0..5, so 1-6 or 2-12, and a
+ * larger one is not a CP (as BinModem's Cp::from_bits). A Conexant sends four and
+ * four, 1 244 bits. Null until the fixed fields have arrived; 0 for no CP.
  */
 const CP_MAX_INDEX = 5;
 const CP_MAX = 2 * (CP_MAX_INDEX + 1);
@@ -230,13 +174,9 @@ const MP_START_BITS = [17, 34, 51, 68];
 const MP_CRC_START = 68;
 const MP_LAST_BIT = 85;                             // last defined bit before fill
 /**
- * Table 16's fill: "0s to extend the MP sequence length to the next multiple of 6
- * SYMBOLS". §8.6.3 transmits MP "using the constellation parameters used to send
- * TRN2d", so a symbol is not a bit: six symbols are one data frame and one data
- * frame carries D bits, D being the training constellation's. "The next multiple of
- * 6 symbols" is therefore the next whole data frame, and the fill depends on D — which
- * is why this takes it. The default of 6 is the degenerate one-bit-per-symbol
- * carriage and gives the 90 bits the table reads as when a symbol IS a bit.
+ * Table 16's fill "to the next multiple of 6 SYMBOLS": MP goes in TRN2d's
+ * constellation (§8.6.3), so six symbols are one data frame of D bits, and the
+ * fill depends on D. D = 6 gives the table's 90 bits, one bit a symbol.
  */
 function mpLength(D = 6) {
   return Math.ceil((MP_LAST_BIT + 1) / D) * D;
@@ -271,18 +211,9 @@ function parseMP(bits) {
 }
 
 
-// ── §8.5 and §8.6 — the Phase 4 SIGNALS, as distinct from the sequences ─────
-//
-// Everything above is bit content. This is the signalling §9.4 actually puts on
-// the wire around it, and until now none of it existed: CP and MP crossed as
-// DLE-framed byte payloads on the established link. Built here as standalone
-// blocks, round-trip verified by v90-phase4-check, and wired to nothing yet, so
-// that a data path which works is not disturbed by a signal that is not finished.
-//
-// The analogue modem's three (§8.5) are all V.34's, by reference: B1 is
-// §10.1.3.1/V.34, E is §10.1.3.2/V.34, and CP "is modulated according to
-// 10.1.3.9/V.34" — so they live in V34Phase4.js and are re-exported here under
-// V.90's names, the way V90Phase3 does for MD, PP, S, SCR and TRN.
+// ── §8.5 and §8.6 — the Phase 4 signals around the sequences ───────────────
+// The analogue modem's B1, E and CP modulation are V.34's (§10.1.3.1, .2, .9), so
+// they live in V34Phase4.js and are re-exported here under V.90's names.
 
 // §8.6.4 — "Signal R is transmitted by repeating the 6 symbol sequence containing
 // PCM codewords with the sign pattern + + + – – – where the left-most sign is
@@ -303,20 +234,10 @@ const RBAR_SYMBOLS = RBAR_REPS * R_PERIOD;
 const R_MIN_SYMBOLS = 192;            // §9.4.1.1
 
 /**
- * §8.6.4's R or R̄, as signed PCM codewords.
- *
- * `ucodes` is the codeword for each of the six data frame intervals, and it is the
- * only thing that separates the clause's three named variants: Rd takes "the
- * highest power PCM codeword from the data mode constellation of each data frame
- * interval as passed in CP", Rt the same from the training constellation passed in
- * CPt, and Ri "the single PCM codeword whose Ucode is U_INFO for all data frame
- * intervals". So this builder takes the six and the caller names the signal.
- *
- * NOTE, and it is the Recommendation's own: "Neither R nor R̄ are differentially
- * encoded. This imposes a requirement on the receiver to be able to detect these
- * sequences regardless of their polarity." A receiver that locked to the absolute
- * sign would find the R-to-R̄ transition §9.4.2.1 waits for at one polarity and
- * miss it at the other.
+ * §8.6.4's R or R̄ as signed PCM codewords, from one codeword per interval: Rd the
+ * highest-power of CP's data constellations, Rt of CPt's, Ri U_INFO in every
+ * interval. Neither is differentially encoded, so a receiver must find the R → R̄
+ * change (§9.4.2.1) at either polarity.
  */
 function buildR(ucodes, repetitions, bar = false) {
   if (ucodes.length !== R_PERIOD) throw new Error(`V.90 §8.6.4: R needs ${R_PERIOD} codewords`);
@@ -332,16 +253,10 @@ function buildRbar(ucodes) { return buildR(ucodes, RBAR_REPS, true); }
 /** The single-codeword variants: Ri and R̄i, "for all data frame intervals". */
 function iCodewords(uInfo) { return new Array(R_PERIOD).fill(uInfo); }
 
-// §8.6.5 — "TRN2d is generated by applying scrambled binary ones to the encoder of
-// 5.4 ... TRN2d shall be an integer multiple of 6 symbols long", and §9.4.1.2 asks
-// for "a minimum of 2040T". §8.6.1 — "B1d consists of 48 data frames of scrambled
-// ones". §8.6.2 — "Ed consists of 2 data frames of scrambled binary zeroes used to
-// signal the end of MP."
-//
-// All three are the data-mode encoder fed a constant bit, so what a builder can
-// state on its own is the bit and the length; the symbols belong to whichever
-// encoder is in force, which is the point of the clauses naming different
-// constellations for each (TRN2d and Ed use CPt's, B1d uses CP's data-mode set).
+// §8.6.5 TRN2d: scrambled ones through §5.4's encoder, a multiple of 6 symbols,
+// at least 2040T (§9.4.1.2); §8.6.1 B1d: 48 frames of scrambled ones; §8.6.2 Ed:
+// 2 frames of scrambled zeros. Each is a bit and a length; the symbols are the
+// encoder in force (CPt's for TRN2d and Ed, CP's for B1d).
 const TRN2D_MIN_SYMBOLS = 2040;
 const ED_FRAMES = 2, B1D_FRAMES = 48;
 const SYMS_PER_FRAME = 6;

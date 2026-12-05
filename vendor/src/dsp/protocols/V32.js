@@ -15,96 +15,32 @@
  */
 
 /**
- * V.32 — 9600 bps, per ITU-T Recommendation V.32, "minimal 9600" profile:
- * the mandatory non-redundant (uncoded) 16-QAM mode every V.32 modem had to
- * support for interworking, operated as a TRUE FULL-DUPLEX continuous-carrier
- * modem (unlike our V.29, which is half-duplex ping-pong).
+ * V.32, full duplex on one 1800 Hz carrier at 2400 baud: 9600 non-redundant
+ * 16-QAM (§2.4.1.1, the mandatory mode and default), 9600 trellis-coded
+ * (§2.4.1.2, after setTrellis(true) and only when the far end sets Table 6's
+ * B8; encoder, Figure 3 and Viterbi are V.32bis's) and 4800 (§2.4.2;
+ * setMaxRate(4800) forces it). The receiver codes at what the far end's E names.
  *
- * ── Why full-duplex works here without an echo canceller ─────────────────────
- * Real V.32 is genuinely full-duplex: both modems transmit simultaneously in
- * the SAME voiceband using a single shared 1800 Hz carrier per direction, which
- * on a 2-wire PSTN line demands near/far adaptive ECHO CANCELLATION (each modem
- * must subtract its own 1800 Hz carrier from what it hears). That echo canceller
- * is the single hardest part of a V.32 implementation.
+ * Q1Q2 are differentially encoded by Table 1/V.32 (not a mod-4 add: 00 is +90°,
+ * 01 is 0°), Q3Q4 pick the point by Table 3; the {±1,±3}² grid makes the map
+ * rotationally invariant. Scramblers (§7): call mode 1 + x⁻¹⁸ + x⁻²³, answer
+ * mode 1 + x⁻⁵ + x⁻²³, each end descrambling with the peer's. Async bytes ride
+ * the scrambled stream with start-stop framing (as AT\N0), so idle mark makes
+ * no bytes while the carrier stays up.
  *
- * Our transport is two independent WebSocket directions — a 4-wire equivalent.
- * Each direction carries exactly one carrier and nothing of our own transmit
- * leaks back into our receive, so the echo canceller is UNNECESSARY. This is the
- * same architectural payoff that let V.29 run clean; for V.32 it removes the
- * component that makes V.32 hard, so we get to keep genuine full-duplex.
+ * Start-up per §5.4: the half-duplex opening (AA/CC, AC/CA, reversals, NT/MT;
+ * V32Preface.js), then the conditioning signal (S 256T, S̄ 16T, TRN), the
+ * R1/R2/R3 exchange and E (V32Startup.js), each step gated on the signal it
+ * waits for. Timing, carrier phase and gain are acquired on S and tracked
+ * (second-order, for a far clock ±100 ppm off); a T/2 equaliser
+ * (SymbolEqualizer.js) trains in start-up and runs decision-directed in data;
+ * §5.5 retrains on unsatisfactory reception. The echo canceller
+ * (EchoCanceller.js) runs on every call: on a 4-wire transport it finds no
+ * echo, in 2-wire mode (TwoWire.js) it cancels the line's.
  *
- * ── Why continuous full-duplex does NOT flood with idle bytes here ───────────
- * A continuous QAM carrier with a free-running receiver and no framing turns an
- * idle (all-ones) carrier into a flood of 0xFF bytes — the exact failure that
- * pushed V.29 to a burst design. V.32 avoids it the honest way: it is a
- * SYNCHRONOUS SCRAMBLED modem. The transmitter always emits a scrambled bit
- * stream; when there is no data it scrambles continuous MARK (all ones). We
- * carry the byte stream on top of that with async start/stop (UART) framing
- * exactly as a modem in direct async mode (AT\N0) does, so descrambled idle mark
- * produces NO start bit and therefore NO bytes. The carrier stays up (true
- * full-duplex idle fill), but the line is silent at the byte layer.
- *
- * ── What is genuine V.32 here ───────────────────────────────────────────────
- *   - Single carrier 1800 Hz, 2400 baud, 16-state non-redundant QAM,
- *     4 data bits/symbol = 9600 bps (ITU-T V.32 §5, non-redundant coding); and
- *     the trellis 9600 and 4800 modes below.
- *   - The two most-significant bits Q1,Q2 of each 4-bit group are DIFFERENTIALLY
- *     encoded into Y1,Y2 (quadrant) by **Table 1/V.32**, whose title names this
- *     exact mode — "for 4800 bit/s and for nonredundant coding at 9600 bit/s" —
- *     so the rate signals and the data carry the same differential coding. Note it
- *     is NOT a modulo-4 addition of the dibit: its phase quadrant change column is
- *     +90°, 0°, +180°, +270° for 00, 01, 10, 11, which transposes the first two.
- *     Q3,Q4 select the point within the quadrant (absolute), by **Table 3/V.32**'s
- *     non-redundant column. The 16 points sit on the {±1,±3}² grid (Figure 1), so
- *     a whole-constellation rotation by any multiple of 90° cancels in the
- *     differential decoder (rotational invariance).
- *   - The real, role-asymmetric self-synchronising V.32 scramblers (§7):
- *       Call-mode (originate)  GPC = 1 + x^-18 + x^-23
- *       Answer-mode            GPA = 1 + x^-5  + x^-23
- *     Each end scrambles its transmit with its OWN generating polynomial and
- *     descrambles the peer's receive with the PEER's polynomial.
- *   - 2400 baud at 8 kHz => 3.333 samples/symbol, handled by continuous
- *     root-raised-cosine synthesis + fractional matched filtering (rolloff 0.25),
- *     the same fractional-SPS machinery proven in V.29.
- *   - The Recommendation's own start-up, §§5.2–5.4: the receiver conditioning
- *     signal's three segments (S for 256T, S̄ for 16T, TRN for 1280T) and the
- *     R1/R2/R3 rate-signal exchange with the sequence E that ends it, all at the
- *     A/B/C/D states of Figure 1/V.32 with the rate signals differentially encoded
- *     by Table 1/V.32. The signals live in V32Startup.js; §5.4's procedure — who
- *     transmits what, and which SIGNAL each end waits for before it does — is the
- *     connect script and the start-up receiver below.
- *
- * ── What is deliberately "genuine minimal" (documented, not hidden) ─────────
- *   - Three modes. 9600 non-redundant, the one 1 e) makes mandatory and the
- *     default. 9600 trellis-coded (§2.4.1.2) after setTrellis(true), used only
- *     when the far end also sets Table 6's B8: its differential table, encoder,
- *     32-point Figure 3 and Viterbi decoder are V.32bis's 9600, from V32bis.js.
- *     And 4800 (§2.4.2) on Figure 1's four states; setMaxRate(4800) forces it.
- *     The receiver codes at what the far end's E names.
- *   - An adaptive equalizer (SymbolEqualizer.js, T/2, ±EQ_L symbols), and the
- *     receiver TRACKS. Symbol timing, carrier
- *     phase and gain are acquired on signal S, which is what §5.2.2 says that
- *     segment boundary is for, and then followed: Gardner timing and a
- *     decision-directed phase loop through start-up, a complex-gain LMS in data,
- *     each second-order so a far clock ±100 ppm off (§2's 0.01%) leaves no
- *     standing error (TRK_* below). Tested against BinModem at 0 and ±100 ppm
- *     through the bridge's resampler (tools/tests/bm-v32.js), not yet against
- *     hardware. The equaliser trains in start-up on ideal states (A turned by
- *     quarter turns) and runs decision-directed in data; bm-v32 holds a line with
- *     12 dB of tilt and 2 ms of edge delay, where without it the text was garbage.
- *   - §5.4's half-duplex opening IS implemented (V32Preface.js): AA/CC and AC/CA,
- *     the 600/1800/3000 Hz tone detections, both phase reversals answered 64 ± 2 T
- *     later, the amplitude drop, and the NT/MT counts, with the call modem's S for
- *     NT ahead of its conditioning signal. It was omitted as "echo-canceller only"
- *     until BinModem showed a real answer modem will not leave AC without it. The
- *     echo canceller (EchoCanceller.js) runs on every call, as a real modem's does:
- *     on this 4-wire transport it finds no echo and is undone; in 2-wire mode
- *     (TwoWire.js) it cancels the echo that line returns.
- *
- * Interface (matches the other protocol classes so HandshakeEngine can drive it):
- * constructor(role); generateAudio(n)->Float32Array; receiveAudio(f32);
- * write(buf); emits 'data' (Buffer) and 'ready' ({bps, remoteDetected});
- * getters bps and carrierDetected.
+ * Interface as the other protocol classes: constructor(role), generateAudio(n),
+ * receiveAudio(f32), write(buf), 'data' and 'ready' {bps, remoteDetected},
+ * bps and carrierDetected.
  */
 
 const { TONE_AMP, LINE_RMS, rmsAt } = require('../LineLevel');
@@ -129,19 +65,10 @@ const SR = 8000, BAUD = 2400, FC = 1800, SPS = SR / BAUD; // 3.333…
 const HUNT_TRIES = 2;
 const ROLLOFF = 0.25, SPAN = 10;
 
-// ── V.32 non-redundant 16-QAM constellation (Figure 1/Table 3) ───────────────
-// Points on the {±1,±3}² grid. Y1Y2 (quadrant, differentially encoded) chooses
-// the quadrant by rotating the quadrant-I base point by Y*90° CCW; Q3Q4 (point
-// within quadrant, absolute) chooses the base point. Table 3's labels are
-// rotationally consistent — rotating a quadrant-I point by 90° lands on the same
-// Q3Q4 in the next quadrant — which is what makes one base row plus a rotation
-// the whole of the map, rather than the 16-entry lookup V.32bis needs.
-//
-// These are Table 3/V.32's four quadrant-I rows in the order the table prints
-// them, indexed (Q3<<1)|Q4:
-//   1100 -> ( 1, 1)   1101 -> ( 3, 1)   1110 -> ( 1, 3)   1111 -> ( 3, 3)
-// Entries 01 and 10 were the other way round until this was checked against the
-// table: an error that round-trips perfectly, because the receiver inverted it.
+// ── V.32 non-redundant 16-QAM constellation (Figure 1/Table 3) ─────────────
+// Table 3's quadrant-I rows indexed (Q3<<1)|Q4; the labels are rotationally
+// consistent, so the quadrant (Y1Y2, as CCW quarter-turns) rotates the base point.
+// 01 and 10 were once swapped in BOTH directions, which round-trips perfectly.
 const BASE = [ { i: 1, q: 1 }, { i: 3, q: 1 }, { i: 1, q: 3 }, { i: 3, q: 3 } ];
 // rotate (i,q) CCW by y quarter-turns: (i,q)->(-q,i)
 function rotCCW(i, q, y) {
@@ -172,16 +99,9 @@ function quadOf(i, q) {
 function level(v) { return v >= 2 ? 3 : v >= 0 ? 1 : v >= -2 ? -1 : -3; }
 
 /**
- * Table 3/V.32's non-redundant map, both directions, in one place.
- *
- * They are a pair on purpose. Divergence B below lived in BOTH of them — the
- * transmitter's base index and the receiver's bit extraction — which is exactly
- * how a wrong constellation map round-trips for years without a test noticing.
- * One definition and its stated inverse is what makes that impossible to have in
- * only one direction. tools/tests/v32-map-check.js drives these, not a copy.
- *
- * `rot` is the quadrant as CCW quarter-turns from quadrant I, which is what the
- * differential coding accumulates.
+ * Table 3/V.32's non-redundant map and its inverse, one definition, so an error
+ * cannot sit in one direction only (one once sat in both). v32-map-check.js
+ * drives these. `rot` is the quadrant as CCW quarter-turns from quadrant I.
  */
 function dataPoint(rot, Q3, Q4) {
   const b = BASE[(Q3 << 1) | Q4];
@@ -234,18 +154,13 @@ const DROP_LEVEL = 0.002, DROP_MIN = 12, DROP_MAX = 320;
 // half of it, which is what the absolute 0.04 was at our own level.
 const ONSET_FRAC = 0.5;
 
-// ── §§5.2–5.4 start-up constants ────────────────────────────────────────────
-// §5.2.3: "The duration of segment 3 shall be at least 1280 and not exceed 8192
-// symbol intervals." The maximum, 3.4 s at 2400 baud. The minimum was used until
-// a real modem (a Conexant through an ATA) showed what it costs: the far end rates
-// the line from the TRN it receives, and after 1280 symbols that modem offered
-// only 4800 in V.32 and 4800/7200 in V.32bis, then trained to 14 400 without
-// fault when its own minimum rate was set to 14 400. slmodemd, which it calls at
-// 14 400 through the same ATA, sends about 8000 symbols, and the Conexant itself
-// sends 4506. DEVLOG, "slmodemd's V.32bis, tapped".
-// A §5.5 retrain keeps the minimum: the link is already up, so it is the gap in
-// service that matters there. Three 8192-symbol TRNs would also take a retrain
-// past RETRAIN_PATIENCE and GATE_TIMEOUT, which are sized for a short one.
+// ── §§5.2–5.4 start-up constants ───────────────────────────────────────────
+// §5.2.3: TRN "at least 1280 and not exceed 8192 symbol intervals"; the maximum.
+// The far end rates the line from the TRN it receives: after 1280, a Conexant
+// through an ATA offered only 4800 (V.32) and 4800/7200 (V.32bis), yet trained to
+// 14 400 cleanly when forced; slmodemd sends about 8000, the Conexant 4506. A
+// §5.5 retrain keeps the minimum: there the gap in service matters, and three long
+// TRNs would outlast RETRAIN_PATIENCE and GATE_TIMEOUT.
 const TRN_SYMBOLS = V32S.TRN_MAX_SYMBOLS;
 const TRN_RETRAIN_SYMBOLS = V32S.TRN_MIN_SYMBOLS;
 
@@ -268,14 +183,9 @@ const E_TO_DATA_SYMBOLS = 128;
 // reaches it with probability 2^-11 per position.
 const RUN_CONFIRM = 12;
 
-// A gate here waits on a SIGNAL, not on a sample count, which is what retires
-// ORIG_LEAD (a 0.60 s originate-side silence with no basis in the Recommendation).
-// This is the fallback if the expected signal never comes. NOTE the DIVERGENCE,
-// deliberate and stated rather than hidden: §5.4's recourse is to keep waiting and
-// eventually clear the connection, and there is no cleardown state machine here.
-// On expiry this modem proceeds anyway, because proceeding degrades to a call that
-// trains against a peer that is not following the procedure, where hanging does
-// not.
+// Gates wait on a SIGNAL; this is only the fallback if it never comes. §5.4 would
+// keep waiting and clear down; with no cleardown machine here this proceeds, which
+// at worst trains against a peer not following the procedure.
 const GATE_TIMEOUT = Math.round(6.0 * SR);
 
 // ── Audible startup (V.25 answer tone) ──────────────────────────────────────
@@ -325,17 +235,13 @@ const EQ_GEAR_FROM = 0.07;
 const EQ_GEAR_MAX = 4;
 const EQ_GEAR_TRN = 3;               // training's ceiling: its step is ten times data's          // train only where |error|² < this × |state|²
 
-// Tracking. The far modem's clock is its own: ±100 ppm moves the symbol instant
-// a third of a sample per thousand symbols and turns the carrier 0.18 Hz, which
-// is 40° across the conditioning signal alone. Timing is Gardner's detector on
-// the matched-filter output and the half-symbol point between — it needs no
-// decisions, so the same loop runs through start-up and data. Carrier phase is
-// decision-directed against S's four states in start-up, and the complex channel
-// gain is an LMS against the sliced point in data. All first-order: the error
-// they leave at 100 ppm is under 0.05 sample and 2°.
-// Timing is second-order too, for the same reason, and its proportional step is
-// small: Gardner's detector has pattern jitter on a dense constellation, and at
-// 0.04 it cost V.32bis 4 dB at 0 ppm. The integrator carries the drift instead.
+// Tracking: a far clock ±100 ppm off moves the symbol instant a third of a sample
+// per thousand symbols and turns the carrier 0.18 Hz (40° across the conditioning
+// signal). Timing is Gardner's detector, decision-free, so one loop runs through
+// start-up and data; carrier phase is decision-directed on S's states in
+// start-up, the complex gain an LMS on the sliced point in data. Timing is
+// second-order with a small proportional step: Gardner's pattern jitter on a dense
+// constellation cost V.32bis 4 dB at 0.04, so the integrator carries the drift.
 const TRK_TIMING = 0.005;        // samples per unit of normalised Gardner error
 const TRK_TFREQ = 2e-5;          // of the same, into the drift per symbol
 const TRK_PHASE = 0.03;          // of the start-up phase error, per symbol
@@ -558,21 +464,13 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * §5.4's two roles, as a script of bursts. Each step waits for its own gap and,
-   * where it carries `gate`, for a SIGNAL as well.
-   *
-   * §5.4.2's answer modem transmits the receiver conditioning signal and R1
-   * unprompted, ceases on detecting the call modem's S, and transmits a second
-   * conditioning signal and R3 on detecting R2. §5.4.1's call modem transmits
-   * NOTHING until it "detects an incoming S sequence ... and then seek[s] to detect
-   * at least two consecutive identical 16-bit rate sequences" — so its first
-   * transmission is gated on R1, which is what replaced ORIG_LEAD's fixed 0.60 s.
-   *
-   * Before any of that, the half-duplex opening: the answer modem's AC/CA and the
-   * call modem's AA/CC, with their phase reversals and the NT/MT counts. It is one
-   * 'preface' burst per role, driven symbol by symbol by V32Preface.js; it ends in
-   * a cease, and the call modem's NT becomes the S it sends ahead of its
-   * conditioning signal (§5.4.1: "an S sequence for a period NT").
+   * §5.4's two roles as a script of bursts; each step waits for its gap and,
+   * with `gate`, for a SIGNAL. The answer modem sends conditioning and R1
+   * unprompted, ceases on the call modem's S, and sends conditioning and R3 on R2.
+   * The call modem sends nothing until it has S and two identical rate sequences
+   * (§5.4.1), so its first transmission is gated on R1. Ahead of that, one
+   * 'preface' burst per role (V32Preface.js) ends in a cease; the call modem's NT
+   * becomes the S before its conditioning (§5.4.1).
    */
   _buildConnectScript(role) {
     if (role === 'answer') {
@@ -590,16 +488,10 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * §5.2's receiver conditioning signal, built in one go because all three segments
-   * are fixed-length: S for 256T, S̄ for 16T, then TRN.
-   *
-   * §5.2.3 initialises the scrambler to all zeros HERE and not before — S and S̄
-   * carry no scrambled bits — and nothing in §5.3 re-initialises it, so the same
-   * register runs on through the rate signals, through E and into the data mode
-   * that follows. §8/V.32bis is the clause that does re-initialise it, and it does
-   * so only for rate renegotiation; that it says so there is why the start-up must
-   * not. The last TRN symbol is kept because §5.3 initialises the rate signal's
-   * differential encoder from it.
+   * §5.2's conditioning signal, all fixed-length: S 256T, S̄ 16T, TRN. §5.2.3
+   * initialises the scrambler here, and nothing in §5.3 does again, so it runs on
+   * through the rate signals, E and data (only §8/V.32bis's renegotiation resets
+   * it). The last TRN symbol seeds the rate signal's differential encoder (§5.3).
    */
   _buildConditioning(rateWhich, preS = 0) {
     // The first conditioning signal is tagged for the echo canceller (EC_GUARD):
@@ -629,12 +521,9 @@ class V32 extends EventEmitter {
       push(V32S.ROT[lastRot]);
     }
 
-    // What follows cannot be built ahead: §5.4 repeats a rate signal UNTIL the peer
-    // answers, so the tail's length is a signal and _suNext() produces it one
-    // symbol at a time.
-    // How much of the queue is §5.2's conditioning signal. Instrumentation only:
-    // _su exists from here on, so without this describe() would report the rate
-    // signal while S, S̄ and TRN are still going out.
+    // The tail repeats a rate signal until the peer answers, so _suNext() makes it
+    // symbol by symbol. _suHeadRemaining lets describe() report S, S̄ and TRN until
+    // they have gone out.
     this._suHeadRemaining = this.txSyms.length;
     this._su = {
       enc: new V32S.DiffEncoder(lastRot),
@@ -646,7 +535,6 @@ class V32 extends EventEmitter {
     };
   }
 
-  /** The 16 bits of one rate sequence, scrambled then differentially encoded. */
   /**
    * The start-up segment on the wire now, named as §§5.2-5.3 name it. Read-only.
    * The conditioning signal (S, S̄, TRN) is built as one burst with no per-segment
@@ -670,6 +558,7 @@ class V32 extends EventEmitter {
     return null;
   }
 
+  /** The 16 bits of one rate sequence, scrambled then differentially encoded. */
   _suSequence(bits) {
     const out = [];
     for (let k = 0; k < bits.length; k += 2) {
@@ -731,14 +620,9 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * Table 6/V.32's 16 bits for one of the three rate signals.
-   *
-   * §5.4.1: "R2 shall exclude rates and operational modes not appearing in the
-   * previously received rate signal R1." §5.4.2: "The data rate ... selected by R3
-   * shall be within those indicated by R2." Both are honoured by intersecting with
-   * what the peer advertised; with one implemented rate the intersection is either
-   * that rate or empty, and an empty one is Table 6's call for a GSTN cleardown,
-   * which is recorded rather than sent as a lie.
+   * Table 6/V.32's 16 bits for one rate signal. R2 excludes what R1 lacked and R3
+   * stays within R2 (§5.4.1, §5.4.2): intersected with the peer's offer. An empty
+   * intersection is Table 6's GSTN cleardown, recorded rather than sent as a lie.
    */
   _rateWord(which) {
     let rates = this._rates;
@@ -839,12 +723,9 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * §5.4's handover out of E. Data mode continues the SAME carrier and the SAME
-   * scrambler; only the number of bits per symbol changes. The differential
-   * quadrant state carries over from E's final symbol, which is the same rule §5.3
-   * states for the rate signal's own encoder ("initialized using the final symbol
-   * of the transmitted TRN segment") applied at the next segment boundary — and it
-   * costs the receiver nothing, since differential decoding needs no initial state.
+   * §5.4's handover out of E: same carrier, same scrambler, more bits per symbol.
+   * The differential state carries over from E's last symbol, as §5.3 has the rate
+   * signal's encoder start from TRN's.
    */
   _enterTxData() {
     this.txPrevY = QUAD_OF_ROT[this._su.lastRot];
@@ -1143,11 +1024,9 @@ class V32 extends EventEmitter {
         this.rx.push(s); this.rxI.push(s * Math.cos(ph) * 2); this.rxQ.push(-s * Math.sin(ph) * 2);
       }
       if (this.rxOn && this.rxLow > RX_HANG) {
-        // Carrier gone. In this procedure that is §5.4.2's "cease transmitting"
-        // between R1 and the second conditioning signal; after data mode it is a
-        // hangup. R1 and R3 arrive in those two different transmissions, so the
-        // stage advances HERE — advancing on the first detection instead would take
-        // the second repetition of R1 for R3.
+        // Carrier gone: §5.4.2's cease between R1 and the second conditioning
+        // signal, or after data a hangup. The stage advances here, or R1's second
+        // repetition would be taken for R3.
         this._process();
         if (this.role === 'originate' && this._rxStage === 'r1' && this._sawR1) this._rxStage = 'r3';
         this.rxOn = false;
@@ -1163,24 +1042,12 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * §5.2's conditioning signal, received.
-   *
-   * S and S̄ have the SAME differential signature — both alternate by a quarter turn,
-   * since C and D are A and B reversed — so a differential detector cannot separate
-   * them and the reference has to be ABSOLUTE. Two reference points taken from S
-   * give all four states, because A, B, C, D are one rotation orbit: C and D are the
-   * negations of A and B.
-   *
-   * WHICH of the two the even-indexed samples landed on is the question §10.1.3.7
-   * answers for V.34 and that V.32 answers differently: Table 1 makes A → B a +90°
-   * step, so the SIGN of the step inside S names the parity. Getting it wrong is not
-   * a harmless 90° error — it reflects the labelling rather than rotating it, which
-   * negates every differential decode and would leave the rate signal never
-   * conforming.
-   *
-   * The scan is forward-only (`_sRef.idx` only advances) for the reason V90's
-   * `_huntSd` gives: rescanning the buffer on every chunk is quadratic, and with a
-   * one-second answer tone in front of it that is slow enough to look like a hang.
+   * §5.2's conditioning signal, received. S and S̄ have the same differential
+   * signature, so the reference must be absolute: two points from S give all four
+   * states (C, D are −A, −B). Table 1 makes A → B +90°, so the sign of S's step
+   * names which state the even samples hit; wrong, it reflects the labels and every
+   * differential decode is negated. The scan only moves forward: rescanning per
+   * chunk is quadratic, and behind a one-second answer tone looks like a hang.
    */
   _huntStartup() {
     const CONFIRM = 16;
@@ -1206,11 +1073,8 @@ class V32 extends EventEmitter {
         }
         if (onset < 0) { this._huntFrom = Math.max(this._huntFrom, this.rx.length - 8); return; }
         if (onset + (CONFIRM + 3) * SPS + edge >= this.rx.length) return;
-        // S is constant-modulus, so maximising summed symbol magnitude finds the
-        // ISI-free instant exactly as the old preamble search did.
-        // Coarse to fine, as V.34's hunt: an eighth of a symbol across ±2, then a
-        // sixty-fourth across the eighth either side of the best — the exhaustive
-        // sixty-fourth grid's answer at 50 positions rather than 257.
+        // S is constant-modulus: the peak summed magnitude is the ISI-free instant.
+        // Coarse to fine, as V.34's hunt: 1/8 symbol over ±2, then 1/64 over ±1/8.
         let bestScore = -1;
         best = onset;
         const score = (bo) => { let sc = 0; for (let k = 0; k < 12; k++) { const s = this._sym(bo + k * SPS); sc += Math.hypot(s[0], s[1]); } return sc; };
@@ -1312,14 +1176,10 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * Confirm this really is S before adopting a reference from it, by what a
-   * linear line leaves of it: S repeats every two symbols, and its two states
-   * are distinct. And what separates it from §5.4's AC, which also alternates:
-   * S's two states are a quarter turn apart, so their mean (the carrier's own
-   * line) stands beside their half-difference (the 600/3000 Hz lines). AC's are
-   * a half turn apart and have no mean. The constant-modulus test this replaced
-   * failed on a tilted line, which weights those lines unequally. The symbols,
-   * or null.
+   * Is this really S? It repeats every two symbols with two distinct states, a
+   * quarter turn apart, so their mean (the carrier line) stands beside their
+   * half-difference; §5.4's AC alternates a half turn and has no mean. A
+   * constant-modulus test failed on a tilted line. The symbols, or null.
    */
   _confirmS(best, count) {
     const sIQ = [];
@@ -1340,20 +1200,11 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * One classified start-up symbol: track the S / S̄ alternation §5.4 gates on, and
-   * demodulate the differentially encoded bit stream the rate signals ride.
-   *
-   * S alternates between rotations 0 and 1 and S̄ between 2 and 3; TRN is scrambled
-   * and reaches neither for long, which is why an alternation of a minimum LENGTH is
-   * what separates a signal from training that happens to land on two values.
-   *
-   * The descrambler is fed from the differential decode throughout, including
-   * across S, S̄ and TRN's first 256 symbols where those bits are not the
-   * transmitter's scrambler output at all. That is sound and not sloppy: the
-   * descrambler is MULTIPLICATIVE, so 23 correct received bits is all it needs, and
-   * the last of those wrong bits is a thousand symbols before the first rate
-   * sequence. §5.2.3's first 256 states carry only the first bit of each dibit, so
-   * there is no other reading available.
+   * One classified start-up symbol: track the S / S̄ alternation (a minimum run
+   * length tells it from scrambled TRN) and decode the differential bits the rate
+   * signals ride. The descrambler is fed throughout, even across S, S̄ and early
+   * TRN, whose bits are not scrambler output: it is multiplicative, and needs only
+   * 23 right bits, a thousand symbols before the first rate sequence.
    */
   _suSymbol(rot) {
     const p = this._suRx;
@@ -1410,11 +1261,7 @@ class V32 extends EventEmitter {
 
   /**
    * §5.4's handover out of E, the mirror of _enterTxData. Nothing is re-acquired:
-   * the timing lock is S's, the channel estimate is S's state A as the channel
-   * presented it, and the descrambler has been running on correct bits since the
-   * first rate sequence. That is what makes the data burst's own preamble — 72
-   * invented symbols of alternating and constant corner points — unnecessary, and
-   * it is gone.
+   * timing, channel estimate and descrambler all carry on from start-up.
    */
   _enterRxData(lastRot, e) {
     const r = this._sRef;
@@ -1446,12 +1293,9 @@ class V32 extends EventEmitter {
   }
 
   /**
-   * §5.4.1: "On detecting an incoming 16-bit E sequence ... After a delay of 128
-   * symbol intervals, it shall apply an ON condition to circuit 109 ... [and] be
-   * ready to transmit data." Ready, and the transmitter's data with it, wait for
-   * that — counted from the FAR end's E. The call modem sends its own E first, so
-   * counting from that one put its first characters on the line while the answer
-   * modem was still in its own 128, which BinModem drops.
+   * §5.4.1: 128 T after the FAR end's E, circuit 109 on and ready to send. Counted
+   * from this end's own E, the call modem's first characters reached a far end
+   * still in its 128, and BinModem dropped them.
    */
   _rxDataSymbol() {
     if (this._rxOpen || ++this._rxDataSyms < E_TO_DATA_SYMBOLS) return;
@@ -1462,15 +1306,13 @@ class V32 extends EventEmitter {
     this.emit('ready', { bps: this.bps, remoteDetected: true });
   }
 
-  /**
-   * §5.5's "detection of unsatisfactory signal reception", one data symbol at a
-   * time; on a second of it, start a retrain, offering only the rates the error
-   * leaves room for (§5.4.1: R2 "should also take account of the likely receiver
-   * performance"). 4800 is never given up: it is the rate both ends must have.
-   * True when the retrain has begun and this symbol's processing must stop.
-   */
   _spacingNow() { return SPACING[this._dataTcm ? 'tcm' : this._dataRate]; }
 
+  /**
+   * §5.5's unsatisfactory reception, one data symbol at a time; after a second of
+   * it, retrain offering only the rates the error leaves room for (4800 always).
+   * True when the retrain has begun and this symbol must stop here.
+   */
   _unsatisfactory(xI, xQ, pts, dI, dQ) {
     // From the NEAREST point (BinModem's measure, which its threshold is a fraction
     // of a spacing for), not from the trellis path's guess, which is often further.
@@ -1488,16 +1330,14 @@ class V32 extends EventEmitter {
     return true;
   }
 
-  /**
-   * §5.5: a retrain. Circuits 107 and 109 stay ON (the note to §5.5.2), so this
-   * class stays ready and the bytes written meanwhile wait; everything the link
-   * learnt is learnt again. The call modem goes straight to AA and the answer
-   * modem to AC, each then proceeding "in accordance with § 5.4.x beginning with
-   * the third paragraph", which is where V32Preface's two machines start.
-   */
   /** The far end is moving through a retrain: its stall clock starts again. */
   _retrainProgress() { if (this._retrainAt != null) this._retrainAt = this._clockRx; }
 
+  /**
+   * §5.5: retrain. Circuits 107 and 109 stay ON (note to §5.5.2), so bytes
+   * written meanwhile wait. Call modem to AA, answer modem to AC, then §5.4.x
+   * "beginning with the third paragraph", where V32Preface's machines start.
+   */
   _beginRetrain(why) {
     this.retrains = (this.retrains || 0) + 1;
     this._retrainAt = this._clockRx;
@@ -1605,13 +1445,10 @@ class V32 extends EventEmitter {
       if (bits) for (const bit of bits) { const r = this.des; const ob = bit ^ r[this._rxTap] ^ r[22]; r.unshift(bit); r.pop(); this.outbits.push(ob); }
       this.symIdx++;
       this._rxDataSymbol();
-      // Before 109 comes on the far end sends only scrambled ones (§5.4), so the
-      // UART is held off them: a decode error at the E-to-data change runs on
-      // through the descrambler's taps and arrives as a false start bit — the
-      // junk first byte BinModem's 14 400 start produced.
-      // And once the far end's retrain signal has stood for RETRAIN_MUTE, which is
-      // before any of it reaches the decoder's output: the 128 T it must be heard
-      // for would otherwise reach the terminal as a flood of bytes.
+      // Before 109 the far end sends only scrambled ones (§5.4): a decode error at
+      // the E-to-data change runs through the descrambler as a false start bit.
+      // Also once a far retrain signal has stood RETRAIN_MUTE, before its 128 T
+      // reach the terminal as bytes.
       if (!this._rxOpen || (this._rtWatch && this._rtWatch.held > RETRAIN_MUTE * SPS)) this.outbits.length = 0;
       this._uartConsume();
 

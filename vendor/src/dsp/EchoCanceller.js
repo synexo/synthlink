@@ -16,47 +16,24 @@
  */
 
 /**
- * EchoCanceller.js — subtracts this modem's own transmit from what it receives.
+ * Subtracts this modem's own transmit from what it receives. On a 2-wire line the
+ * hybrid returns part of what goes out at once, and the network reflects again
+ * tens of milliseconds later. V.21 and V.22 use separate bands; V.32, V.32bis and
+ * V.34 share one, so the echo must be subtracted. It is a known signal through an
+ * unknown filter, which can be learned: NLMS runs on the passband samples driven
+ * by our transmit history, a NEAR run at lag 0 (the hybrid) and a FAR run placed
+ * by searching the first FIND_SAMPLES of training out to MAX_LAG (one filter over
+ * both would be hundreds of taps of nothing); a peak past the near run that
+ * clears FAINTEST gets FAR_TAPS.
  *
- * On a 2-wire line a modem hears itself. The hybrid that joins the line's one pair
- * to separate transmit and receive paths is never perfectly balanced, so part of
- * what goes out comes straight back; and the network beyond reflects again from
- * wherever its impedance changes, tens of milliseconds later. V.21, V.22 and
- * V.22bis escape this by putting the two directions in different bands. V.32,
- * V.32bis and V.34 put both in the same band at the same time: no filter can
- * separate them, and the echo has to be subtracted.
+ * It adapts only when told: during this end's training, while the far end must be
+ * silent (V.32 §5.4.2 note 3); adapting through the far signal unlearns. Training
+ * that removed under KEEP_DB is undone (endTraining): on an echo-free line the taps
+ * learn noise and add it back. Step a quarter.
  *
- * Subtracting it is possible because the echo is of a signal we know exactly: we
- * sent it. What is unknown is only what the line did to it, which is a filter, and
- * a filter can be learned. The structure is BinModem's `dsp/src/echo.rs`, the
- * reference it is ported from: runs of NLMS taps on the passband
- * samples, driven by our own transmit history.
- *   - A NEAR run at lag 0, always: the hybrid, which reflects at once.
- *   - A FAR run, placed by a search (BinModem's EchoFinder), because the network's
- *     reflection is nowhere near the hybrid's and one filter spanning both would
- *     be hundreds of taps modelling nothing. The first FIND_SAMPLES of training
- *     cross-correlate what arrived against what we sent at every lag out to
- *     MAX_LAG. A peak beyond the near run that clears FAINTEST gets FAR_TAPS
- *     around it. Both runs then train through the rest.
- *
- * Its rules are BinModem's, each measured there:
- *   - It adapts ONLY when told to. The caller says when: during this end's
- *     training segment, the one stretch of the start-up the far end is required
- *     to be silent through (V.32 §5.4.2 note 3). Adapting through the far end has
- *     the canceller try to explain the far signal as an echo of us, which unlearns
- *     what it knew.
- *   - A training that removed less than KEEP_DB is undone (`endTraining`). On a
- *     line with no echo the taps learn the line's noise, and once held they add it
- *     back as a copy of our own signal, in the far end's band.
- *   - The step is a quarter (BinModem's ECHO_STEP, chosen against a 100 ppm cable
- *     and a noisy hybrid).
- *
- * Indexed by absolute sample counts: `sent(n, x)` records transmit sample n, and
- * `process(n, x)` takes receive sample n and returns what is left. A transmit
- * sample not yet generated reads as zero.
- *
- * Not ported, and not needed by the bridge's line: BinModem's drift following
- * (an echo that moves on a sound card's two clocks) and its jump detection.
+ * sent(n, x) records transmit sample n; process(n, x) takes receive sample n and
+ * returns the rest; unsent samples read zero. Not ported: drift following and
+ * jump detection, which the bridge's line does not need.
  */
 
 const KEEP_DB = 1.0;          // BinModem's NOTHING_CANCELLED_DB
@@ -88,14 +65,11 @@ const END_REPLAYS = 8;
 // replays to 44–53 ms in one block, and with the modem on the gateway's clock
 // (answer.js) a stall that long is a gap in what the gateway plays out.
 const KEEP_MAX = 4096;
-// The search and the end-of-training replays are long sums, and done in one go they
-// held up a whole block: 19 ms for the search, 32 for the replays, on a host that
-// answers each of the gateway's packets as it comes (answer.js), where a block held
-// up is a gap in what we send. So they are jobs, run a slice per received sample:
-// about BUDGET multiply-adds each, some 6 ms of a 20 ms block, so the replays end
-// within about 0.1 s. Not much longer: until they end, the half-trained taps are the
-// ones cancelling, and on a line with no echo they model only noise. At a quarter of
-// this they ran 0.3 s into the far end's training and cost a fall-forward its rung.
+// The search and end-of-training replays are long sums: in one go they held up a
+// block (19 and 32 ms), a gap in what a packet-paced host sends. So they run as
+// jobs, ~BUDGET multiply-adds per received sample, about 6 ms of a 20 ms block,
+// finishing in ~0.1 s. Slower (a quarter of this) left half-trained taps
+// cancelling 0.3 s into the far end's training and cost a fall-forward its rung.
 const BUDGET = 12000;
 // The weakest far reflection worth a run: a squared normalised correlation. With
 // nothing there, the largest of ~2000 candidates over 800 samples of a band-
@@ -210,11 +184,10 @@ class EchoCanceller {
   }
 
   /**
-   * The search: the lag beyond the near run where what the near taps LEFT
-   * correlates best with what we sent. Squared and normalised, so it reads 1 for a
-   * lone copy. What is left, not what arrived (BinModem's finder does the same):
-   * a near echo of a periodic signal correlates again a period later, and V.34's
-   * PP repeats every 112 samples, which placed a far run at 96 on a line with none.
+   * The lag past the near run where what the near taps LEFT correlates best with
+   * what we sent (squared, normalised: 1 for a lone copy). What is left, not what
+   * arrived: V.34's PP repeats every 112 samples, so a near echo of it correlated
+   * again and placed a far run at 96 on a line with none.
    */
   *_placeFar(f) {
     const N = f.rx.length, n0 = f.n[0];
@@ -288,12 +261,9 @@ class EchoCanceller {
   get busy() { return !!this._job; }
 
   /**
-   * Begin a training segment: adapt, search, and count what the settled part
-   * removes. The search takes samples from receive sample `searchFrom` on (a
-   * number, or a function returning one once it is known, null until then), so a
-   * caller whose segment opens on a periodic signal (V.34's PP) can keep it out:
-   * a periodic echo correlates again a period later, however well the near run is
-   * doing.
+   * Begin training: adapt, search, measure. The search starts at receive sample
+   * searchFrom (a number, or a function returning one, null until known), so a
+   * caller can keep a periodic opening (V.34's PP) out of it.
    */
   beginTraining(searchFrom = -Infinity) {
     this._finish();
@@ -304,12 +274,9 @@ class EchoCanceller {
   }
 
   /**
-   * End it. Keeps the taps only if the settled part of training (SETTLE_SAMPLES
-   * after the last run was placed) removed more than
-   * KEEP_DB of what was heard; otherwise they modelled nothing but noise and are
-   * cleared. The replays and that measure run as a job over the samples that follow
-   * (BUDGET); `kept` and `trainedDb` are set when it ends, and `busy` reads true
-   * until then.
+   * End it: keep the taps only if the settled part (SETTLE_SAMPLES after the last
+   * run was placed) removed more than KEEP_DB. The replays run as a job; `kept`
+   * and `trainedDb` are set when it ends, `busy` true until then.
    */
   endTraining() {
     this.adapting = false;

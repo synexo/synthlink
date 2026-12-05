@@ -1,12 +1,9 @@
 // SynthLink browser client.
 //
-// Reuses synthdoor's browser render stack (ANSI/CP437 terminal + canvas
-// renderer) and drives it from a synthmodem *originate* software modem running
-// in the page. Keystrokes are modulated to PCM audio and sent to the server
-// over a WebSocket; the server's answer modem demodulates them and forwards to
-// a telnet BBS. The BBS's bytes come back as modulated audio, which this page
-// demodulates and renders. A Web Audio graph plays the carrier (both
-// directions) and feeds a real-time oscilloscope.
+// synthdoor's terminal and renderer, driven by an originate modem in the page:
+// keystrokes go to the server as modulated PCM over a WebSocket, the server's
+// answer modem forwards them to a telnet BBS, and the board's bytes come back
+// as audio this page demodulates. One audio bus feeds the speaker and the scope.
 
 import { Terminal, ANSIParser } from './terminal.js';
 import { Renderer } from './renderer.js';
@@ -32,48 +29,19 @@ const ROWS = 25;
 let COLS = 80;
 const SR = 8000;                       // DSP audio rate
 
-// How much received audio to hold before handing it to the demodulator, in
-// 20 ms frames. TUNE THIS FIRST — main.js is served raw, so it is edit and
-// reload with no rebuild and no restart, which is what makes sweeping it
-// against a live deployment cheap.
-//
-// 3 frames = 60 ms. The job and the reasoning are in rxjitter.js; the short
-// version is that Phase 2's bounds already grow with the round trip delay they
-// measure, so a link that is merely slow costs nothing, and what this buys is
-// turning a link whose delay VARIES into one whose delay is constant. Set it
-// from the p99 of arrival spread on the path you actually deploy on — a proxy
-// hop schedules on its own terms — and not from the mean. 0 disables it
-// entirely and restores the unbuffered path exactly.
-//
-// The cost is added latency in the keystroke-echo direction, one frame at a
-// time. At 60 ms against even a 33 600 bps carrier that is not perceptible;
-// somewhere well above this it would be, which is the reason not to simply
-// pick a large number and stop thinking about it.
+// Received audio held before the demodulator, in 20 ms frames (see
+// rxjitter.js); 0 is the unbuffered path. Served raw, so tune by editing and
+// reloading. Size it from the p99 arrival spread of the deployed path; the cost
+// is that much echo latency.
 const RX_JITTER_BLOCKS = 0;
 
-// ─── Shareable links: query-string ⇄ controls ───────────────────────────────
-// A SynthLink URL can carry a destination and a modulation, so a board can be
-// linked to directly:
-//
+// ─── Shareable links: query-string ⇄ controls ──────────────────────────────
 //     ?host=bbs.fozztexx.com&port=23&speed=v34&connect=1
-//
-// `host` alone is enough — port defaults to 23 and speed to DEFAULT_SPEED.
-//
-// **Speed is named by protocol, not by bit rate**, because rates collide: 300 is
-// both V.21 and Bell 103, 9600 is both V.29 and V.32, and 33600 is both V.34's
-// top rate and V.90's upstream. A number would have to guess. The names are the
-// <select> values lower-cased, which makes them self-documenting next to the
-// menu: v21, bell103, v22, v22bis, v23, v32, v32bis, v34, v90, telnet.
-//
-// No menu entry names a sub-rate today, so every token is a bare protocol name
-// and V.34 is `v34`. The "<proto>-<rate>" form (matching an option value's
-// "@rate" suffix) is still parsed and still built, because the rate machinery
-// behind it is intact and a rate may be offered again. The separator is a dash
-// rather than the '@' an option value would use, because '@' percent-encodes to
-// %40 in some clients and turns a tidy link ugly — '@' is still accepted on the
-// way in.
-//
-// Everything here is pure string work, exercised by tools/tests/sharelinktest.js.
+// `host` alone is enough (port 23, speed DEFAULT_SPEED). Speed is named by
+// protocol, since rates collide (300 is V.21 and Bell 103): the <select>
+// values lower-cased, v21 ... v90, telnet. A "<proto>-<rate>" form is still
+// parsed and built ('@' accepted on input; it percent-encodes). Pure, for
+// sharelinktest.
 
 // The modulation a fresh visitor gets: V.34, which dials its top rate. Fast
 // enough that a modern BBS feels responsive, while still being a real modem
@@ -85,13 +53,9 @@ const DEFAULT_SPEED = 'V34';
 const speedToken = (optValue) => String(optValue).toLowerCase().replace('@', '-');
 
 /**
- * URL token ⇒ <option> value, or '' if it names nothing in the menu.
- *
- * Generous on input, canonical on output: accepts the dash or the '@' form, any
- * casing, an optional "v." prefix (v.32bis, the way the spec writes it), and
- * `telnet`/`direct` for the modem-bypass entry. A bare protocol with no rate
- * matches the highest-rate option for that protocol, so `v34` means 33600 and
- * keeps meaning "the fastest V.34" if a rate is ever added above it.
+ * URL token ⇒ <option> value, or '' if it names nothing. Accepts dash or '@',
+ * any case, a "v." prefix, and telnet/direct; a bare protocol takes its
+ * highest-rate option.
  *
  * @param {string} token           value of the `speed` query parameter
  * @param {string[]} optionValues  the <select>'s option values, menu order
@@ -110,14 +74,9 @@ function speedFromToken(token, optionValues) {
 }
 
 /**
- * Read the destination/modulation a URL is asking for. Absent and malformed are
- * the same answer — a missing key: a link someone hand-edited into nonsense
- * should fall back to normal startup, never to a half-applied state.
- *
- * `connect` accepts the usual truthy spellings, plus a bare `?connect` with no
- * value (some clients strip `=1`). It is ignored without a host, since there
- * would be nothing to dial. Note it does NOT dial on its own — it raises a
- * Connect prompt, which is why it is no longer called `autoconnect`.
+ * The destination and modulation a URL asks for; malformed is absent, so a
+ * mangled link starts normally. `connect` takes the truthy spellings or a bare
+ * key, needs a host, and raises a Connect prompt rather than dialling.
  *
  * @param {string} search   location.search, with or without the leading '?'
  * @param {string[]} optionValues  the speed <select>'s option values
@@ -143,27 +102,14 @@ function parseShareParams(search, optionValues) {
     const v = (q.get('connect') || '').trim().toLowerCase();
     out.connect = v === '' || v === '1' || v === 'true' || v === 'yes' || v === 'on'
                || v === 'auto';
-    // The URL parameter is `connect=auto`: one parameter with three useful
-    // values (1, 0, auto), never a second parameter. `dialOnLoad` is only what
-    // this parser calls the result internally, and is deliberately NOT named
-    // after a URL key — a field called `connectAuto` reads like
-    // `?connectAuto=1`, which is not a thing and has been tried as one.
-    //
-    // It is a separate flag rather than a third value of `connect` so that
-    // everything asking only "does this link dial?" keeps working unchanged,
-    // and it is set only when true, so a plain `connect=1` link still parses to
-    // exactly the object it always did.
+    // `connect=auto` (one key, three values) sets dialOnLoad as well, so
+    // "does this link dial?" is unchanged; there is no `connectAuto` key.
     if (v === 'auto') out.dialOnLoad = true;
   }
   return out;
 }
 
-/**
- * Build the link the share panel offers for the current selection. Port is
- * always written out, even the default 23: a link that says what it means
- * survives being pasted into a chat client that helpfully "tidies" it, and the
- * recipient can see the whole destination without opening the page.
- */
+/** The share panel's link. The port is always written, so the link says what it means. */
 function buildShareURL(origin, pathname, { host, port, speed, connect: connectOnOpen }) {
   const q = new URLSearchParams();
   q.set('host', host);
@@ -173,45 +119,19 @@ function buildShareURL(origin, pathname, { host, port, speed, connect: connectOn
   return `${origin}${pathname}?${q}`;
 }
 
-// ─── Embedding ───────────────────────────────────────────────────────────────
-// An embed is this page in an iframe and nothing more: the frame's URL uses the
-// query vocabulary parseShareParams already reads, so there is no second
-// parameter language and no message contract across the frame boundary.
-//
-// `allow` is not decoration. A nested browsing context is gated harder than a
-// top-level one, so without `autoplay` a visitor's click inside the frame cannot
-// ungate the speaker, and without `fullscreen` the toggle is refused.
+// ─── Embedding ─────────────────────────────────────────────────────────────
+// This page in an iframe, in parseShareParams's vocabulary. The frame needs
+// `autoplay` for a click to ungate the speaker and `fullscreen` for the toggle.
 const EMBED_ALLOW = 'autoplay; fullscreen';
 
-// The default box, and both halves are load-bearing.
-//
-// HEIGHT is a viewport unit, not a percentage and not pixels. A percentage
-// height resolves against the containing block only when that block's height is
-// definite; in the ordinary case — a frame dropped into an article — the parent
-// is `auto`, the percentage computes to `auto` too, and the frame collapses to
-// the CSS default of 150px. A `vh` always resolves. Pixels resolve as well but
-// pick a number blind: at 600 or below the app's own short-viewport rule takes
-// over (`@media (max-height: 600px)` in index.html), the page scrolls and the
-// on-screen keyboard stops shrinking the terminal. A frame IS the viewport for
-// the document inside it, so that rule fires on a 600px frame in a tall window
-// exactly as it does in a 600px window. 90vh clears it on anything but a very
-// short screen, where the scrolling layout is the right answer anyway.
-//
-// WIDTH is a percentage, because width percentages resolve against a block's
-// width, which is always definite. 90% keeps the frame inside whatever column
-// the embedder put it in rather than overhanging their layout, and the element
-// centres what is left over.
+// The default box: 90vh (a percentage height collapses in an `auto` parent,
+// and it clears the app's 600px short-viewport rule) by 90% of the column.
 const EMBED_WIDTH = '90%';
 const EMBED_HEIGHT = '90vh';
 
 /**
- * Build the URL an embed frame loads.
- *
- * A sibling of buildShareURL rather than an argument on it: a share link is
- * always a Connect prompt or nothing, an embed has three modes, and folding them
- * together would change the function the share field's own output is asserted
- * through for the sake of a caller that did not exist when those assertions were
- * written.
+ * The URL an embed frame loads; apart from buildShareURL because an embed has
+ * three modes.
  *
  * @param {'auto'|'prompt'|'none'} mode  what the frame does on load
  */
@@ -226,15 +146,8 @@ function buildEmbedURL(origin, pathname, { host, port, speed, connect: mode }) {
 }
 
 /**
- * The wizard's three modes ⇒ what the `connect` key is actually spelled as.
- *
- * The element copies its attributes VERBATIM into the query string — that is
- * what "no second parameter vocabulary" means — so a mode name must be
- * translated here and not passed through. `connect="prompt"` would reach
- * parseShareParams as an unrecognised value, which is falsy, and the prompt the
- * embedder asked for would simply never appear.
- *
- * `none` is the empty string: one key, and its absence is the third value.
+ * The wizard's modes ⇒ the `connect` value, since the element copies attributes
+ * verbatim: 'prompt' must be written 1, and 'none' is no key.
  */
 const embedConnectValue = (mode) =>
   (mode === 'auto' ? 'auto' : mode === 'prompt' ? '1' : '');
@@ -244,11 +157,7 @@ const embedAttr = (v) => String(v == null ? '' : v)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;')
   .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-/**
- * The documented integration: the custom element and the module script defining
- * it. The element builds the frame URL itself, so the embedder states the origin
- * once — in the script src — and cannot state it inconsistently.
- */
+/** The documented integration: the element plus the script defining it, which states the origin once. */
 function buildEmbedSnippet(scriptSrc, { host, port, speed, connect: mode, width, height }) {
   const c = embedConnectValue(mode);
   const a = [
@@ -270,11 +179,7 @@ function buildEmbedSnippet(scriptSrc, { host, port, speed, connect: mode, width,
        + `<synthlink-terminal ${a.join(' ')}></synthlink-terminal>`;
 }
 
-/**
- * The fallback for a page that cannot run the script — same frame, stated by
- * hand, which is why the `allow` list is spelled out rather than left to the
- * element.
- */
+/** The fallback for a page that cannot run the script: the frame by hand, `allow` spelled out. */
 function buildIframeSnippet(url, { width, height, title }) {
   // The box goes in `style`, not in the width/height attributes: those are
   // pixel counts and cannot carry `90%` or `90vh`. `margin:0 auto` is the
@@ -286,23 +191,11 @@ function buildIframeSnippet(url, { width, height, title }) {
        + ` title="${embedAttr(title || 'Terminal')}"></iframe>`;
 }
 
-// ─── Stored preferences (localStorage, no account) ──────────────────────────
-// One JSON blob under one key: last destination, the control states, and the
-// favourites list. localStorage rather than cookies — this never needs to reach
-// the server, and cookies would ride along on every request for nothing.
-//
-// Everything here is best-effort. A private-mode browser that refuses storage,
-// a corrupt value, a key written by an older build: all degrade to defaults
-// rather than throwing, because a preference is never worth breaking the app
-// over. Read with prefs.get(key, fallback) so a missing key is normal, not an
-// error, and note that `undefined` is a real answer — it's how "the user has
-// never touched this control" stays distinguishable from a stored value.
-//
-// Favourites store the whole record ({name, host, port}), not a pointer into the
-// directory: the Telnet BBS Guide list is re-scraped monthly, so a favourite
-// that merely referenced a guide entry would rot when that entry moved or went
-// away. Self-contained records also let a manually-typed host:port be
-// favourited, with an empty name.
+// ─── Stored preferences (localStorage, no account) ─────────────────────────
+// One JSON blob under one key, never sent to the server. Best-effort: refused
+// storage or a bad value falls back to defaults. `undefined` means the user has
+// never touched a control. Favourites are whole {name, host, port} records,
+// since guide entries move monthly.
 const PREFS_KEY = 'synthlink.prefs.v1';
 const prefs = {
   _d: {},
@@ -332,21 +225,11 @@ const prefs = {
   touch() { if (typeof syncTouch === 'function') syncTouch(); },
 }.load();
 
-// ─── Optional sync through the user's own Google Drive ──────────────────────
-//
-// Off unless the operator has set googleClientId, and additive in every other
-// way: localStorage stays the SOURCE OF TRUTH and Drive is a mirror. prefs.get()
-// never awaits anything and never touches the network, so a visitor who is
-// signed out, offline, in a private window or simply uninterested runs the code
-// path that existed before this feature — which is the property that has to
-// survive, and is asserted by running the whole uitest suite with this module
-// stubbed to throw. → gdrivetest.js.
-//
-// The page stores NOTHING about the user's identity, and neither does the
-// server. `syncEnabled` is a flag in this browser saying the user chose this,
-// and it is the reason a returning visitor does not have to press the control
-// every time: it is what permits the silent token request on load. Nothing
-// contacts Google without it.
+// ─── Optional sync through the user's own Google Drive ─────────────────────
+// Off without googleClientId. localStorage stays the truth and Drive a mirror:
+// prefs.get() never touches the network, and uitest runs with this module
+// stubbed to throw. `syncEnabled` records that the user opted in, which permits
+// the silent token request on load.
 const GOOGLE_CLIENT_ID =
   (document.querySelector('meta[name="google-client-id"]') || {}).content || '';
 // An embed is a third-party iframe, where the browser partitions storage and
@@ -388,13 +271,7 @@ function applySynced(blob) {
   }
 }
 
-/**
- * Pull, merge, push. Run at sign-in and after a change.
- *
- * The conflict path is the reason mergePrefs is pure: a 412 means another
- * device wrote between our read and our write, so the answer is to read again
- * and re-run the same merge against the newer remote, not to force.
- */
+/** Pull, merge, push, at sign-in and after a change; a 412 re-reads and re-merges. */
 async function syncNow(firstRun) {
   if (!gdrive || !gdrive.signedIn || syncBusy) return;
   syncBusy = true;
@@ -453,18 +330,9 @@ const favIndex = (host, port) =>
   prefs.favorites.findIndex((f) => favKey(f.host, f.port) === favKey(host, port));
 const isFavorite = (host, port) => favIndex(host, port) >= 0;
 
-// Active terminal font. The grid is always 80x25, so the canvas is always 640
-// wide, but its HEIGHT (and therefore the aspect fitTerminal preserves) follows
-// the font's cell height: 8x16 -> 640x400, 8x19 -> 640x475 (+18.75% height).
-// Pixels stay square either way, since fitTerminal scales width and height by
-// the same factor. Narrow screens start on the taller font — they're
-// width-constrained with vertical room to spare, so the extra rows are free
-// there, whereas a height-constrained desktop would just get a narrower
-// terminal. See fonts/index.js.
-// A stored font is an explicit past choice, so it wins over the automatic pick
-// (and, below, suppresses the re-pick on crossing the breakpoint) — the same
-// rule the Aa button has always followed within a session, now surviving a
-// reload.
+// The active font sets the canvas's columns and cell size, so its aspect. A
+// stored font is an explicit choice: it beats the device default and stops the
+// re-pick at the breakpoint.
 const startMobile = window.matchMedia('(max-width: 640px)').matches;
 const storedFontId = prefs.get('fontId');
 let activeFont = storedFontId ? fontById(storedFontId)
@@ -476,21 +344,13 @@ const ch = () => ROWS * activeFont.cellH;    // 400 / 475, or 350 at 40 columns
 // ─── DOM ────────────────────────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
 
-// The product name. Set in config/site.json and substituted into index.html's
-// <meta name="app-brand"> server-side (lib/site.js), so this file — which is
-// never templated — carries no hard-coded name either. Read from the DOM rather
-// than fetched, so it is available synchronously and cannot paint late.
-// Everything user-visible that names the product should go through it.
+// The product name, substituted into index.html's <meta name="app-brand"> by
+// lib/site.js, since this file is never templated. Everything user-visible
+// naming the product goes through it.
 const BRAND = (document.querySelector('meta[name="app-brand"]') || {}).content || 'SynthLink';
 
-// The UI font stack, read from the --ui-mono custom property in index.html so
-// the canvas labels below use the same one the page does — and, more to the
-// point, so there is ONE place that decides which font families this page is
-// allowed to name. A canvas ctx.font is a font request like any other, and a
-// family the browser's font-visibility policy refuses (Firefox's
-// resistFingerprinting, Chrome's equivalent) is logged on every load, from here
-// just as from a stylesheet. Read once: it never changes, and getComputedStyle
-// forces layout.
+// The UI font stack from index.html's --ui-mono, so canvas labels request only
+// the families the page names (a refused family is logged on every load).
 const UI_MONO = (() => {
   try {
     const v = getComputedStyle(document.documentElement).getPropertyValue('--ui-mono').trim();
@@ -532,26 +392,16 @@ const atascii  = new ATASCIIParser(term);
 const atasciiKeys = new ATASCIIKeys();
 const music    = new ANSIMusic();
 
-/**
- * Which parser this board's bytes go to.
- *
- * Reads the ACTIVE FONT, because that is where the answer already lives: one id
- * in config/altfonts.txt settles the typeface, the encoding, the column count
- * and now the emulation, which is FONTS.md 11.1's rule rather than a new one.
- * Every font that names no `emulation` is ANSI, so this is the ANSI parser for
- * everything that predates PETSCII.
- */
+/** Which parser this board's bytes go to: the active font's `emulation`, else ANSI. */
 function activeParser() {
   const emu = activeFont && activeFont.emulation;
   return emu === 'petscii' ? petscii : emu === 'atascii' ? atascii : parser;
 }
 
 /**
- * Every emulation's session state back to a clean start, then the ACTIVE one's
- * own start state on top — a call must never inherit the last call's
- * attributes, modes or half-parsed sequence. The screen itself is left alone.
- * A new emulation adds its reset to the first group and its entry to the
- * second; nothing else needs to know about it.
+ * Reset every emulation, then apply the active one's start state, so a call
+ * never inherits the last one's attributes or half-parsed sequence. The screen
+ * is left alone.
  */
 function resetEmulation() {
   parser.reset();
@@ -566,9 +416,7 @@ function resetEmulation() {
   dirty = true;
 }
 
-// Telnet is terminated at the SERVER (lib/telnet.js), so the modem's bytes are
-// already plain payload — they go straight into the ANSI parser. See
-// DEVLOG.md.
+// Telnet is terminated at the server (lib/telnet.js): the modem carries payload.
 term.onSend   = (s) => modemWrite(s);
 term.onANSIMusic = (s) => { if (monitor.audible()) music.play(s); };
 
@@ -600,14 +448,9 @@ function splitHP(v) {
 const sipRedact = (h) => (window.SipDial ? window.SipDial.redact(h) : '') || 'sip:';
 const shownHP = (host, port) => (isSipHost(host) ? sipRedact(host) : `${host}:${port}`);
 const fieldHP = (host, port) => (isSipHost(host) ? host : `${host}:${port}`);
-// High-traffic mode. The server decides at off-hook and says so; when it does,
-// this call runs NO modem on the server: payload rides the socket as it does in
-// bypass, and the modem the caller sees and hears is a local pair in this tab —
-// the originate side that would have been there anyway, and an answer side
-// standing in for the one the server is not running. The pair is a real
-// handshake and a real carrier, so the scope, the spectrum, the status line's
-// signal names and the rate at which characters appear are all genuine; what is
-// simulated is only WHERE the modem is.
+// High-traffic mode, decided by the server at off-hook: no server modem, the
+// payload rides the socket, and this tab runs both modems, so the handshake,
+// carrier and character rate are genuine and only their location is simulated.
 let simulated = false;
 let simDsp = null;                    // the local answer-side modem
 // Server load at page load, for the bypass default. Fetched once; see initBusy().
@@ -629,29 +472,11 @@ const rendererReady = renderer.init().then(() => {
 setInterval(() => { cursorOn = !cursorOn; dirty = true; }, 500);
 setInterval(() => { blinkPhase = !blinkPhase; dirty = true; }, 300);
 
-// ─── Repaint after the page comes back ──────────────────────────────────────
-// The terminal going blank after a spell in the background is a CACHE
-// disagreement, not lost text: the model still holds every cell, but the
-// renderer only redraws cells that changed, and a mobile browser is free to
-// throw away a backing store while the page is hidden. It comes back cleared,
-// the per-cell cache still says every cell is already correct, and so nothing
-// is ever drawn again — the screen stays empty until something happens to
-// touch each cell.
-//
-// Dropping that cache is half the fix, and on Android it was the half that
-// does not matter: the browser discards the GLYPH ATLAS too, and an atlas that
-// comes back empty makes every blit draw nothing. The terminal then stays black
-// through a redraw while the cursor — a fillRect that needs no atlas — moves
-// around it, which is exactly what the device reports show. renderer.restore()
-// invalidates AND re-inks whatever was actually lost; it rebuilds from data
-// already in hand, never from the network, and does nothing beyond the
-// invalidate when nothing was lost. Still NOT a refit — the layout did not
-// change.
-//
-// Both events are listened for because they are not the same event: an app
-// switch or screen lock fires visibilitychange, while a page restored from the
-// bfcache fires only pageshow. Running it when nothing was lost costs one
-// frame.
+// ─── Repaint after the page comes back ─────────────────────────────────────
+// A mobile browser may empty the canvas and the glyph atlas while the page is
+// hidden, and the per-cell cache then redraws nothing. renderer.restore()
+// re-inks what was lost from data in hand and invalidates. visibilitychange and
+// pageshow (bfcache) are different events, so both.
 function repaintAll() {
   if (renderer.restore) renderer.restore();
   else if (renderer.invalidateAll) renderer.invalidateAll();
@@ -668,16 +493,8 @@ const isMobile = () => window.matchMedia('(max-width: 640px)').matches;
 // bar's visibility is re-decided.
 let updatePageGrab = () => {};
 /**
- * A CSS length in px, kept EXACT rather than rounded to a whole CSS pixel.
- *
- * The hybrid path's whole point is that the backing store and the displayed box
- * agree exactly — disagree by so much as a fraction and the browser
- * resamples the canvas, which is the resampling the atlas exists to remove. At
- * a fractional dpr (2.625 is the common Android case) `deviceBox().w / dpr` is
- * fractional by construction, so rounding it is not a tidy-up: it is up to a
- * whole CSS pixel of the screen given away, at both the right edge and the
- * bottom. Three decimals is finer than any device's pixel and the trailing
- * zeros are trimmed, so a whole number still writes as `1400px`.
+ * A CSS length kept to three decimals, not whole pixels: at a fractional dpr a
+ * rounded box disagrees with the backing store and the browser resamples it.
  */
 const cssPx = (v) => `${Math.round(v * 1000) / 1000}px`;
 const secNote = document.getElementById('secnote');
@@ -714,34 +531,11 @@ function fitTerminal() {
       if (h > availHt) { h = availHt; w = h * aspect; }
     }
   }
-  // ── Hybrid-scaled fonts: size the BACKING STORE in device pixels ─────────
-  // On the legacy path the backing store is a fixed
-  // 640x400 (or 640x475, or 360x350) and the browser stretches it to the CSS
-  // box — which is precisely the resampling this path exists to remove. So a
-  // hybrid font owns its backing store instead.
-  //
-  // The renderer is handed the device-pixel box it MAY use and reports back the
-  // slightly smaller box it actually chose (the snap rounds the pitch down).
-  // The CSS size is then derived from THAT, so backing store and display box
-  // agree and the browser resamples nothing. Getting this backwards leaves the
-  // whole scheme inert, which is the failure above.
-  //
-  // A font without the flag skips this entirely — setDeviceMetrics() returns
-  // having done nothing, deviceBox() is null, and the two writes below are the
-  // same two writes they have always been.
-  //
-  // HAND IT THE REAL BOX, NOT THE ASPECT-FITTED ONE. `layout()` does its own
-  // aspect arithmetic (width drives, the height it has clamps), so
-  // passing the `h` computed above is not merely redundant — it is lossy. `h`
-  // is a fraction, flooring it to whole device pixels shaves up to a device
-  // pixel of height off the budget, and layout() then reads that shortfall as a
-  // height constraint and narrows the terminal to keep the aspect. On a 390 CSS
-  // px phone at dpr 3 that cost 2 device pixels of width, every time, on every
-  // 80-column font: the terminal stopped one CSS pixel short of the screen edge
-  // and no amount of width was ever going to reach it, because the number that
-  // shortened it was the HEIGHT. The 40-column font escaped it only by landing
-  // on kinder arithmetic. Pass the true available box and the clamp fires only
-  // when the height genuinely binds.
+  // ── Hybrid fonts own a device-pixel backing store ──────────────────────────
+  // The renderer gets the device box it may use and reports the box it chose;
+  // the CSS size comes from that, so nothing is resampled. Pass the real box,
+  // not the aspect-fitted `h`: flooring that fraction reads as a height limit
+  // and narrows the terminal a pixel short of the screen. Legacy fonts skip this.
   if (isHybrid(activeFont)) {
     const dpr = window.devicePixelRatio || 1;
     // Infinity (keyboard open) has to become a number layout() can compare
@@ -756,14 +550,8 @@ function fitTerminal() {
     if (box) { w = box.w / dpr; h = box.h / dpr; dirty = true; }
   }
 
-  // Not floored. `Dw / dpr` is fractional at a fractional dpr, and flooring it
-  // gives the browser a CSS box up to a whole CSS pixel narrower than the
-  // backing store it is displaying — a resample of the entire canvas,
-  // and another pixel of black at the screen edge. A fractional CSS width
-  // resolves to whole physical pixels; that was one of the probe's two
-  // load-bearing questions and it PASSED on a real device. Trimmed rather
-  // than fixed-precision so a whole number still
-  // writes as `1400px`.
+  // Not floored: a fractional CSS width resolves to whole physical pixels
+  // (checked on a device), where flooring resamples the canvas.
   canvas.style.width = cssPx(w);
   canvas.style.height = cssPx(h);
   if (noteBelow) {
@@ -774,27 +562,10 @@ function fitTerminal() {
   syncKeyboardWidth(w);                   // keyboard never wider than the terminal
   updatePageGrab();                       // the page may have become (un)scrollable
 }
-// ─── Hybrid atlas rebuild, debounced against resize ─────────────────────────
-// Re-laying out the hybrid path is not free: the
-// atlas is 256 glyphs at the DEVICE cell size (1.4 MB at a 24x57 cell), and
-// dropping it also drops the per-colour tinted sheets built from it, so the
-// next frame re-tints every colour the screen is using. Measured at a 1920-px
-// terminal that is ~18 ms for the atlas and ~110 ms including the repaint —
-// more than a frame, on an event that fires dozens of times per second while a
-// desktop window is being dragged.
-//
-// So the rebuild waits for the drag to STOP. In the meantime the canvas keeps
-// the atlas it has and the browser stretches it to the new CSS box, which is
-// precisely what the legacy path does permanently — a few frames of ordinary
-// resampling during a drag is not a defect, and it is invisible next to the
-// jank of rebuilding on every event.
-//
-// Two cases deliberately do NOT wait:
-//   - the FIRST layout, where there is no atlas to stretch in the meantime;
-//   - a font change, because setFont() drops the hybrid state, which puts us
-//     back in the first-layout case and makes the switch feel instant.
-//
-// A rotate is a single discrete change, so it simply pays the delay once.
+// ─── Hybrid atlas rebuild, debounced against resize ────────────────────────
+// A rebuild costs ~18 ms plus a re-tint (~110 ms at 1920 px), so it waits for a
+// drag to stop while the browser stretches the old atlas. The first layout and
+// a font change (no atlas to stretch) do not wait.
 const HYBRID_SETTLE_MS = 120;
 let _hybridWant = null, _hybridTimer = 0;
 
@@ -836,17 +607,9 @@ function hybridFit(availW, availH) {
   return null;             // defer: stretch what we have for now
 }
 
-// The keyboard is capped at the terminal's width so the two read as one object.
-// That cap is a MAXIMUM in both senses: `#keyboard` is `width:100%` of the bar
-// below the terminal, so raising the cap can never widen it past the viewport —
-// which is what makes the floor below safe to apply unconditionally.
-//
-// The floor exists because a narrow terminal drags ten keys per row down with
-// it. 40-column mode in mobile landscape is the case that reaches it: height
-// binds, the terminal comes out far narrower than the screen, and the keys
-// collapse until a 4-character label no longer fits the button drawn under it.
-// The keyboard is then allowed to be wider than the terminal rather than
-// illegible — the alignment is a nicety, being able to read the keys is not.
+// The keyboard is capped at the terminal's width, with a per-key floor so a
+// narrow terminal (40 columns, mobile landscape) cannot shrink labels past
+// legibility; it is never wider than the viewport.
 const KBD_MIN_KEY = 30;   // px per key at the floor; a "Home"/"Ctrl" label fits
 const KBD_MIN_W = 10 * KBD_MIN_KEY + 9 * 5 + 12;   // ten keys, nine 5px gaps, 6px padding a side
 function syncKeyboardWidth(termW) {
@@ -855,46 +618,13 @@ function syncKeyboardWidth(termW) {
   const w = (termW != null) ? termW : document.getElementById('terminal-canvas').getBoundingClientRect().width;
   kb.style.maxWidth = Math.round(Math.max(w, KBD_MIN_W)) + 'px';
 }
-// ─── Header width balancing ──────────────────────────────────────────────────
-// Flexbox cannot give the scope the width the controls did not use, and this is
-// the one place in the layout where that matters.
-//
-// The bar is [ #controls | #scope-wrap ]. #controls shrinks from its max-content
-// basis to whatever is left beside the scope's reserved width, and its ROWS then
-// wrap inside that box. But the box keeps the width it was given, even when the
-// wrapped rows come nowhere near filling it: at 1314px the column is handed
-// ~1006px, wraps the button run onto a second line that ends around 700px, and
-// the remaining ~300px sits empty between the controls and the scope. There is
-// no CSS expression for "shrink to the widest line AFTER wrapping" — wrapping
-// depends on the width, so resolving it is inherently a second pass.
-//
-// So: measure the wrapped result and pin #controls to it. The scope, which
-// grows, then takes everything that frees up.
-//
-// Loop-safe by construction. The measurement runs with the width override
-// CLEARED, so it always reads the browser's own natural layout, and the value
-// it produces is the widest line that layout already produced — every row still
-// fits at that width, so re-applying it cannot cause further wrapping and the
-// second pass is stable. Nothing observes #controls' size, so our own write
-// never feeds back.
-//
-// MEASURE AT THE WIDTH THE COLUMN WILL ACTUALLY GET, not at its max-content.
-// Clearing the override looks like the way to "read the natural layout" and is
-// wrong: a wrapping flex container's max-content width is NOT the width its
-// children need on one line. `#dest`'s own children are sized in percentages,
-// which contribute nothing to intrinsic width, so the column resolves ~140 px
-// narrower than the row it then has to lay out. The row wraps at that width,
-// `needed` comes back as the wrapped line, and the header keeps a second row it
-// never needed — on a window with hundreds of spare pixels beside the scope.
-// It presents as "a manual entry grows the header", because swapping the
-// dropdown for the host:port field is one of the small width changes that
-// crosses the threshold; Connect widening to Hang up is another.
-//
-// The width the column will actually get is the bar's content box, less the gap
-// and the scope's RESERVED width (its min-width — the clamp that stops the
-// scope collapsing). Measuring there wraps exactly when a wrap is genuinely
-// needed, and `needed` is then the widest line of a layout that still fits once
-// pinned — which is what keeps the second pass stable.
+// ─── Header width balancing ────────────────────────────────────────────────
+// The bar is [ #controls | #scope-wrap ]. A wrapped column keeps the width it
+// was given, leaving a gap before the scope, and CSS cannot shrink to the widest
+// line after wrapping. So lay the column out at the width it will get (bar
+// content box, less the gap and the scope's min-width; max-content is wrong
+// because #dest's children are percentages), then pin it to its widest line.
+// Every row still fits at that width, so the second pass is stable.
 const controlsEl = $('controls');
 const scopeWrapEl = $('scope-wrap');
 function controlsAvailable() {
@@ -942,29 +672,14 @@ function scheduleBarFit() {
 function fitAll() { fitBar(); fitTerminal(); sizeScope(); }
 window.addEventListener('resize', fitAll);
 window.addEventListener('load', fitAll);
-// Web fonts land after first paint and change every text metric in the bar, so
-// the first measurement would otherwise be of the fallback font's layout.
-// This re-runs the WHOLE fit rather than just fitBar(): a bar whose height
-// changes takes that height from the terminal, which is sized against whatever
-// height #wrap has at the moment fitTerminal() runs.
+// Web fonts change every metric in the bar after first paint: re-run the whole fit.
 if (document.fonts && document.fonts.ready) {
   document.fonts.ready.then(fitAll).catch(() => {});
 }
 
-// The header's height is not settled at first paint, and the terminal is sized
-// from what the header leaves. Several things land after fitTerminal() has
-// already run: the web font's metrics, the status line's real text (a
-// placeholder until /bbs.json resolves and it becomes "ready — press Connect to
-// dial (N dials total…)"), and the dropdown's width once the directory
-// populates it. Any of them can re-wrap the control rows and change the bar's
-// height by a row. That was the symptom: the terminal loaded a little small
-// with dead space around it and snapped to the right size on the first window
-// resize — because a resize is what re-ran the fit.
-//
-// So observe the bar and re-fit when its height actually changes. HEIGHT only:
-// fitBar() writes #controls' width, and reacting to a width change would be our
-// own write feeding back. Guarded because the extraction-based harnesses run
-// this file in environments with no ResizeObserver.
+// Late arrivals (fonts, the status text, the directory) can re-wrap the bar,
+// so re-fit when its HEIGHT changes (width is our own write). Guarded for the
+// extraction harnesses, which have no ResizeObserver.
 if (typeof ResizeObserver === 'function') {
   const barEl = $('bar');
   if (barEl) {
@@ -982,41 +697,19 @@ if (typeof ResizeObserver === 'function') {
   }
 }
 
-// ─── The splash gate's two halves ───────────────────────────────────────────
-//
-// The rule is one sentence: if a box is over the page, the rain waits for it.
-// It needs two halves because "nothing is on screen" and "nothing is coming"
-// are different facts at the moment the page is otherwise ready — each greeting
-// fetches its own text, so a box may be moments away from opening.
-//
-// HALF ONE, and the only thing the panels still say, because it cannot be read
-// from the markup: a greeting that is going to open REGISTERS itself here, with
-// the promise that settles when it has opened or given up trying. One line per
-// panel, at the point it decides; nothing on the way out.
+// ─── The splash gate ───────────────────────────────────────────────────────
+// If a box is over the page, the rain waits for it. A greeting that will open
+// registers the promise that settles when it has opened or given up.
 const greetings = [];
 
-// HALF TWO is read straight off the DOM, so no panel takes part in it. Every
-// box in index.html is a container carrying `hidden` around an element marked
-// `aria-modal="true"`, which is the accessibility contract rather than a
-// convention invented here — so a panel added later is covered by this rule
-// with no wiring of its own, which is exactly what the per-panel promises this
-// replaced could not do.
+// The other half is read off the DOM: any `aria-modal="true"` element not
+// inside a `hidden` container, so a panel added later is covered.
 const anyDialogOpen = () => [...document.querySelectorAll('[aria-modal="true"]')]
   .some((d) => !d.closest('[hidden]'));
 
 /**
- * Resolves when no box is on screen: immediately, or on the mutation that
- * hides the last one.
- *
- * Deliberately ANY dialog and not a named list of the three greetings. A panel
- * the visitor opens for themselves in the second before the fade would hold it
- * too, which is the owner's call and the right one — the cost is a few seconds
- * more rain, and the benefit is that this never needs editing again.
- *
- * Nothing here may throw and nothing may wait on it forever by accident: the
- * observer is disconnected the first time it finds the page clear, and a box
- * left open holds the rain for exactly as long as it is open, which is the
- * behaviour asked for rather than a hang.
+ * Resolves when no box is on screen. Any dialog holds it, not just greetings;
+ * the observer disconnects the first time the page is clear.
  */
 function dialogsClosed() {
   if (!anyDialogOpen()) return Promise.resolve();
@@ -1030,17 +723,10 @@ function dialogsClosed() {
   });
 }
 
-// Splash dismissal. The controller is inline in index.html and owns the fade;
-// this is the one call that says the app is up, and it is made from here rather
-// than from `load` because `load` fires before the three things that visibly
-// move: the terminal's first frame, the web font's metrics (which re-fit the
-// bar and therefore the terminal), and the directory landing in the dropdown.
-// The controller dismisses itself on its own fallbacks if this never runs, so
-// nothing here may throw and nothing downstream may wait on it.
-//
-// hold() first, synchronously: this file running is itself the evidence that
-// the controller's blind fallbacks are not needed, and one of them (load +
-// 1.5s) would otherwise cut the splash off under an open welcome panel.
+// Tell the inline splash controller the app is up, after the first frame, the
+// web font and the directory (all later than `load`). hold() first, so its
+// fallback cannot cut the splash under an open welcome panel. Nothing here may
+// throw: the controller has its own fallbacks.
 if (window.SplashScreen) window.SplashScreen.hold();
 Promise.all([
   rendererReady,
@@ -1049,11 +735,7 @@ Promise.all([
     ? Promise.resolve()
     : new Promise(r => window.addEventListener('load', r, { once: true })),
 ])
-  // A greeting is the thing the visitor is actually looking at while it is up,
-  // so fading the splash behind one would spend the whole effect on nobody.
-  // Every panel that decided to open has registered by now: `greetings` is
-  // filled during this file's own evaluation, and nothing above can resolve
-  // before that has finished.
+  // Never fade behind a greeting; all of them have registered by now.
   .then(() => Promise.allSettled(greetings))
   .then(dialogsClosed)
   .catch(() => {}).then(() => {
@@ -1090,19 +772,9 @@ function fftInPlace(re, im) {
   }
 }
 
-// ─── Audio monitor + oscilloscope (Web Audio) ───────────────────────────────
-// Graph:  bufferSource(s) → analyser → gain → destination
-// The analyser sits BEFORE the gain, so the oscilloscope sees the real carrier
-// waveform even when the gain is muted. Audio is always scheduled during a call
-// (so the scope runs regardless of the Listen state); gain controls audibility.
-//
-// That covers muting, but not the case where the AudioContext itself is not
-// RUNNING: an AnalyserNode only advances with its context, so a suspended one
-// hands the scope a flat line however loud the carrier is. `connect=auto` has
-// no gesture to resume a context with, so the display was riding on playback
-// rather than on the modem. The rings below carry the same frames the monitor
-// is fed and are the scope's source whenever the context cannot run, which
-// makes the trace a function of the carrier alone.
+// ─── Audio monitor + oscilloscope ──────────────────────────────────────────
+// The scope reads the bus, not an AnalyserNode, so it shows the carrier whether
+// the AudioContext is running, suspended (connect=auto has no gesture) or muted.
 const SCOPE_FFT = 2048;                  // scope/spectrum window, in samples
 // Bus geometry, all at SR. The ring holds comfortably more than the longest
 // clip (a ~4.6 s dial sequence) plus its lead. BUS_WRITE_LEAD is the jitter
@@ -1111,17 +783,9 @@ const SCOPE_FFT = 2048;                  // scope/spectrum window, in samples
 const BUS_LEN = SR * 8;
 const BUS_WRITE_LEAD = Math.round(SR * 0.25);
 const BUS_POST_LEAD  = Math.round(SR * 0.10);
-// Where each writer sits across the pair, as [gainLeft, gainRight] summing to 1.
-// The sides follow the reference capture in tools/datasource: the ANSWERING
-// modem's carrier — everything arriving from the far end — is on the LEFT, the
-// CALLING modem's on the right. 0.8/0.2 is a ±60% lean rather than a hard split:
-// each direction is clearly on its own side without the call breaking into two
-// unrelated signals, and one earbud still hears the whole handshake.
-//
-// Local call-progress audio is CENTRED. Dial tone, DTMF, ringback, reorder and
-// the handset are the exchange and your own hookswitch, not either modem's
-// carrier, so leaving them centred keeps the split meaning exactly one thing:
-// which modem is transmitting.
+// Pan per writer, [gainLeft, gainRight] summing to 1: the answering modem left,
+// the calling modem right (as the reference capture), a 0.8 lean so one earbud
+// still hears both. Call-progress audio is centred.
 const BUS_LEAN = 0.8;
 const BUS_PAN = {
   rx: [BUS_LEAN, 1 - BUS_LEAN],       // downstream — the answering modem
@@ -1138,30 +802,16 @@ const monitor = {
   autoOn: false,
   _fadeTimer: null,
 
-  // ── The bus ───────────────────────────────────────────────────────────────
-  // One ring of PCM at the DSP's own rate, holding the local mix: carrier both
-  // directions, call-progress tones, the handset clip. Positions are ABSOLUTE
-  // sample indices from the start of the call (`% BUS_LEN` to index the ring),
-  // so a cursor can be compared against another without wrap arithmetic.
+  // ── The bus ────────────────────────────────────────────────────────────────
+  // PCM at the DSP's rate holding the whole local mix, in a pair of rings that
+  // are one bus: every writer writes both and every reader reads both.
+  // Positions are absolute samples from the call's start (`% BUS_LEN`).
   //
   //      writers ──▶ [ ............ bus ............ ] ──▶ scope + spectrum
   //                                    └──▶ sink ──▶ gain ──▶ speaker
   //
-  // `playPos()` is the sample being heard right now. It runs off the wall clock
-  // so it advances whether or not the context does — which is the whole point:
-  // the scope reads the signal, not the playback. When audio IS running the sink
-  // reports what it still holds unplayed and the epoch is nudged to match, so the
-  // trace stays locked to the speaker rather than drifting away from it.
-  // Two rings, not one, and the pair is still ONE bus: every writer writes both
-  // and every reader reads both. The transport is a 4-wire equivalent — two
-  // independent directions, no hybrid — so which modem is transmitting is real
-  // information, and putting the two directions on opposite sides is a display
-  // of the line rather than an effect added to it.
-  //
-  // Panning is CONSTANT GAIN, gL + gR = 1, not constant power. That is what
-  // makes busL[i] + busR[i] identical to what the single ring held before, so
-  // the scope, the spectrum and any mono output device are unchanged to the
-  // sample. Constant power would sum a centred clip 3 dB hot and move the trace.
+  // playPos() runs off the wall clock, nudged to the sink's backlog when audio
+  // runs. Constant-gain panning keeps busL + busR equal to the mono mix.
   busL: new Float32Array(BUS_LEN),
   busR: new Float32Array(BUS_LEN),
   busEpoch: 0,          // wall-clock ms at absolute sample 0
@@ -1199,13 +849,8 @@ const monitor = {
     }
   },
 
-  // Carrier frames, one direction at a time. Each direction keeps its own write
-  // cursor and simply continues from it; the only rule is that nothing may be
-  // written at or below the post frontier, because those samples are already
-  // gone. Falling behind it means a stall long enough that the audio is past —
-  // the frames are dropped for LISTENING only. The demodulator is on the other
-  // side of this and receives every sample regardless: the speaker can never
-  // affect the link.
+  // Carrier frames: each direction continues from its own cursor; anything at
+  // or below the post frontier is dropped, for listening only.
   feed(which, f32) {
     const floor = Math.max(this.postFrontier, this.playPos());
     let w = this.wcur[which];
@@ -1216,12 +861,8 @@ const monitor = {
     this._startPump();
   },
 
-  // Call-progress tones and the handset pickup: finished PCM, mixed in at a
-  // position rather than scheduled as its own node. `kind` is what a hang-up
-  // selects on — it silences the dial sequence and leaves the handset alone.
-  // `pan` is carried ON THE CLIP because dropClip has to subtract exactly what
-  // was added: un-mixing a centred clip with the carrier's gains would leave a
-  // residue on both sides rather than nothing.
+  // Finished PCM mixed at a position. A hang-up silences `kind` 'progress';
+  // `pan` rides on the clip so dropClip un-mixes exactly.
   playClip(pcm, delaySecs = 0, kind = 'progress', pan = BUS_PAN.centre) {
     const at = Math.max(this.postFrontier, this.playPos())
              + BUS_WRITE_LEAD + Math.round(delaySecs * SR);
@@ -1268,20 +909,9 @@ const monitor = {
     }
     if (this.ctx.state === 'suspended') this.ctx.resume();
   },
-  // One ScriptProcessor pulling the bus as a continuous stream. Not scheduled
-  // buffers: there is no boundary between them to slip a sample at, and no
-  // cursor to re-anchor when a refill runs late, which is what used to click.
-  // `step` resamples the DSP's rate into the context's; at a ratio of 1 the
-  // interpolation degenerates to a copy. Underrun holds the last sample rather
-  // than dropping to zero — at 8 kHz a stall is over in a block or two, and a
-  // click is worse than a briefly frozen tone.
-  // ONE queue and ONE cursor carrying both channels, not two resamplers. The
-  // two sides are the same clock — they were written at the same positions and
-  // must leave at the same positions — and two cursors stepping independently
-  // would accumulate different rounding and walk apart, which is the same class
-  // of fault as the re-anchoring that used to click. `next()` advances the
-  // cursor once and fills both channels from it; a queue entry is {l, r}, two
-  // arrays of equal length.
+  // One ScriptProcessor pulling the bus as a stream (scheduled buffers clicked),
+  // with ONE queue and ONE cursor for both channels so they cannot walk apart.
+  // `step` resamples to the context rate; underrun holds the last sample.
   _makeSink() {
     if (this.sink || !this.ctx.createScriptProcessor) return;
     const step = SR / this.ctx.sampleRate;
@@ -1343,28 +973,14 @@ const monitor = {
   _startPump() {
     if (!this.pumpTimer) this.pumpTimer = setInterval(() => this._pump(), BUS_PUMP_MS);
   },
-  // Hand the sink everything up to a short lead ahead of the play position. When
-  // there is nothing to hand it to — no sink yet, or a context the autoplay
-  // policy will not start — the frontier still advances, so the bus stays
-  // coherent for the scope and no backlog can build up to be dumped on the
-  // visitor's first touch later.
+  // Hand the sink up to a short lead past the play position; with no sink the
+  // frontier still advances, so no backlog builds.
   _pump() {
     const end = this.playPos() + BUS_POST_LEAD;
     if (end <= this.postFrontier) return;
-    // Zero anything no writer has claimed, before reading it out.
-    //
-    // The ring is only cleared by _reserve(), and _reserve() only runs from
-    // _mix() — so while SOMETHING is writing (a carrier, a clip) the span ahead
-    // is always freshly zeroed and this line is a no-op. The moment nothing is
-    // writing it stops being one: busCleared stops advancing, and the pump reads
-    // back whatever was in the ring the last time round and sounds it again,
-    // looping every BUS_LEN. Nothing ever left the bus unattended before — a
-    // hang-up reset it in the same tick the carrier stopped — so this could not
-    // show until a tone had to outlive the call that caused it.
-    //
-    // Safe against a writer that is ahead: _mix() reserves before it writes, so
-    // busCleared is always >= the end of anything written, and _reserve() is an
-    // early return whenever that is past `end`.
+    // Zero what no writer claimed: with nothing writing, the ring would replay
+    // its old contents every BUS_LEN. _mix() reserves before writing, so this
+    // never clears live audio.
     this._reserve(end);
     if (this.sink && this.ctx && this.ctx.state === 'running') {
       const n = Math.min(end - this.postFrontier, BUS_LEN);
@@ -1409,12 +1025,9 @@ const monitor = {
     this._applyGain();          // snap back to the current enabled/muted level
   },
 
-  // A call's worth of bus. Absolute positions restart from zero, so everything
-  // holding one is rebased with it — including a clip that is still sounding.
-  // A hang-up ends the call but must NOT cut an extension clip mid-playback;
-  // that used to come free from the clip owning a separate graph node, and now
-  // has to be said. What is already inside the sink bridges the rebase, so the
-  // queue is only flushed when there is nothing being carried across.
+  // Absolute positions restart at zero, rebasing a clip still sounding (an
+  // extension clip outlives a hang-up); the sink queue is flushed only when
+  // nothing carries across.
   reset() {
     const now = Math.max(this.postFrontier, this.playPos());
     const carry = [];
@@ -1435,15 +1048,9 @@ const monitor = {
     }
   },
 
-  // ── What the scope reads ──────────────────────────────────────────────────
-  // The window ending at the play position: exactly the samples leaving the
-  // speaker now, carrier and tones together, because the bus is where they were
-  // mixed. There is no second source and no branch — muted, suspended or
-  // playing, this is the same read.
-  // The SUM of the pair, which is the signal on the line. Panning only decides
-  // which ear a direction leaves by; it is not information the scope should
-  // show, and because the pan gains sum to 1 this read returns exactly what the
-  // single ring returned before — the trace does not move by a sample.
+  // ── What the scope reads ───────────────────────────────────────────────────
+  // The window ending at the play position, as the sum of the pair: the signal
+  // on the line, muted or not.
   readTimeDomain(out) {
     const start = this.playPos() - out.length;
     for (let i = 0; i < out.length; i++) {
@@ -1483,26 +1090,15 @@ const monitor = {
 let scopeData = new Float32Array(2048);
 let scopeSmoothPeak = 0.2;
 
-// Spectrum analyser — frequency-domain bars drawn behind the scope trace.
-// Reuses the same AnalyserNode (fftSize 2048 → 1024 frequency bins). Bars are
-// grouped into a fixed set of bands, log-spaced across the useful band, with
-// per-band peak-hold caps that decay slowly (the little floating ticks in the
-// reference images). Colour ramps dim-yellow → orange → red by height only, so
-// it never competes with the green trace superimposed on top.
+// Spectrum: log-spaced bands with slowly decaying peak caps, coloured by height
+// only so it never competes with the green trace.
 const SPEC_BANDS = 48;
 let specData = new Uint8Array(1024);   // sized properly once the analyser exists
 let specPeaks = new Float32Array(SPEC_BANDS);   // 0..1 peak-hold per band
 let specVals  = new Float32Array(SPEC_BANDS);   // 0..1 smoothed level per band
 function sizeScope() {
-  // The scope's display size is set purely in CSS, so this only matches the
-  // canvas backing store to it.
-  //
-  // That size is no longer a pure function of the viewport: on desktop the
-  // scope now fills the header's height and derives its width from that (see
-  // #scope in index.html), so it also changes whenever the control column
-  // reflows — a wrapped button row, a longer BBS name, a font that loads late.
-  // A window-resize hook cannot see any of those, hence the ResizeObserver
-  // below; this stays idempotent so both paths can call it freely.
+  // Match the backing store to the CSS size, which on desktop follows the
+  // header's height (hence the ResizeObserver below as well as resize).
   const dpr = window.devicePixelRatio || 1;
   const w = Math.round(scopeCanvas.clientWidth  * dpr);
   const h = Math.round(scopeCanvas.clientHeight * dpr);
@@ -1682,13 +1278,8 @@ function drawBpsReadout(w, h) {
 
 function drawScope() {
   requestAnimationFrame(drawScope);
-  // Hidden by a collapse, the canvas is display:none but keeps its backing
-  // store, so the dimension check below would not catch it — bail rather than
-  // spend a frame drawing into something nobody can see. The test is the
-  // rendered truth (offsetParent) rather than the `scopeCollapsed` flag,
-  // because the collapse is a mobile-only CSS rule while the flag is stored
-  // per browser: a desktop window carrying a stored collapse still SHOWS the
-  // scope, and must therefore still draw it.
+  // A collapsed scope keeps its backing store: test the rendered state, since
+  // the stored flag only applies on mobile.
   if (scopeCanvas.offsetParent === null) return;
   const w = scopeCanvas.width, h = scopeCanvas.height;
   if (!w || !h) return;
@@ -1742,23 +1333,10 @@ function drawScope() {
 sizeScope();
 requestAnimationFrame(drawScope);
 
-// ─── Collapsing the scope (mobile) ───────────────────────────────────────────
-// On a phone the scope owns a full-width row of the header, which is real
-// estate the terminal would rather have. A long press folds it away to a thin
-// strip that still reports carrier — green up, grey down — deliberately shaped
-// like the page-grab bar under the terminal, since it is the same kind of
-// object. A tap on the strip brings the scope back: the strip has no other
-// purpose, so requiring a second long press would only be symmetry for its own
-// sake, and it is a small target to hold steady.
-//
-// Touch only, and only below the mobile breakpoint. On desktop the header has
-// height the terminal does not want (that is the point of the sizing rework
-// above), so there is nothing to reclaim, and a mouse has no long press.
-//
-// The state is persisted and applied at startup, but is NOT re-applied on a
-// breakpoint crossing — the CSS simply stops hiding the scope above 640px, so
-// a rotated phone or a resized window shows the scope again and remembers the
-// collapse for when it goes back to narrow.
+// ─── Collapsing the scope (mobile) ─────────────────────────────────────────
+// A long press folds it to a thin carrier strip (green up, grey down); a tap
+// brings it back. Touch and narrow screens only. Persisted, but the CSS shows
+// the scope above 640px whatever the flag.
 const SCOPE_HOLD_MS = 500;
 let scopeCollapsed = prefs.get('scopeCollapsed') === true;
 function applyScopeCollapsed() {
@@ -1834,15 +1412,12 @@ function termEcho(str) {
 // detection, &C1 DCD follows carrier.
 const MODEM_INIT = 'AT M1 Q0 E1 X4 &C1';
 
-// Per-protocol modulation-select command, keyed by the exact <select> option
-// value. V.250's +MS=<carrier>,<automode>,<min_tx_rate>,<max_tx_rate>[,<min_rx_rate>,
-// <max_rx_rate>], as THIS end (the caller) would be given it; the rx pair only where
-// the directions differ (V.23, V.90). The menu's choice is the modem's highest: with
-// automode (V.8) it may settle on any lower modulation down to <min>, as a consumer
-// modem does, so <min> is 300; msCommandsFor() writes automode 0 and the carrier's
-// own lowest rate for a protocol this site starts without V.8. Bell 103 is 0 always
-// (V.8 has no bit for it). Name only options the menu offers: a resolved command
-// sets the <select>, and a key with no <option> would leave it blank.
+// Per-protocol V.250 +MS=<carrier>,<automode>,<min_tx_rate>,<max_tx_rate>
+// [,<min_rx_rate>,<max_rx_rate>] for this end, keyed by <select> value; the rx
+// pair only where the directions differ (V.23, V.90). With automode (V.8) the
+// modem may settle as low as <min>, 300. msCommandsFor() writes automode 0 and
+// the carrier's lowest rate where the site skips V.8; Bell 103 is always 0.
+// Name only options the menu has, or the <select> goes blank.
 const MS_COMMANDS = {
   'Bell103':    'AT+MS=B103,0,300,300',
   'V21':        'AT+MS=V21,1,300,300',
@@ -1866,8 +1441,7 @@ const MS_RATES = { Bell103: [300], V21: [300], V22: [1200], V22bis: [1200, 2400]
 const MS_LADDER = ['V90', 'V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21'];
 
 /**
- * MS_COMMANDS as this site runs them: automode 0, and the carrier's own lowest
- * rate, where a call starts without V.8.
+ * MS_COMMANDS as this site runs them (automode 0 where it skips V.8).
  * @param {string[]} skipV8  protocols the site starts without V.8
  * @returns {Object<string,string>} option value ⇒ canonical AT string
  */
@@ -1930,36 +1504,17 @@ function echoMSCommand(sel) {
   if (cmd) termEcho(`\r\n${cmd}\r\nOK\r\nAT+ES=${esFieldsFor(sel, WEB_SKIP_V42)}\r\nOK\r\n${ds}`);
 }
 
-// ─── AT command parsing (pure) ───────────────────────────────────────────────
-// Offline, the terminal is a modem command line. What it accepts is deliberately
-// narrow — this is period *show*, not an emulator — and everything outside that
-// set gets the same answer a real modem gives: ERROR.
-//
-// These shapes are recognised, and nothing else:
-//
-//   1. `AT` plus any run of the cosmetic no-op tokens below, spaced or not
-//      (`AT`, `ATM1`, `AT M1 Q0`, `ATM1Q0E1X4&C1`) → OK, nothing changes.
-//      Only these exact tokens: no other value of any of them (`M0`, `X3`) and
-//      no other register. They are decoration, so a table of five is honest and
-//      a parser that pretended to accept variants would not be.
-//   2. `AT+MS=<carrier>[,<automode>[,<min>[,<max>]]]` → selects the modulation
-//      and, for the calls that follow, how the modem uses it. Omitted fields are
-//      the site's (msCommandsFor). Automode 1 is V.8, offering the carrier and
-//      those below it down to <min>; 0 is the carrier alone without V.8, an
-//      ERROR for V.34 and V.90 (their start-up is V.8), and 1 is an ERROR for
-//      Bell 103 (V.8 has no bit for it). <max> is one of the carrier's own rates
-//      (V.34's caps it), <min> a rate of what may be offered, not above <max>.
-//      V.23's and V.90's rate fields are their table strings'. Anything else
-//      (a rate a carrier does not have, a token we do not implement) is ERROR.
-//   3. `ATZ` → the modem-bypass entry (Telnet · max speed).
-//   4. `ATDT <host>[:<port>]` → set the destination and dial it. Port defaults
-//      to 23. The host is validated with the same rule the share link uses: a
-//      bare hostname or IP literal, never a URL.
-//   5. `AT+ES=<fields>` / `AT+ES?` (V.250 6.5.1) → reported as 'es'; the caller
-//      holds them against what the selected protocol runs (esFieldsFor).
-//      `AT+ER` / `AT+DR` set and read the reports given before CONNECT.
-//
-// Pure string work over an MS table passed in, so tools/tests/attest.js can drive it.
+// ─── AT command parsing (pure, for attest) ─────────────────────────────────
+// Offline the terminal is a modem command line, deliberately narrow; anything
+// else is ERROR.
+//   1. `AT` plus the cosmetic tokens below, spaced or not → OK.
+//   2. `AT+MS=<carrier>[,<automode>[,<min>[,<max>]]]` → modulation and how
+//      calls use it; omitted fields are the site's. Automode 0 is ERROR for
+//      V.34/V.90 (V.8 start-up), 1 for Bell 103. Rates must be the carrier's.
+//   3. `ATZ` → modem bypass (Telnet · max speed).
+//   4. `ATDT <host>[:<port>]` → dial; port 23; the share link's host rule.
+//   5. `AT+ES=` / `AT+ES?` (V.250 6.5.1) → 'es'; `AT+ER` / `AT+DR` set and
+//      read the pre-CONNECT reports.
 const AT_NOOP_TOKENS = ['&C1', 'M1', 'Q0', 'E1', 'X4'];
 
 /**
@@ -2013,12 +1568,8 @@ function parseATCommand(line, msCommands) {
   const dial = body.match(/^\s*d\s*t\s*(.+)$/i);
   if (dial) {
     const dest = dial[1].trim().replace(/;$/, '').trim();
-    // `ATDT RANDOM` is the typed form of the directory's Random entry: it draws
-    // a board and dials it. It shadows a host literally called "random", which
-    // is not a real destination anyone can reach — a bare label with no dot is
-    // not a routable name on the public internet — so nothing is lost. The
-    // parser stays pure: it only reports that a draw was asked for, and the
-    // caller (which owns the directory) makes it.
+    // `ATDT RANDOM` draws a board (a dotless "random" is not routable); the
+    // caller, which has the directory, draws.
     if (/^random$/i.test(dest)) return { k: 'dial', random: true };
     if (/^sips?:\S+@\S+$/i.test(dest)) return { k: 'dial', host: dest, port: 'sip' };
     const m = dest.match(/^([A-Za-z0-9._-]+)(?::(\d{1,5}))?$/);
@@ -2083,14 +1634,8 @@ const DTMF = {
   '7': [852, 1209], '8': [852, 1336], '9': [852, 1477],
   '*': [941, 1209], '0': [941, 1336], '#': [941, 1477],
 };
-// Tones are RENDERED to PCM rather than built from OscillatorNodes, so the call
-// progress audio is samples like everything else and monitor.playClip() can be
-// the one way anything reaches both the speaker and the oscilloscope. An
-// oscillator exists only inside a running AudioContext and can therefore be
-// heard but never seen; a rendered buffer is available to the scope whether the
-// context is running or not. The sequence is still handed to the graph in ONE
-// pre-scheduled buffer, so "stop dialling" still cannot mean "stop scheduling"
-// and nothing about the audible timing changes.
+// Tones are rendered PCM, not oscillators, so they reach the scope through
+// playClip() whether or not the context runs.
 const tones = {
   // Write a two-frequency tone into `out` at `off` samples, for `dur` seconds.
   // Short attack/release envelope avoids clicks. Returns the sample index after
@@ -2113,25 +1658,9 @@ const tones = {
   secs(s) { return Math.round(s * SR); },
 };
 
-// ─── Dial tone while the destination is being resolved ───────────────────────
-//
-// The name is resolved by the server, and until that answers there is nothing to
-// DTMF — no IP, no digits. That used to mean SILENCE: the user pressed Connect
-// and heard nothing at all until the answer came back, and on a name that does
-// not resolve, nothing until the reorder tone. A phone does not behave that way.
-// You lift the handset and the exchange gives you dial tone immediately; it is
-// what tells you the line is alive while you have not dialled yet.
-//
-// So the tone now starts when the call does, and the digits follow when there is
-// something to dial. On the ordinary fast lookup this sounds exactly as it
-// always did — the tone is simply held for the same second the sequence used to
-// begin with (DIALTONE_MIN_MS), then cut for the DTMF. On a slow lookup it keeps
-// going for as long as the wait lasts, which is the feedback that was missing.
-//
-// One clip, not a chained loop: the ring is BUS_LEN (8 s) and a clip longer than
-// that would wrap and overwrite itself in _mix. Six seconds covers any lookup
-// worth waiting for, and past that the tone ends on its own release rather than
-// being cut — a lookup still running at six seconds is about to fail anyway.
+// ─── Dial tone while the destination resolves ──────────────────────────────
+// Tone starts with the call, as an exchange's does, and the DTMF follows the
+// lookup. One clip under the 8 s ring (a longer one would wrap in _mix).
 const DIALTONE_S = 6.0;          // the longest wait this covers, under BUS_LEN
 const DIALTONE_MIN_MS = 1000;    // the beat the sequence always opened with
 const DIALTONE_BUSY_GAP_MS = 250;// silence between a cut dial tone and reorder
@@ -2140,14 +1669,8 @@ let dialToneClip = null;
 let dialToneAt = 0;
 let resolveDeadline = null;
 
-// The browser's own deadline on the lookup, and it is a BACKSTOP rather than the
-// mechanism: config/site.json's resolveTimeoutMs is what actually bounds it, and
-// is meant to be well under this. This exists so that the caller can never be
-// left listening to nothing whatever the server does — if no answer has arrived
-// while there is still dial tone to cover it, the call is over as far as this
-// page is concerned. Deliberately shorter than DIALTONE_S: the tone must still
-// be playing when this fires, or the silence it exists to prevent has already
-// happened.
+// The browser's backstop on the lookup (site.json's resolveTimeoutMs is the
+// real bound), shorter than the tone so the caller never hears silence.
 const RESOLVE_DEADLINE_MS = 5500;
 
 function startDialTone() {
@@ -2167,14 +1690,7 @@ function stopDialTone() {
   if (resolveDeadline) { clearTimeout(resolveDeadline); resolveDeadline = null; }
 }
 
-/**
- * Run `fn` once the dial tone has had its minimum beat.
- *
- * A lookup that answers in 20 ms would otherwise clip the tone to a blip, which
- * reads as a fault rather than as a dial tone. Waiting out the remainder makes
- * the common case sound exactly like the fixed one-second lead the sequence used
- * to carry, and costs nothing on a slow lookup, where the time is long past.
- */
+/** Run `fn` once the dial tone has had its minimum beat, so a fast lookup is not a blip. */
 function afterDialTone(gen, fn) {
   const held = dialToneClip ? performance.now() - dialToneAt : DIALTONE_MIN_MS;
   const wait = Math.max(0, DIALTONE_MIN_MS - held);
@@ -2182,11 +1698,9 @@ function afterDialTone(gen, fn) {
   setTimeout(() => { if (callLive(gen)) fn(); }, wait);
 }
 
-// Play the full US dial sequence for the resolved IP, then resolve the returned
-// promise so the caller can start the modem handshake. Sequence: dial tone (now
-// played by the caller while the name was being resolved, hence `leadSecs`) →
-// DTMF for each IP digit (fast) → ~500ms pause → ~1s single ringback → ~250ms
-// pause → answer click → ~250ms pause. All audio-clock scheduled.
+// The US dial sequence for the resolved IP: (dial tone already playing, hence
+// `leadSecs`) → DTMF per digit → 500 ms → one ringback → 250 ms → answer click
+// → 250 ms, then resolve so the caller starts the handshake.
 function playDialSequence(ip, leadSecs = 1.0, onRing = null, ring = true) {
   monitor.ensure();
   const digits = String(ip).replace(/\D/g, '');
@@ -2221,27 +1735,10 @@ function sipDialDigits(d) {
   return /^[\d.]+$/.test(d.host) ? d.host.replace(/\D/g, '') : null;
 }
 
-// Reorder — "fast busy" — 480+620 Hz, 0.25 s on, 0.25 s off.
-//
-// This is the ONE answer to a call that did not go through, whatever the reason:
-// the board refused, timed out, could not be resolved, was not in the directory
-// when bypass required it, or was already carrying as many callers from here as
-// this server will hold. The server does not say which, deliberately — a
-// different message per cause is a scanning oracle, and the operator's log still
-// records the real one.
-//
-// Reorder rather than true busy (0.5 s cadence): busy means "that line is
-// engaged", reorder meant "the network could not complete your call", and it is
-// the one people recognise as something-went-wrong.
-//
-// Hearing it after CONNECT is slightly unrealistic, because the modem has
-// already answered by the time the proxy tries the board — the BBS is not
-// dialled until carrier is up, so that a board's own "press a key" timeout does
-// not run through the whole handshake. Switchboards did exactly this, and it is
-// a better trade than dialling the board early.
-//
-// Its own clip kind, not 'progress': a hang-up silences the dial sequence, and
-// this tone has to outlive the hang-up that follows it.
+// Reorder (fast busy), 480+620 Hz, 0.25 s on / off: the one answer to any
+// failed call, since a per-cause answer is a scanning oracle. It can follow
+// CONNECT, because the board is dialled only once carrier is up. Its own clip
+// kind, to outlive the hang-up after it.
 const REORDER_CYCLES = 4;                       // 4 × (0.25 on + 0.25 off) = 2 s
 function playReorder() {
   monitor.ensure();
@@ -2256,15 +1753,10 @@ function playReorder() {
   return (i / SR + BUS_WRITE_LEAD / SR) * 1000;
 }
 
-// ─── Extension pickup ────────────────────────────────────────────────────────
-// Simulates someone lifting an extension phone on the same line mid-call: a
-// pre-baked voiceband clip (8 kHz mono, public/extension.pcm) is mixed onto the
-// PCM in BOTH directions, exactly as room audio would couple onto the shared
-// pair. Because it's added to the samples each demodulator sees, the carrier
-// disruption, scope/spectrum reaction, speaker noise, and any resulting carrier
-// loss all emerge naturally from the DSP — nothing special-cased — so this keeps
-// behaving realistically as the protocols improve. Offset is derived from the
-// wall clock so both directions sample the same instant of the clip.
+// ─── Extension pickup ──────────────────────────────────────────────────────
+// Someone lifting an extension mid-call: public/extension.pcm (8 kHz) is mixed
+// into the PCM both ways, so its effect on the carrier comes from the DSP
+// itself. The offset comes from the wall clock, so both directions agree.
 const extension = {
   buf: null, loading: null,
   active: false,   // disruption in progress: mix into the DSP sample streams
@@ -2298,11 +1790,7 @@ const extension = {
       this._play(b);
     });
   },
-  // Mixed onto the bus as its own clip, so it is audible + on the scope on its
-  // own and survives a carrier drop (and never double-counts, since the modem's
-  // own audio feeds the bus clean). Its length is what ends it: a clip is
-  // samples, not a node, so there is nothing to wait for an `ended` event from
-  // and nothing that stops arriving when the context cannot run.
+  // Its own clip on the bus, so it outlives a carrier drop; its length ends it.
   _play(b) {
     monitor.ensure();
     const clip = monitor.playClip(b, 0, 'handset');
@@ -2355,14 +1843,9 @@ let ws = null, dsp = null, carrier = false;
 let rxBuf = null;
 
 /**
- * One frame of received audio into the demodulator and onto the local bus.
- *
- * Lifted out of sock.onmessage unchanged so the buffered and unbuffered paths
- * cannot drift: whatever this does, both do. The monitor is fed HERE rather
- * than on arrival so the oscilloscope and the demodulator are looking at the
- * same instant of the line — feed() re-anchors its own write cursor, so the rx
- * trace simply sits the buffer's depth behind the tx trace, which is what a
- * delayed link actually looks like.
+ * One received frame to the demodulator and the bus, shared by the buffered and
+ * unbuffered paths. Fed to the monitor here, so the scope shows what the
+ * demodulator hears.
  */
 function deliverRx(f32) {
   // Inject extension audio into the incoming stream the demod sees (corrupts
@@ -2401,20 +1884,10 @@ function updateListenUI() {
   listenBtn.title = `Speaker: ${LISTEN_LABEL[monitor.mode]}`;
 }
 
-// The status line is one of the two rows fitBar() measures, and it is the one
-// whose width changes most often, so every write re-balances the bar.
-// ── Handshake signal labels ─────────────────────────────────────────────────
-// What the status line calls each signal the DSP reports through its `phase`
-// event. The DSP reports every state it enters, named as the Recommendations
-// name it; THIS TABLE IS THE CURATION — a signal with no entry here is not
-// shown at all. That is deliberate rather than lazy: several Phase 2 steps are
-// 10-40 ms long (the tone reversals, the turnarounds) and a status line that
-// tried to show them would flicker illegibly, and the waits are not signals at
-// all. What is left is the sequence a listener can actually follow.
-//
-// Format is the spec's own name, then a terse gloss — the name is what matches
-// the Recommendation and an annotated spectrogram, the gloss is what makes it
-// followable without one.
+// The status line's width changes most, so every write re-balances fitBar().
+// ── Handshake signal labels ────────────────────────────────────────────────
+// The curation of the DSP's `phase` events: a signal with no entry is not
+// shown (10-40 ms steps would flicker). The spec's name, then a gloss.
 const HANDSHAKE_LABELS = {
   // V.8 (§6, §7) — the negotiation every protocol but V.29 runs
   CI:       'CI — calling',
@@ -2562,16 +2035,9 @@ function modemWrite(strOrBytes) {
   // keyboard) arrive here, so this one branch covers them. During a dial the
   // line is neither up nor idle — swallow keys as before.
   if (!carrier) { if (!dialing) atInput(strOrBytes); return; }
-  // A STRING IS TEXT; A Uint8Array IS BYTES. Text is encoded for whatever the
-  // board is drawn against, bytes go out untouched — which is what the two
-  // deliberate raw-byte callers need (a menu-key click sends the cell's own
-  // byte, and Alt+numpad is somebody naming a byte by its number). Before
-  // PETSCII the two were the same thing and the distinction did not exist.
-  //
-  // The encoding lives HERE because this is where the input paths meet: the
-  // physical keyboard, the on-screen keyboard and the paste box all arrive at
-  // this function, and all three had the same bug. It is below the !carrier
-  // branch on purpose — the AT command line is ours and stays ASCII.
+  // A string is text, encoded for the board's charset; a Uint8Array is bytes,
+  // sent as is (menu-key clicks, Alt+numpad, transfers). Every input path meets
+  // here, below the AT line's branch, which stays ASCII.
   const bytes = (typeof strOrBytes === 'string')
     ? (activeFont && activeFont.emulation === 'petscii'
         ? petsciiEncode(strOrBytes)
@@ -2603,11 +2069,8 @@ function feedTerminal(bytes) {
   // it is what starts a ZMODEM download by itself — but it only ever observes,
   // so it can never eat a byte the terminal was going to draw.
   if (xferActive()) { xferFeed(bytes); return; }
-  // A transfer that ended — finished or aborted — leaves the board's remaining
-  // blocks in flight, and drawing those is what turns a failed download into a
-  // corrupted screen. Swallow them, but stop the moment the board goes back to
-  // TEXT, so its own "*** DOWNLOAD ABORTED ***" is not eaten with them. The
-  // window is a backstop for a board that says nothing afterwards.
+  // After a transfer, swallow the board's in-flight blocks until it talks text
+  // again; the window is a backstop.
   if (xferDrainUntil) {
     if (Date.now() > xferDrainUntil) {
       xferDrainUntil = 0;
@@ -2632,23 +2095,12 @@ function feedTerminal(bytes) {
   updateScrollRail();      // new output lengthens the ring
 }
 
-// ─── File transfer ───────────────────────────────────────────────────────────
-// The engines are in public/xfer.js and know nothing about this page: bytes in
-// through feed(), bytes out through send(), every timeout measured against a
-// clock the host passes in. What lives here is the three things only the page
-// can supply — the transport, the flow control, and where a finished file goes.
-//
-// TRANSPORT. modemWrite() with a Uint8Array, which is the RAW byte path that
-// already existed for a menu-key click and Alt+numpad. A transfer must never
-// reach the string branch: that one encodes for the board's charset, and a
-// PETSCII board would have every block re-mapped on the way out.
-//
-// FLOW CONTROL is the mirror of server.js's modemFlow(), and it is not
-// optional. Handing a 10 MB file to dsp.write() in one go grows
-// FskModulator._bits until V8 refuses the array — the crash that took down a
-// production instance, this time in the tab. The DSP reports what it still has
-// to send, so the depth is MEASURED here exactly as it is there rather than
-// predicted from a rate.
+// ─── File transfer ─────────────────────────────────────────────────────────
+// The engines (xfer.js) know nothing of the page. This supplies the transport
+// (modemWrite() with a Uint8Array, never the charset-encoding string path),
+// where a finished file goes, and flow control mirroring server.js's
+// modemFlow(): the DSP's measured backlog, or a big file grows its transmit
+// queue until V8 refuses the array.
 const Xfer = window.Xfer;
 const xferSniffer = new Xfer.Sniffer();
 let xfer = null;            // the live transfer, or null
@@ -2660,14 +2112,7 @@ let xferDrainUntil = 0;     // swallow the tail of an ended transfer until this
 let xferTail = null;        // X/YMODEM's frame-aware drain for that tail
 const XFER_DRAIN_MS = 4000;
 
-/**
- * Is this chunk the board talking again, rather than the tail of a transfer?
- *
- * Block data is arbitrary bytes; a menu redraw is printable ASCII, CR, LF and
- * ESC sequences. The test is deliberately loose in the direction that matters —
- * a few stray bytes drawn is a much better failure than a swallowed message
- * telling the user what went wrong.
- */
+/** Is this the board talking again? Loose on purpose: better a few stray bytes drawn than a message swallowed. */
 function looksLikeText(b) {
   if (!b.length) return false;
   let good = 0;
@@ -2703,16 +2148,9 @@ function xferFeed(bytes) {
   try { xfer.feed(bytes); } catch (e) { xferAbort(String(e)); }
 }
 
-// ─── Diagnostic capture ──────────────────────────────────────────────────────
-// `?xferdebug=1` records the raw bytes of a transfer in BOTH directions and
-// hands them back as a file when it ends. Off by default and allocating nothing
-// when off, because a 10 MB download would otherwise be held twice.
-//
-// This exists because the failures that matter here are the ones a harness
-// cannot reach. YMODEM-G's re-offer bug was invisible over a pipe and obvious in
-// thirty seconds of a real board's bytes; the next one will be the same, and a
-// capture is what this repo has always used to close that gap —
-// bell103-capture.wav and wordbbs-petscii.bin are the precedents.
+// ─── Diagnostic capture ────────────────────────────────────────────────────
+// `?xferdebug=1` records a transfer's bytes both ways and saves them at the end;
+// off, it allocates nothing. Real-board failures are what a harness misses.
 const xferLog = new URLSearchParams(location.search).get('xferdebug') === '1'
   ? [] : null;
 function xferLogPush(dir, bytes) {
@@ -2800,18 +2238,9 @@ function xferDone(got, mode, protocol) {
 }
 
 /**
- * Hand a received file to the browser.
- *
- * showSaveFilePicker() is a real Save As and is Chromium-only; everywhere else
- * a Blob and a download attribute is the whole of what a page is allowed to do,
- * and the file lands in the Downloads folder. Both are offered rather than one,
- * because the fallback is what every Firefox and Safari visitor gets.
- *
- * XMODEM carries no filename and no exact length — it has no header to put them
- * in — so the name is minted from the board and the clock. That is the
- * protocol's own limitation and not something to prompt about: a dialogue
- * asking a visitor to name a file they have not seen yet is worse than a name
- * they can change in their own Downloads folder.
+ * Hand a received file to the browser: showSaveFilePicker() where it exists
+ * (Chromium), else a Blob download. XMODEM carries no name, so one is minted
+ * from the board and the clock.
  */
 function saveIncoming(file, protocol) {
   const name = file.name || xferDefaultName(protocol);
@@ -2838,13 +2267,8 @@ function xferDefaultName(protocol) {
   return `${protocol}-${who}-${stamp}.bin`;
 }
 
-// What the sniffer saw. A ZMODEM announcement STARTS a download — that is the
-// behaviour every terminal has had for thirty years and the reason a ZMODEM
-// download needs no button at all. A run of C/NAK/G only pre-selects the
-// protocol: the board is waiting for an upload and we do not have the file yet.
-// The panel owns these; the transfer layer only calls them. Declared here and
-// assigned inside bbsPanel() so this half has no DOM knowledge at all — the
-// same split the rest of this file keeps between a feature and its controls.
+// A ZMODEM announcement starts a download; C/NAK/G polls only pre-select the
+// upload protocol. Assigned inside bbsPanel(), so this half has no DOM.
 let xferShowPanel = () => {}, xferProgress = () => {},
     xferPanelDone = () => {}, xferMarkOffer = () => {};
 
@@ -2934,11 +2358,8 @@ function atInput(strOrBytes) {
   return used;
 }
 
-// Point the canonical #host/#port at a typed destination and make the control
-// show it. Same reasoning as the shared-link path: if the directory has the
-// board, select it there; if it doesn't, the manual field is the only control
-// that can display it. The destination is stored (the user chose it), the
-// display mode is not.
+// Point #host/#port at a typed destination (stored) and show it: the directory
+// if it has the board, else the manual field.
 function applyDialDest(host, port) {
   hostEl.value = host; portEl.value = port;
   saveDest();
@@ -2953,8 +2374,7 @@ function applyDialDest(host, port) {
 }
 
 /**
- * The V.250 reports a modem gives before CONNECT, as enabled by AT+ER and AT+DR
- * (6.5.5, 6.5.6): the error control and the compression the call negotiated.
+ * The V.250 reports before CONNECT enabled by AT+ER and AT+DR (6.5.5, 6.5.6).
  * @param {{errorControl?:string, compression?:string|null}} info  the connect info
  * @param {boolean} er  AT+ER=1
  * @param {boolean} dr  AT+DR=1
@@ -3026,22 +2446,14 @@ function runATCommand(line) {
   }
 }
 
-// Bumped on every Connect AND every teardown, and captured by everything
-// connect() schedules. Anything that comes back late — the dial-sequence
-// promise, a socket handler, startModem — compares its captured value and does
-// nothing if the call it belongs to is over. Without it a hang-up mid-dial
-// leaves ~3 s of scheduled audio and a pending promise that still starts a
-// modem, and a fast hang-up-and-redial has the OLD socket's onclose running
-// cleanup() over the NEW call.
+// Bumped on every Connect and teardown; anything connect() schedules checks it
+// and does nothing once its call is over (a late promise, an old onclose).
 let callGen = 0;
 const callLive = (gen) => gen === callGen;
 
 function connect(opts) {
-  // Whichever control is on screen is the one that says where this call goes, so
-  // reconcile the canonical host/port to it before reading them. In manual mode
-  // the field may not have blurred (its `change` never fired); in directory mode
-  // the select may be displaying a board that nothing has told #host/#port
-  // about, because re-picking the option it already sits on fires no event.
+  // Reconcile #host/#port to whichever control is on screen: an unblurred field,
+  // or a select re-picked on the option it sat on (no event).
   if (manualMode) commitHostPort(); else commitBBSSelection();
   const host = hostEl.value.trim(), port = portEl.value.trim() || '23';
   if (!host) return;
@@ -3105,11 +2517,7 @@ function connect(opts) {
   }
   updateListenUI();
   setCallUI(true); extBtn.disabled = true; protocolEl.disabled = true;
-  // The heart appears as soon as dialling starts, not on carrier. The
-  // destination is already fixed by this point (the controls are locked for the
-  // duration of the call), so there is nothing ambiguous about what it would
-  // favourite — and a board worth keeping is often one you decide about while
-  // waiting for it to answer, or one that never answers at all.
+  // The heart shows from dialling: the destination is fixed by now.
   showFavButton(true);
   cancelReadyStatus();             // a new call outranks a pending idle restore
   setStatus('opening link…'); setLed('neg');
@@ -3152,13 +2560,8 @@ function connect(opts) {
                             ...windowSize() }));
     simStep('handshake');
     dsp = new ModemDSP('originate');
-    // Built with the modem and torn down with it, so the depth is always paid
-    // fresh at the start of a call and never carries a previous one's tail.
-    // Well before Phase 2, which matters: §11.2.1.2.4's round trip delay is
-    // measured once, at the reversal exchange, and a buffer still filling at
-    // that moment would put delay into the link that the bounds sized off that
-    // measurement do not know about. Steady before it is measured, or worse
-    // than nothing — see rxjitter.js.
+    // Built with the modem, so its depth is steady before Phase 2 measures the
+    // round trip.
     rxBuf = RX_JITTER_BLOCKS > 0
       ? new RxJitter({ depthBlocks: RX_JITTER_BLOCKS, deliver: deliverRx })
       : null;
@@ -3208,14 +2611,10 @@ function connect(opts) {
       if (label) setStatus(label);
     });
     dsp.on('data', (buf) => feedTerminal(new Uint8Array(buf)));
-    // ── The other half of a simulated call ────────────────────────────────
-    // An answer-side modem, here rather than on the server. The two are wired
-    // audio to audio, so the handshake is a real handshake and the carrier a
-    // real carrier; the board's payload is written into THIS modem and arrives
-    // at the terminal by being demodulated out of it, which is what makes a 300
-    // bps simulated call take exactly as long to paint a screen as a 300 bps
-    // call. Its own `data` event is this tab's keystrokes coming back around and
-    // is dropped: they have already gone to the board over the socket.
+    // ── The other half of a simulated call ─────────────────────────────────
+    // An answer-side modem in the tab, wired audio to audio: the board's
+    // payload is demodulated out of it, so a simulated call paints at the real
+    // rate. Its `data` (our own keystrokes) is dropped.
     if (simulated) {
       simDsp = new ModemDSP('answer');
       simDsp.on('audioOut', (f32) => {
@@ -3249,13 +2648,8 @@ function connect(opts) {
   }
 
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  // Held locally as well as module-wide: a stale handler that tested the call
-  // generation and then closed the module-level `ws` would close the CURRENT
-  // call's socket, because onclose fires asynchronously.
-  // Dial tone from the moment the handset is lifted, not from the moment the
-  // answer comes back. This covers the WebSocket opening as well as the lookup —
-  // both were silent before. Bypass places no call and so gets no tone, the same
-  // reason it has no DTMF and no ringback.
+  // Held locally: a stale handler closing the module-level `ws` would close the
+  // current call. Dial tone from the handset lift (bypass places no call, so none).
   dialToneClip = null;
   if (linkMode === 'modem' || sipCall) startDialTone();
   // A SIP dial lifts the handset too: dial tone, its digits, then the dial.
@@ -3334,17 +2728,11 @@ function connect(opts) {
       // Simulated: the local pair already put CONNECT on screen at its own
       // carrier; this says the BOARD is now dialled. Nothing to draw.
       if (m.type === 'connected' && m.simulated) return;
-      // Every way a call can fail to come up arrives here, and they are
-      // deliberately indistinguishable: refused, timed out, unresolvable, not in
-      // the directory, or the board already at this server's per-board limit.
-      // The server knows which and logs it; telling the CLIENT which is what
-      // makes a proxy useful for scanning, so it does not.
+      // Every failure looks the same to the client (refused, timeout, lookup,
+      // not listed, at the per-board limit), or the proxy is a scanner.
       if (m.type === 'resolveError' || m.type === 'busy') {
-        // A lookup that fails is the case this matters for: it is the one that
-        // can answer before the dial tone has been heard at all. Hold the beat,
-        // cut the tone, leave the pause an exchange leaves, then reorder.
-        // A failure AFTER carrier has no dial tone running, so afterDialTone
-        // runs straight through and this is unchanged for it.
+        // A lookup can fail before the dial tone has been heard: hold the beat,
+        // cut it, pause, then reorder.
         if (dialToneClip) {
           afterDialTone(gen, () => {
             stopDialTone();
@@ -3393,19 +2781,9 @@ function connect(opts) {
   sock.onerror = () => { if (callLive(gen)) setStatus('link error'); };
 }
 
-// A shared link with `connect` doesn't dial on its own — it puts a Connect
-// prompt over the terminal and waits for one press.
-//
-// `connect=auto` is for the case where nobody is going to press anything: a
-// kiosk, a display, a board embedding its own link. It dials immediately and
-// MUTES the speaker for that call, which is the only honest way to have it —
-// the audio cannot be played on time, so it is not played at all.
-//
-// The mute is per-call and does not touch the stored preference: prefs.set() is
-// never called here, and the mode is put back on the next dial or the next page
-// load. A visitor who touches the speaker button mid-call has said what they
-// want, so the restore is dropped (see the listen handler) rather than
-// overruling them on the following dial.
+// A shared link's `connect` puts a Connect prompt up. `connect=auto` dials at
+// once and mutes the speaker for that call (it cannot play on time); never
+// stored, and dropped if the visitor touches the speaker button.
 let autoMuteRestore = null;      // the mode to go back to, or null
 let autoMutePending = false;     // set by maybeAutoConnect, consumed by connect()
 
@@ -3484,32 +2862,15 @@ function _maybeAutoConnect() {
 
 function hangup() { try { ws && ws.close(); } catch {} cleanup(); }
 
-/**
- * The call did not go through: BUSY on screen, a reorder tone, then hang up.
- *
- * Order matters. The carrier is live when this arrives on the modem path — the
- * board is not dialled until the handshake finishes — so the DSP is stopped
- * FIRST, or the tone is mixed underneath a carrier and is mush. The hang-up then
- * waits out the clip rather than racing it; monitor.reset() carries an
- * unfinished clip across a teardown, but cleanup() would turn the Auto speaker
- * off underneath it, and the tone is the whole point of the exercise.
- */
+/** The call did not go through: BUSY, a reorder tone, hang up. */
 function noConnect() {
   // linkMode is read BEFORE the hang-up, which resets it to 'modem'.
   const wasDirect = linkMode === 'direct';
   setStatus('no answer');
   if (!busyEchoed) { termEcho('\r\nBUSY\r\n'); busyEchoed = true; }
 
-  // End the call FIRST, then sound the tone into the quiet bus it leaves.
-  //
-  // The other order was tried and is wrong twice over. It has to leave the
-  // hang-up on a timer, so the socket close that follows the server's message
-  // races the tone, and every path that ends a call has to learn to wait for it;
-  // and it plays the tone into a bus that still has a carrier on it and a
-  // speaker gain that is part-way through the ten-second fade Auto starts at
-  // CONNECT — which, since a failure by design arrives after carrier, is often
-  // already at zero. Hanging up first stops the carrier, resets the bus and
-  // settles the gain, and leaves exactly one thing making sound.
+  // Hang up first, so the tone plays into a quiet bus with a settled speaker
+  // gain rather than under a carrier, and nothing has to wait for it.
   hangup();
 
   // Telnet bypass places no call, which is why it has no dial tone and no
@@ -3618,30 +2979,17 @@ async function refreshDialStats() {
   } catch (_) { /* counters are decoration; a failed refresh changes nothing */ }
 }
 
-// ─── Destination: BBS directory (config/bbs.json) + manual host:port ─────────
-// One control in two modes. The hidden #host/#port inputs remain the canonical
-// state everything else reads; the dropdown and the manual field are just two
-// ways to write them. The toggle's glyph always names where it will take you:
-// pencil (edit by hand) in directory mode, list (back to the directory) in manual.
+// ─── Destination: BBS directory + manual host:port ─────────────────────────
+// Hidden #host/#port are canonical; the dropdown and the field write them. The
+// toggle's glyph names where it goes.
 let manualMode = !!prefs.get('manualMode');
 
-// What this page load's URL asked for, if anything. Read once, here, so every
-// consumer below sees the same answer.
-//
-// A shared link is a **transient override**: it drives the live controls but is
-// never written to localStorage. Someone who opens your link, tries the board
-// and comes back to a plain SynthLink URL later still finds their own last
-// destination — their stored prefs only change when they pick something
-// themselves. (`connect()` doesn't call saveDest(), so dialling a shared link
-// doesn't persist it either. That is deliberate; don't "fix" it.)
+// This load's URL parameters, read once. A transient override: never written to
+// localStorage, and connect() does not save it either. Deliberately.
 const shared = parseShareParams(location.search, [...protocolEl.options].map((o) => o.value));
 
-// A shared link is the one greeting whose decision waits on a fetch that is not
-// its own — maybeAutoConnect() runs when the directory comes back. So it
-// registers with the splash gate HERE, while `shared` is being read, and only
-// when a link is actually present: a visitor with no ?connect= has nothing to
-// do with that fetch, and a slow or hanging one must not hold the rain over a
-// page that is already up.
+// A shared link registers with the splash gate here, since its decision waits
+// on the directory fetch; no link, no wait.
 if (shared.connect && shared.host) greetings.push(new Promise((r) => { _dialDecided = r; }));
 
 // The canonical destination lives in the hidden #host/#port inputs, so every
@@ -3651,19 +2999,9 @@ function saveDest() {
   // A SIP password is never remembered here; a favourite keeps it, by choice.
   const h = hostEl.value.trim();
   prefs.set('dest', { host: isSipHost(h) ? sipRedact(h) : h, port: portEl.value.trim() || '23' });
-  // The manual field is a DISPLAY of the destination, never a second copy of it.
-  //
-  // connect() folds that field back into #host/#port first (commitHostPort), so
-  // whenever the two disagree the FIELD wins — silently, and after the user has
-  // already pressed Connect. Every control that moves the canonical destination
-  // therefore has to move the field with it, and doing that here rather than at
-  // each of them is what stops the next control added from reintroducing it.
-  //
-  // The case that found this: `ATDT some.host` to an address the directory does
-  // not carry flips the page into manual mode and leaves the typed host in the
-  // field. Picking a board from the directory afterwards updated #host/#port
-  // correctly — and then Connect overwrote them from the stale field and
-  // dialled the typed address again.
+  // The field displays the destination, and connect() folds it back in, so
+  // every control that moves #host/#port must move the field too, or a stale
+  // field redials the old address.
   if (manualMode) hostportEl.value = fieldHP(hostEl.value.trim(), portEl.value.trim() || '23');
   updateFavUI();
 }
@@ -3691,20 +3029,9 @@ bbsToggle.addEventListener('click', () => {
     // Into manual: seed the field from whatever is currently selected.
     hostportEl.value = fieldHP(hostEl.value.trim(), portEl.value.trim() || '23');
   } else {
-    // Back to the directory: keep the typed destination if the directory can
-    // actually SHOW it, and otherwise take the board the dropdown is displaying.
-    //
-    // It used to keep the typed destination unconditionally, which left the
-    // dropdown naming one board while Connect went to another — and because
-    // re-picking the option a <select> already sits on fires no `change` event,
-    // picking the displayed board did not correct it. `ATDT` to an address the
-    // directory does not carry, then back to the directory, then Connect, and
-    // the typed address was dialled again with a different board on screen.
-    //
-    // Adopting is the same answer renderBBS() gives when the list cannot show
-    // the destination, and for the same stated reason: a control that lies
-    // about where Connect goes is worse than losing a typed address the user
-    // has just navigated away from.
+    // Back to the directory: keep the typed destination if the list can show
+    // it, else adopt the displayed board, so the dropdown never misnames where
+    // Connect goes.
     commitHostPort();
     if (!syncBBSSelection()) commitBBSSelection();
   }
@@ -3715,14 +3042,9 @@ bbsToggle.addEventListener('click', () => {
   (manualMode ? hostportEl : bbsEl).focus();
 });
 
-// ─── Favourites (♡ / ♥ in the BBS label slot) ────────────────────────────────
-// The heart only exists during a call: from the moment Connect is pressed the
-// "BBS" label is replaced by it, and on hangup the label comes back. It is a
-// STATE INDICATOR that opens the directory panel — filled means the destination
-// is already a favourite — and not a toggle: favouriting is one button inside
-// that panel, so the same press during a call reaches the guide search too. A
-// hand-typed destination is stored with an empty name and lists as a bare
-// host:port.
+// ─── Favourites (♡ / ♥ in the BBS label slot) ──────────────────────────────
+// During a call the heart replaces the "BBS" label: filled if a favourite, and
+// it opens the directory panel. A hand-typed destination has an empty name.
 function currentDest() {
   const host = hostEl.value.trim();
   const port = portEl.value.trim() || '23';
@@ -3776,34 +3098,10 @@ function toggleFavorite() {
   showToast(i >= 0 ? 'Removed from favorites' : 'Added to favorites');
 }
 
-// ─── Directory panel (click the "BBS" label, or the heart) ──────────────────
-// Three things you might want to do ABOUT the selected board, as opposed to
-// dialling it: favourite it, read its entry in the Telnet BBS Guide, or give up
-// on choosing and take a random one. None of them earns a permanent control in
-// a bar that is already full, and all three are one press from the label that
-// names the dropdown they act on.
-//
-// The heart that REPLACES this label during a call (showFavButton) opens the
-// same panel, so exactly one of the two is on screen at any moment and no
-// open/close guard is needed. What changes with the call is what the panel may
-// offer: Random DIALS, and the destination is locked for the duration of a
-// call, so that button is withdrawn while the heart is up rather than left
-// there to do nothing. Favourite and the guide search act on the board in hand
-// and are as meaningful mid-call as before it — which is the point of routing
-// the heart here instead of straight at toggleFavorite().
-//
-// The guide button is a SEARCH, and is offered unconditionally. The monthly CSV
-// the directory is built from carries name/host/port and nothing else — no URL,
-// no id — so there is no per-listing link to construct, and the site's own
-// search is the honest target: a stable entry point rather than a slug guessed
-// from the name, whose failure mode is an empty result page rather than a 404.
-//
-// Unconditional because the search is the thing that decides, not us. Gating it
-// on "did this board come from the guide tier" was wrong in the direction that
-// matters: a guide-listed board reached through Favorites or Featured is the
-// SAME board, and hiding the button there withheld a search that would have
-// worked. Offering it for a board the guide has never heard of costs a search
-// page that says so.
+// ─── Directory panel (the "BBS" label, or the heart) ───────────────────────
+// Favourite the board, search the Telnet BBS Guide for it, or dial a random one
+// (withdrawn mid-call, when the destination is locked). The guide link is a
+// search because the CSV has no per-listing URL, offered for any board.
 const guideSearchURL = (name) => `${GUIDE_URL}?s=${encodeURIComponent(name)}`;
 
 (function bbsPanel() {
@@ -4074,14 +3372,8 @@ const guideSearchURL = (name) => `${GUIDE_URL}?s=${encodeURIComponent(name)}`;
         .catch((e) => { setSyncUI('error', String(e && e.message || e)); showToast('Could not sign in'); });
     });
     setSyncUI('off');
-    // A returning visitor who has opted in: ask Google silently. No UI either
-    // way — a grant that is still current comes back as a token, and one that
-    // is not leaves the control saying "sign in" rather than putting a dialog
-    // in front of somebody who has not pressed anything.
-    //
-    // A token still good from earlier in this tab needs no Google at all.
-    // Otherwise wait for the first click or key: GIS asks through a popup, and
-    // one opened on load is blocked. Favourites are already local meanwhile.
+    // Opted in before: reuse this tab's token, else ask Google silently on the
+    // first click or key (a popup on load is blocked).
     if (prefs.get('syncEnabled')) {
       if (gdrive.signedIn) syncNow(!syncedKeys());
       else {
@@ -4114,11 +3406,7 @@ const guideSearchURL = (name) => `${GUIDE_URL}?s=${encodeURIComponent(name)}`;
     window.open(guideSearchURL(name || host), '_blank', 'noopener,noreferrer');
     close();
   });
-  // Draw AND dial, which is what makes this different from the dropdown's
-  // Random option: that one is a way of choosing, this is `ATDT RANDOM`. Guarded
-  // on the draw having actually landed somewhere — with no directory loaded
-  // drawRandomBBS() leaves the destination alone, and dialling the previous
-  // board would be the one outcome nobody pressing this button asked for.
+  // Draw and dial (ATDT RANDOM), only if a draw landed.
   randB.addEventListener('click', () => {
     const drew = drawRandomBBS();
     close();
@@ -4140,21 +3428,9 @@ function syncBBSSelection() {
 }
 
 /**
- * Make the destination match what the dropdown is SHOWING.
- *
- * The counterpart to commitHostPort(), and for the same reason: whichever
- * control the user is looking at is the one that names where Connect goes, so
- * the canonical destination has to be reconciled to it before dialling. In
- * manual mode that control is the host:port field; in directory mode it is this
- * dropdown.
- *
- * It only ever does anything when the two have drifted apart, which the select
- * cannot fix on its own: re-picking the option a <select> is ALREADY sitting on
- * fires no `change` event, so a dropdown left displaying a board that is not the
- * destination will keep displaying it however many times the user picks it.
- *
- * A sentinel is never adopted — none of them names a destination, and putting
- * '@random' or '@sort-…' into #host is the bug isSentinel() exists to prevent.
+ * Make the destination match what the dropdown shows, as commitHostPort() does
+ * for the field: re-picking the current option fires no `change`. Sentinels are
+ * never adopted.
  */
 function commitBBSSelection() {
   const shown = bbsEl.selectedOptions[0];
@@ -4166,42 +3442,20 @@ function commitBBSSelection() {
   saveDest();
 }
 
-// Three groups, as <optgroup>s: the curated list first (config/curated.txt, in
-// the order written — where most users go), then Random, then the Telnet BBS
-// Guide's monthly list alphabetically. The server merges and caches the two real
-// tiers; see lib/bbslist.js.
-//
-// Random is an option whose value is a sentinel rather than a host:port. The
-// change handler spots it, draws uniformly from every entry in both tiers, and
-// snaps the dropdown to whatever it drew — so the selection always names a real
-// destination and the rest of the app never learns a draw happened. Picking
-// Random again is a genuine change of value (the select is sitting on the drawn
-// BBS by then), so it re-rolls with no extra plumbing.
+// Three <optgroup>s: Featured (config/curated.txt order), Random, then the
+// Telnet BBS Guide alphabetically. Random's value is a sentinel: the handler
+// draws from both tiers and selects the result, so the selection is always a
+// real destination and picking Random again re-rolls.
 const RANDOM_VALUE = '@random';   // '@' can't occur in a host:port
-// Same trick, for the "open telnetbbsguide.com" entry that heads the guide
-// group. A native <select> can only hold option text — no anchor, no icon — so
-// the link has to be an option that acts on selection and then puts the
-// dropdown back where it was. The ↗ carries the external-link sense that the
-// CSS mark (--exticon) gives the about panel's real links.
+// The same trick for the guide link heading its group: an option that opens the
+// guide and puts the dropdown back.
 const GUIDE_LINK_VALUE = '@guide';
 const GUIDE_URL = 'https://www.telnetbbsguide.com/';
 
-// ── Guide sort order ────────────────────────────────────────────────────────
-// The same trick again, for the three sort entries that sit under the link: an
-// option that acts on selection and then puts the dropdown back where it was. A
-// native <select> cannot hold a control, and the alternative — a second widget
-// in the header — is exactly the row `fitBar()` exists to avoid.
-//
-// Only the guide tier is sorted. Favourites are in the order they were added
-// and Featured is the order config/curated.txt is written in; both are
-// somebody's deliberate choice. The guide's ~1000 rows are the ones nobody
-// arranged.
-//
-// Every mode's SECOND key is alphabetical, so equal counts and same-day
-// arrivals have a stable order rather than whatever the merge left behind.
-// `added` is the date THIS INSTANCE first saw the board (lib/bbslist.js), not
-// anything the guide publishes; an entry from a server too old to send one
-// sorts last under `newest`, which is the honest place for "we don't know".
+// ── Guide sort order ───────────────────────────────────────────────────────
+// Three more acting options. Only the guide tier sorts (favourites and
+// Featured are someone's order); ties break alphabetically. `added` is when
+// this instance first saw the board; unknown sorts last under `newest`.
 const SORT_VALUES = { '@sort-alpha': 'alpha', '@sort-dialed': 'dialed', '@sort-new': 'newest' };
 const SORT_LABELS = { alpha: 'alphabet', dialed: 'most dialed', newest: 'newly added' };
 const SORT_KEY = 'guideSort';
@@ -4222,11 +3476,7 @@ function byName(a, b) {
                                             { sensitivity: 'base', numeric: true });
 }
 
-/**
- * A COPY of `list` in the given order. Never sorts in place: bbsDir holds the
- * fetched list, and re-sorting the array the pool is built from would make each
- * order depend on the one before it.
- */
+/** A sorted COPY: sorting bbsDir in place would make each order depend on the last. */
 function sortGuide(list, mode) {
   const out = [...list];
   if (mode === 'dialed') {
@@ -4240,15 +3490,8 @@ function sortGuide(list, mode) {
   return out;
 }
 
-// Draw one entry from both tiers and adopt it. Named because the directory
-// panel offers the same action; the dropdown's Random option is the other
-// caller. Snapping the <select> to the drawn entry is what keeps the sentinel
-// from ever being the visible selection.
-//
-// Returns whether a draw actually happened, because the panel's button dials
-// straight afterwards: with no directory loaded this leaves the destination
-// untouched, and dialling then would call the PREVIOUS board — the one outcome
-// nobody pressing Random asked for.
+// Draw one entry from both tiers and adopt it (dropdown and directory panel).
+// Returns false with no directory, so the panel does not dial the previous board.
 function drawRandomBBS() {
   const pool = (bbsDir && bbsDir.pool) || [];
   if (!pool.length) return false;
@@ -4261,20 +3504,9 @@ function drawRandomBBS() {
   return true;
 }
 
-// Label form is breakpoint-dependent. Desktop shows "Name · host:port" — the
-// same dot separator the speed menu uses. On mobile the address is dropped: the
-// native picker (iOS wheel, Android dialog) is narrow, the guide's entries are
-// long, and the name is the only part anyone scans for. Nothing is lost — the
-// pencil toggle switches to a manual host:port field seeded from #host/#port,
-// so the address of whatever is selected is always one tap away.
-//
-// An entry with no name (a hand-typed favourite) has only its host:port to show,
-// so it renders the same either way.
-// The dial count rides in the label as a bare `(##)` — beside the name on
-// mobile, after the whole entry on desktop. Zero and unknown are both rendered
-// as nothing rather than "(0)": a board nobody has dialled yet and a board the
-// server has no record of look the same to the user, and neither is worth a
-// column of zeroes down the list.
+// Desktop labels are "Name · host:port"; mobile drops the address for the
+// narrow native picker (the pencil shows it). The dial count rides as `(##)`;
+// zero and unknown show nothing.
 function bbsCountText(n) {
   return n > 0 ? ` (${n})` : '';
 }
@@ -4404,17 +3636,9 @@ function renderBBS() {
   if ([...bbsEl.options].some((o) => o.value === keep)) {
     bbsEl.value = keep;
   } else if (!manualMode) {
-    // Nothing in the list matches the canonical destination, so the <select> is
-    // showing its first option while #host/#port hold something else — the
-    // dropdown would be lying about where Connect goes, and the heart would
-    // favourite a board the user never picked. Adopt what's displayed. Not
-    // persisted: the user hasn't chosen anything yet.
-    //
-    // Only in directory mode. In manual mode the host:port field is what's on
-    // screen and the hidden inputs already agree with it, so adopting an option
-    // the user can't even see would silently redirect them. That is exactly the
-    // case a shared link to an off-directory board lands in: loadBBS() flips to
-    // manual precisely so this branch leaves the destination alone.
+    // Nothing matches the destination, so adopt what the <select> shows (not
+    // persisted). Directory mode only: in manual mode the field is what is on
+    // screen, which is how a shared off-directory link keeps its destination.
     const shown = bbsEl.selectedOptions[0];
     // Every sentinel is excluded: none of them names a destination, and
     // adopting one would put '@random'/'@guide'/'@sort-…' into #host.
@@ -4431,16 +3655,8 @@ function renderBBS() {
 // options underneath it, which doesn't disturb a listener on the <select>.
 bbsEl.addEventListener('change', () => {
   if (bbsEl.value === GUIDE_LINK_VALUE) {
-    // Not a destination — open the guide and put the dropdown back. The
-    // restore reads #host/#port rather than a remembered option, because those
-    // are canonical and survive a renderBBS() in between.
-    //
-    // The no-match branch should be unreachable: the select is only visible in
-    // directory mode, and renderBBS() guarantees its value agrees with
-    // #host/#port there. It is handled anyway because the alternative — the
-    // dropdown left sitting on the link entry — would then be a control naming
-    // a destination that does not exist. Falling back adopts a real board, so
-    // #host/#port move with it rather than being left contradicting the label.
+    // Open the guide and restore the dropdown from #host/#port; with no match,
+    // adopt a real board rather than leave the link entry selected.
     window.open(GUIDE_URL, '_blank', 'noopener,noreferrer');
     const hp = `${hostEl.value.trim()}:${portEl.value.trim() || '23'}`;
     bbsEl.value = hp;
@@ -4482,11 +3698,8 @@ async function loadBBS() {
       const o = document.createElement('option');
       o.textContent = '(no directory)'; bbsEl.appendChild(o); return;
     }
-    // The random draw is unweighted across both tiers — with ~1000 guide entries
-    // to a handful of featured ones, that's in practice a random guide board.
-    // Dial counts ship inside the same payload — one fetch, one ETag. An older
-    // server that doesn't send them leaves every count at zero, which renders
-    // as no suffix at all.
+    // Random is unweighted across both tiers. Dial counts come in the same
+    // payload; an older server sends none.
     const stats = (!Array.isArray(dir) && dir.stats) || null;
     bbsCounts = (stats && stats.counts) || {};
     totalDials = (stats && stats.total) || 0;
@@ -4503,12 +3716,8 @@ async function loadBBS() {
     // it so it wins outright rather than being merged with it.
     if (shared.host) {
       hostEl.value = shared.host; portEl.value = shared.port || '23';
-      // Show it where the user will actually look. If the board is in the
-      // directory the dropdown selects it by value and displays its name; if it
-      // isn't — a guide entry that rotated out, a hand-typed host someone
-      // shared — the dropdown has nothing to show, so switch to the manual
-      // host:port field, which can display any destination. Not persisted: this
-      // is the shared link's mode, not a preference the visitor expressed.
+      // A board not in the directory can only be shown in the manual field
+      // (not persisted: it is the link's mode).
       const inDirectory = [...curated, ...guide]
         .some((b) => `${b.host}:${b.port || 23}` === `${shared.host}:${shared.port || '23'}`);
       if (!inDirectory && !manualMode) {
@@ -4544,17 +3753,10 @@ loadBBS();
 // never arrives the map stays empty and every board keeps the user's font.
 loadAltFonts();
 
-// ─── Key sequences (shared by the physical and on-screen paths) ──────────────
-// One source of truth for "what bytes does this key send", so a physical F5 and
-// the on-screen F5 cannot drift apart. Both paths call namedSeq()/ctrlChar();
-// the on-screen keyboard supplies its modifier state from its own sticky Ctrl
-// and Shft keys, the physical path from the event.
-//
-// Modifiers use xterm's encoding: 1 + Shift(1) + Alt(2) + Ctrl(4). Alt is spoken
-// for by scrollback here (see onKey), so only 2 (shift), 5 (ctrl) and 6 (both)
-// are ever produced. An unmodified key keeps the exact form this app has always
-// sent — in particular Home/End stay the VT220 `ESC [ 1 ~` / `ESC [ 4 ~` rather
-// than `ESC [ H` / `ESC [ F`, because that is what the BBSes have been seeing.
+// ─── Key sequences (shared by the physical and on-screen paths) ────────────
+// namedSeq()/ctrlChar() are the one answer to what a key sends. Modifiers use
+// xterm's 1 + Shift(1) + Alt(2) + Ctrl(4); Alt belongs to scrollback, so only
+// 2, 5 and 6 occur. Home/End stay VT220 `ESC [ 1 ~` / `ESC [ 4 ~`.
 const CSI_TILDE = { Insert:2, Delete:3, PageUp:5, PageDown:6, Home:1, End:4,
   F5:15, F6:17, F7:18, F8:19, F9:20, F10:21, F11:23, F12:24 };
 const SS3_FN    = { F1:'P', F2:'Q', F3:'R', F4:'S' };
@@ -4565,19 +3767,9 @@ function modCode(ctrl, shift) { return 1 + (shift ? 1 : 0) + (ctrl ? 4 : 0); }
 // A named non-printing key under the given modifiers → its byte sequence.
 // Returns null if `name` is not one of them (i.e. it is an ordinary character).
 function namedSeq(name, ctrl, shift) {
-  // PETSCII first, and it is authoritative for the names it answers to. A C64
-  // board speaks no ANSI in either direction: every sequence below begins with
-  // ESC, which PETSCII drops, leaving the REST of the sequence to be printed
-  // into the board's input. So an override that only covered the keys PETSCII
-  // has would be worse than none — the ones it does not have are exactly the
-  // ones that would leak `[ 5 ~`. petsciiNamedSeq() returns `undefined` for the
-  // one case it defers on (Break, which is telnet and not a character at all),
-  // and `null` for a key that must send nothing.
-  //
-  // Placed here rather than in the two callers because this function is already
-  // the single source of truth for what a key sends — the physical path and the
-  // on-screen keyboard both arrive here, which is what stops an on-screen F5
-  // drifting from a physical one, and is exactly as true for a PETSCII F5.
+  // PETSCII answers first and for every name: a key it lacks must send nothing,
+  // since its ANSI sequence would print its tail into the board. undefined
+  // (Break) defers.
   if (activeFont && activeFont.emulation === 'petscii') {
     const p = petsciiNamedSeq(name);
     if (p !== undefined) return p;
@@ -4649,13 +3841,10 @@ function keyToSeq(e) {
   if (e.key.length === 1) return e.key;
   return null;
 }
-// ─── Scrollback ──────────────────────────────────────────────────────────────
-// The Terminal model keeps a scrollback ring (see terminal.js); here we wire the
-// navigation (wheel, Page keys, Shift+arrows, touch swipe) and a brief on-screen
-// position indicator. The render loop already draws term.getDisplayCells() and
-// respects term.isLive(), so scrolling just moves the terminal's view offset.
-// Read from the served meta tag, not hardcoded. 0 is meaningful (no scrollback
-// at all), so this may not use `||` anywhere on the path.
+// ─── Scrollback ────────────────────────────────────────────────────────────
+// Navigation and a position indicator over terminal.js's ring; the render loop
+// already draws term.getDisplayCells(). Depth comes from the served meta tag,
+// where 0 means none, so no `||` on its path.
 {
   const raw = (document.querySelector('meta[name="app-scrollback"]') || {}).content;
   const n = parseInt(raw, 10);
@@ -4693,14 +3882,10 @@ function showSbIndicator() {
   clearTimeout(_sbIndTimer);
   _sbIndTimer = setTimeout(() => { if (term.isLive()) sbIndicator.classList.remove('visible'); }, 2500);
 }
-// ─── Desktop scroll rail ─────────────────────────────────────────────────────
-// Not a browser scrollbar and cannot be: the terminal is a canvas painted from a
-// ring buffer, so there is no overflowing element to attach one to. Driven
-// straight off the ring, and UPDATED FROM THE THREE PATHS that can move either
-// number — a scroll, feedTerminal() and termEcho() — rather than polled.
-//
-// `term.scrollbackOffset` counts BACK from live, which is why every mapping here
-// is written against `length - offset`.
+// ─── Desktop scroll rail ───────────────────────────────────────────────────
+// A canvas has no element to scroll, so this is drawn from the ring and updated
+// by the three paths that move it (a scroll, feedTerminal(), termEcho()).
+// scrollbackOffset counts back from live.
 const scrollRail = $('scrollrail'), scrollThumb = $('scrollthumb');
 let _railDrag = null;
 
@@ -4761,11 +3946,8 @@ function snapToLive() {
   updateScrollRail();
 }
 
-// Is focus in something the user is TYPING INTO? Narrower than isFormField()
-// on purpose and not a variant of it: that one counts a BUTTON, which is what
-// holds focus straight after any toolbar press, so gating a live carrier on it
-// would stop keystrokes reaching the BBS from the first button click onward.
-// This asks only whether the element takes text, which is the actual question.
+// Is focus in something that takes text? Not isFormField(), which counts a
+// focused button and would block keystrokes after any toolbar press.
 function isTextEntry(el) {
   if (!el || el === canvas) return false;
   if (el.isContentEditable) return true;
@@ -4784,15 +3966,8 @@ function isFormField(el) {
 }
 
 function onKey(e) {
-  // Scrollback navigation works whether or not a carrier is up (review history
-  // after a call too), but only when scrollback is enabled.
-  //
-  // Everything here is on ALT, which used to be Shift for the arrows and
-  // Home/End and bare PageUp/PageDown for a screen. Those bindings each shadowed
-  // a sequence the BBS is entitled to receive: bare PageUp/PageDown never
-  // reached a board by any route from a real keyboard, and Shift+arrows had no
-  // way to send `ESC [ 1 ; 2 A`. Alt is free — keyToSeq returns null for it —
-  // so moving the whole set here frees Shift and the page keys outright.
+  // Scrollback keys are all on Alt (which keyToSeq never sends), so Shift+arrows
+  // and the page keys reach the board. Works with or without a carrier.
   //   Alt+PgUp/PgDn = one screen · Alt+Up/Down = three lines · Alt+Home/End = top / live
   if (scrollbackEnabled && e.altKey && !e.ctrlKey && !e.metaKey) {
     if (e.key === 'PageUp')    { e.preventDefault(); term.scrollbackUp(ROWS - 1);   afterScroll(); return; }
@@ -4847,35 +4022,14 @@ canvas.addEventListener('wheel', (e) => {
   afterScroll();
 }, { passive: false });
 
-// ─── One-finger zoom (touch) ────────────────────────────────────────────────
-// A magnifier for mobile: touch the terminal, it jumps to 2x centred on the
-// terminal's middle, then tracks your finger; lift to return. DISPLAY-only — a
-// CSS transform on the canvas, so no repaint and no cache churn, and it is
-// automatically correct for whatever font is active.
-//
-// Mapping is RELATIVE from the middle, so the press point is yours to choose:
-// press bottom-right to read top-left and your finger stays clear of the text.
-// An absolute mapping tied the press point to the content, which meant corners
-// could only be reached with the finger sitting on them.
-//
-// Sensitivity is expressed as SWEEP — the fraction of the terminal a finger
-// must travel to pan from middle to edge — because that is magnification-
-// independent, where a fixed gain would need more travel at a higher zoom:
-//
+// ─── One-finger zoom (touch) ───────────────────────────────────────────────
+// Touch the terminal and it magnifies (a CSS transform) centred, then pans
+// RELATIVE to the press, so the finger can stay clear of what it reads. Gain
+// is set by SWEEP, the travel from middle to edge:
 //   gain = (0.5 - visibleFraction/2) / SWEEP
-//
-// visibleFraction comes from the real viewport rather than 1/Z: the terminal
-// fills the viewport on one axis and letterboxes on the other, so the two axes
-// hide different amounts and would otherwise sweep differently.
-//
-// Steadiness is two problems: touchdown wobble, held off by PAN_SLOP until the
-// drag is deliberate, and tracking jitter, low-passed by a short CSS transition
-// on the compositor. A dead zone would fix neither — it would only make
-// tracking move in steps.
-//
-// Gesture ownership follows the scrollback toggle, since a pan and a
-// scroll-swipe are the same motion: scrollback off, touch zooms; scrollback on,
-// a drag scrolls and zoom needs a press-and-hold. 0 is the OFF setting.
+// with visibleFraction per axis from the real viewport. PAN_SLOP holds off
+// touchdown wobble; a short transition smooths jitter. Scrollback on means a
+// drag scrolls instead. 0 is off.
 const ZOOM_LEVELS = [2, 3, 0];
 let zoomLevel = Number.isInteger(prefs.get('zoomLevel'))
   && prefs.get('zoomLevel') >= 0 && prefs.get('zoomLevel') < 3
@@ -4887,13 +4041,8 @@ const zoomFactor = () => ZOOM_LEVELS[zoomLevel];
 // restores whatever magnification the user had chosen, rather than resetting it.
 const zoomSuppressed = () => scrollbackEnabled;
 const zoomEnabled = () => !zoomSuppressed() && zoomFactor() > 0;
-// With scrollback off AND zoom off, nothing on the terminal claims a gesture,
-// so the canvas has no business swallowing them: `touch-action:none` and the
-// touchstart preventDefault below exist to protect the zoom-pan and the
-// scrollback swipe, and with both gone they only cost the user the browser's
-// own pinch-zoom and pan. This predicate hands those back — see the
-// `body.gestures-free` rule in index.html for why the CSS half has to be a
-// class set ahead of time rather than a style written at gesture time.
+// With scrollback and zoom both off, the browser gets its own pinch and pan
+// back (body.gestures-free, set ahead of the gesture).
 const gesturesFree = () => !scrollbackEnabled && zoomFactor() <= 0;
 const HOLD_MS = 300;     // press-and-hold to zoom when swipe owns the drag
 const HOLD_SLOP = 10;    // px of movement that cancels the hold (it's a swipe)
@@ -4917,12 +4066,7 @@ let zoomActive = false, zoomBase = null, zoomHinted = false;
 let _holdTimer = null, _holdX = 0, _holdY = 0;
 let _panEngaged = false, _panAnchorX = 0, _panAnchorY = 0;
 
-// Scrollback and zoom are mutually exclusive (see updateZoomUI), so whenever
-// scrollback is on the drag is a scroll and zoom is unreachable — no press-and-
-// hold arbitration is needed. Kept as a named predicate because the touch
-// handler reads better for it, and because `scrollbackLength === 0` still means
-// there is nothing to scroll, so a touch may as well do nothing rather than
-// wait out the hold timer.
+// Scrollback on means a drag scrolls; with nothing to scroll, it does nothing.
 const swipeOwnsDrag = () => scrollbackEnabled && term.scrollbackLength > 0;
 
 function cancelHold() { if (_holdTimer) { clearTimeout(_holdTimer); _holdTimer = null; } }
@@ -5001,15 +4145,8 @@ canvas.addEventListener('touchstart', (e) => {
   if (e.touches.length !== 1) { zoomOff(); return; }   // second finger: bail out
   const t = e.touches[0];
   _touchY = t.clientY; _holdX = t.clientX; _holdY = t.clientY;
-  // First touch with the on-screen keyboard closed opens it instead of zooming.
-  // On a phone that's overwhelmingly what a tap on the terminal means — you want
-  // to type — and the magnifier firing instead was the surprising outcome. Touch
-  // again (keyboard now open) and you get the zoom as usual.
-  //
-  // The preventDefault is skipped when no gesture is owned (gesturesFree) —
-  // there the touch belongs to the browser, and swallowing it would block the
-  // very pan/pinch the free mode exists to allow. Opening the keyboard still
-  // happens either way; only the suppression of the synthetic click is given up.
+  // The first touch with the keyboard closed opens it instead of zooming. No
+  // preventDefault when gestures are free: the touch is the browser's.
   if (!keyboardIsOpen()) {
     if (!gesturesFree()) e.preventDefault();
     openKeyboard();
@@ -5036,20 +4173,9 @@ canvas.addEventListener('touchmove', (e) => {
   // Moving before the hold fires means this is a swipe, not a press.
   if (_holdTimer && Math.hypot(t.clientX - _holdX, t.clientY - _holdY) > HOLD_SLOP) cancelHold();
   if (!scrollbackEnabled || term.scrollbackLength === 0) return;
-  // PROPORTIONAL, like the wheel handler above, and at half the wheel's travel
-  // per line: a finger has far less of it than a wheel does, and one line per
-  // 15 px made reviewing a screenful of history a drag down the whole display.
-  //
-  // The REMAINDER is carried rather than dropped, which is what keeps it smooth
-  // — re-anchoring `_touchY` to the finger on every step throws away whatever
-  // part of the travel did not make a whole line, so a slow drag scrolls
-  // noticeably less far than a quick one over the same distance.
-  //
-  // The step is BELOW HOLD_SLOP (10 px), so a line can now be scrolled while the
-  // hold-to-zoom timer is still deciding whether this is a press. Scrolling is
-  // the answer to that question, so it cancels the hold itself rather than
-  // leaving the timer to fire into a gesture that has visibly moved — which
-  // would be a stray line of scroll followed by a magnifier nobody asked for.
+  // Proportional at half the wheel's travel per line, carrying the remainder so
+  // slow drags scroll as far as quick ones. A scroll step cancels the
+  // hold-to-zoom timer.
   const dy = _touchY - t.clientY;
   const lines = Math.trunc(dy / TOUCH_SCROLL_PX);
   if (lines) {
@@ -5068,20 +4194,10 @@ canvas.addEventListener('touchmove', (e) => {
 canvas.addEventListener('touchend', zoomOff);
 canvas.addEventListener('touchcancel', zoomOff);
 
-// ─── Mouse selection, URL and menu-key clicks ────────────────────────────────
-// terminal.js has always carried getSelectionText() and renderer.js the
-// selection overlay; nothing wired them, so both sat unreachable from the port
-// onwards. This is that wiring.
-//
-// DESKTOP AND MOUSE ONLY, structurally rather than by filtering: everything
-// below is reached from the mouse path, and touch has its own (keyboard-first,
-// hold-to-zoom, swipe-to-scroll) which is not touched. isMobile() still guards
-// the entry, because a tap synthesises a mousedown and gesturesFree() is a
-// reachable state on a phone, so the synthetic press really can arrive here.
-//
-// There is no second gesture arbiter. Zoom sits ahead of this in
-// terminalPressActions, so while the magnifier is enabled it claims the drag
-// and selection never sees one; zoomEnabled() remains the single rule.
+// ─── Mouse selection, URL and menu-key clicks ──────────────────────────────
+// Desktop and mouse only; isMobile() still guards the entry because a tap
+// synthesises a mousedown. Zoom is ahead of this in terminalPressActions, so
+// it claims the drag whenever enabled.
 
 const SEL_HOLD_MS = 350;   // how long a copied selection stays lit before clearing
 
@@ -5091,13 +4207,9 @@ let lastKeyCol = -1, lastKeyRow = -1;   // the menu key clicked without moving o
 
 const mouseSelectable = () => !isMobile() && !zoomEnabled();
 
-// The click that brings the window back from somewhere else means "I am looking
-// at this again", not "press Enter" — alt-tabbing back should not cost the BBS
-// a keystroke. The window's focus event lands before the mousedown that caused
-// it, so a flag set there and consumed by that release is enough. It expires so
-// an unrelated click a minute later is a real click again, and only the
-// fallback Enter honours it: clicking a URL or a menu key is unambiguous
-// whatever the window was doing beforehand.
+// The click that refocuses the window is not an Enter: a flag set on window
+// focus is consumed by that release, expiring after REFOCUS_MS, and only the
+// fallback Enter honours it.
 const REFOCUS_MS = 700;
 let refocusPress = false, refocusTimer = null;
 window.addEventListener('focus', () => {
@@ -5156,18 +4268,9 @@ function urlAt(cells, col) {
   return null;
 }
 
-// Is this cell a single-key click target? Two patterns, and the first is the
-// whole trick:
-//
-//   1. an alphanumeric whose horizontal neighbours are NOT alphanumeric —
-//      [L]ogin, (A)bort, 1. New game, Q.uit. The neighbours need only be
-//      something else, so brackets, punctuation, spaces and box drawing all
-//      delimit, and no bracket convention is parsed at all.
-//   2. a non-alphanumeric wrapped in literal square brackets — [%] [!] [?].
-//      Deliberately narrow, so prose ("the % symbol") stays inert.
-//
-// It classifies ASCII, which both charsets share, so a board served Topaz
-// classifies identically to one on CP437.
+// A single-key click target is (1) an alphanumeric whose horizontal neighbours
+// are not — [L]ogin, (A)bort, Q.uit — or (2) a non-alphanumeric in literal
+// square brackets, [%]. ASCII only, so every charset classifies alike.
 const isAlnum = (b) => (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
 function menuKeyAt(cells, col) {
   const b = rowByte(cells, col);
@@ -5216,13 +4319,8 @@ window.addEventListener('mouseup', () => {
   if (!start || !end) { clearSelection(); return; }
 
   if (start[0] !== end[0] || start[1] !== end[1]) {
-    // A real drag. Copy, hold the highlight briefly as the confirmation that it
-    // happened, then drop it. Nothing is sent — a selection is not a click.
-    // The charset comes from the active font, or an Amiga board's high bytes
-    // reach the clipboard read through the wrong table.
-    // An array of tables when the font has more than one charset page, one
-    // table when it has one. A PETSCII selection crosses both sets, and a
-    // single-table decode would get whichever half it was not handed wrong.
+    // A real drag: copy through the active font's charset (one table per page),
+    // light it briefly, send nothing.
     const pages = pagesOf(activeFont);
     const text = term.getSelectionText(start, end,
       pages.length > 1 ? pages.map(textOf) : textOf(charsetOf(activeFont)));
@@ -5258,26 +4356,16 @@ window.addEventListener('mouseup', () => {
   lastKeyCol = -1; lastKeyRow = -1;
   if (refocus) return;                // the click that brought the window back
 
-  // Clicking the same key twice without moving off it confirms it, and a click
-  // on BLANK screen is Enter as well: much of a BBS takes one to proceed and a
-  // mouse has no other way to give it one. A click that landed on a character
-  // which is not a menu key sends nothing at all — it is a near miss on the key
-  // beside it, and answering a miss with Enter is how a menu gets a choice its
-  // user did not make.
+  // A repeat click on a key, or a click on blank screen, is Enter; a near miss
+  // on a non-key character sends nothing.
   if (!repeatKey && !cellIsEmpty(cells, col)) return;
   snapToLive();
   modemWrite('\r');
 });
 
-// ─── Desktop press path ──────────────────────────────────────────────────────
-// A LIST, not a handler. The terminal will want select-and-copy and
-// click-to-follow-URL later, and once there is more than one thing a press can
-// mean, ordering is the only thing to think about — so the ordering is the data
-// structure. Each entry claims the press by returning true.
-//
-// Touch is deliberately NOT routed through here: its arbitration
-// (keyboard-first, hold-to-zoom, swipe-to-scroll) is a different problem with a
-// different answer, and merging them would make both harder to reason about.
+// ─── Desktop press path ────────────────────────────────────────────────────
+// An ordered list; the first entry returning true claims the press. Touch has
+// its own arbitration.
 const terminalPressActions = [
   {
     // The magnifier. Without a press path a mouse had no gesture that could
@@ -5289,11 +4377,7 @@ const terminalPressActions = [
     press: (e) => { zoomOn(e.clientX, e.clientY); return true; },
   },
   {
-    // Select-and-copy, and the click actions that share its press. AFTER zoom,
-    // so the magnifier keeps the drag wherever it is enabled and this only ever
-    // runs in its absence. Claims every press it is offered — which is what
-    // gives the canvas focus on any terminal click, so typing goes straight
-    // through the canvas keydown path rather than the window-level fallback.
+    // After zoom. Claims every press, which focuses the canvas for typing.
     name: 'select',
     test: () => mouseSelectable(),
     press: (e) => {
@@ -5323,11 +4407,7 @@ window.addEventListener('mouseup', () => { if (zoomActive) zoomOff(); });
 const scrollToggle = $('scrolltoggle');
 function updateScrollbackUI() {
   scrollToggle.classList.toggle('on', scrollbackEnabled);
-  // Off gets the same crossed-out sign the zoom button uses, for the same
-  // reason: an unlit button says only "not active", which is what this one
-  // looked like whether scrollback was switched off or merely had nothing to
-  // scroll yet. The sign says the gesture is not available at all. Both icons
-  // share one rule set in index.html.
+  // Off gets the zoom button's crossed-out sign: not merely inactive, unavailable.
   const icon = scrollToggle.querySelector('.kbdicon');
   if (icon) icon.classList.toggle('off', !scrollbackEnabled);
   scrollToggle.title = scrollbackEnabled
@@ -5354,11 +4434,8 @@ scrollToggle.addEventListener('click', () => {
 // after `zoomToggle` exists, and reads scrollbackEnabled at that point.
 updateScrollbackUI();
 
-// ─── Fullscreen toggle (⛶) ───────────────────────────────────────────────────
-// Hides the browser chrome — the reliable way to reclaim address-bar space,
-// especially in mobile landscape. Needs a user gesture (this click). Not every
-// mobile browser supports element fullscreen (iOS Safari notably), so degrade
-// gracefully with a toast.
+// ─── Fullscreen toggle (⛶) ─────────────────────────────────────────────────
+// Reclaims the address bar's space. Needs this click; iOS Safari lacks it, so a toast.
 const fsToggle = $('fstoggle');
 const fsActive = () => !!(document.fullscreenElement || document.webkitFullscreenElement);
 function updateFsUI() { fsToggle.classList.toggle('on', fsActive()); }
@@ -5381,20 +4458,10 @@ document.addEventListener('fullscreenchange', () => { updateFsUI(); fitTerminal(
 document.addEventListener('webkitfullscreenchange', () => { updateFsUI(); fitTerminal(); });
 updateFsUI();
 
-// ─── Terminal font cycle (Aa) ────────────────────────────────────────────────
-// Cell height differs per font, so a switch re-sizes the backing canvas and
-// changes the aspect ratio — hence the fitTerminal() after each change.
-//
-// THE CYCLE IS THREE SLOTS, NOT A LIST OF FONTS. cycleFonts(mobile) resolves
-// the registry's visible entries against the current screen, substituting a
-// slot's device variant where it has one ("Modern" is Flexi False 1.60 wide
-// and Flexi True narrow). Read the block at the top of fonts/index.js before
-// changing anything here.
-//
-// The list is the same LENGTH and ORDER on every device, which is the property
-// this file depends on: `fontIndex` is an index into a SLOT, so it stays valid
-// across a rotation and only the font behind it changes. Nothing here needs to
-// know which slots have variants.
+// ─── Terminal font cycle (Aa) ──────────────────────────────────────────────
+// A font change resizes the backing canvas, so each is followed by fitTerminal().
+// `fontIndex` names a SLOT of cycleFonts(mobile), whose length and order are the
+// same on every device, so it survives a rotation.
 let fontIndex = cycleIndexById(activeFont.id, isMobile());
 // A stored font counts as a past choice, so a reload doesn't undo it on the next
 // breakpoint crossing.
@@ -5405,12 +4472,9 @@ const fontToggle = $('fonttoggle');
 function cycle() { return cycleFonts(isMobile()); }
 function currentFont() { return cycle()[fontIndex]; }
 
-// `live` marks a font change made UNDER A BOARD that is mid-screen — the font
-// picker, and nothing else. The dialect parsers own state the board established
-// and says nothing about again, so a live change carries it across where the
-// call's own entry points reset it. Cells already drawn are never rewritten
-// either way; they hold raw bytes and raw attribute indices, and re-reading
-// them through the new font's palette is what makes a switch reversible.
+// `live`: a change under a board mid-screen (the picker), which carries the
+// dialect's state across. Drawn cells hold raw bytes and attributes, so any
+// switch is reversible.
 function applyFont(font, { live = false } = {}) {
   if (!renderer.setFont(font)) return;   // no-op if it's already active
   const prevCols = COLS;
@@ -5426,14 +4490,8 @@ function applyFont(font, { live = false } = {}) {
   if (font.emulation === 'atascii') atascii.enter();
   COLS = fontCols(font);
   if (COLS !== prevCols) {
-    // A column change is a different terminal, not just a different typeface —
-    // but the session survives it. term.reflow() re-wraps the screen AND the
-    // scrollback to the new width rather than reallocating a blank buffer the
-    // way resize() does, so switching 80 ⇄ 40 keeps what is on screen readable.
-    //
-    // Scrollback carries this even when the UI toggle is off: the toggle gates
-    // *navigation*, not capture — the ring is always filling — so the history a
-    // re-flow needs is there whether or not the user can scroll to it.
+    // term.reflow() re-wraps screen and scrollback (always captured, whatever
+    // the toggle) to the new width.
     term.reflow(COLS, ROWS);
     renderer.resize(COLS, ROWS);   // also re-drops the caches setFont just dropped
     snapToLive();
@@ -5442,43 +4500,19 @@ function applyFont(font, { live = false } = {}) {
   dirty = true;         // force a full repaint: setFont dropped the cell cache
 }
 
-// What the server needs to be told about the window. Sent with the dial
-// message, which is the ONLY moment it can be sent: once a carrier is up
-// nothing but modulated audio crosses the socket (README / PROTOCOLS.md), so
-// there is no side channel for a live resize. Changing columns mid-call
-// therefore resizes this end only, and the BBS learns on the next dial.
-// A board font not yet on screen still decides the width the board is told.
+// The window size rides on the dial message: after carrier only audio crosses,
+// so a mid-call column change reaches the board on the next dial. A pending
+// board font decides it.
 function windowSize() {
   const cols = altFontActive && !altFontApplied ? fontCols(altFontPick) : COLS;
   return { cols, rows: ROWS };
 }
 
-// Reads `activeFont`, NOT currentFont(). They are the same thing except in one
-// case that matters: when an outline font's file fails to load the renderer
-// falls back to a bitmap that is deliberately NOT in the cycle, and the button
-// must then describe what is actually on screen rather than the slot the user
-// last pressed.
-// ─── Board font overrides (config/altfonts.txt) ─────────────────────────────
-//
-// A few boards are not drawn against CP437. An Amiga board's art is cut against
-// Topaz and its high bytes are ISO-8859-1, so the same stream that is a logo
-// there is a hail of guillemets and fractions here. The operator names such a
-// board in config/altfonts.txt and the server serves the map at /altfonts.json;
-// one font id settles the typeface, the encoding AND the column count, because
-// a registry entry carries all three.
-//
-// WHY THE MAP IS HELD RATHER THAN QUERIED. The column count has to be known
-// before the dial message goes out — windowSize() rides along with it and there
-// is no side channel once a carrier is up. Holding the map means the font is
-// already applied by the time connect() builds that message.
-//
-// It is NOT a preference and nothing here writes one. The user's own font comes
-// back when the call ends, and on the next load regardless — the same rule
-// `connect=auto` follows for the speaker.
-// A listed board's font is the call's DEFAULT, not a lock: many boards speak
-// both PETSCII widths, or PETSCII and ANSI, so the font button opens a picker
-// for the call instead. A listed board is always a board-font call, even when
-// its font is the one already on screen, so the picker is always there.
+// ─── Board font overrides (config/altfonts.txt) ────────────────────────────
+// A listed board gets a font id, which settles typeface, encoding, columns and
+// emulation. The map is fetched ahead (/altfonts.json) because the columns must
+// be known when the dial message goes out. Not a preference: the user's font
+// returns at hang-up. It is the call's default; the font button opens a picker.
 let altFontMap = {};
 let altFontActive = null;    // the board's default font for this call, or null
 let altFontPick = null;      // the font chosen for this call; starts as the default
@@ -5529,13 +4563,8 @@ function applyAltFont() {
 }
 
 /**
- * A choice from the picker. For this call only; nothing is persisted.
- *
- * `live` once the board font is on screen: the board is mid-page and the two
- * PETSCII widths are the same dialect at a different width, so the colour it
- * set and the charset it selected must survive the pick. A pick made while
- * still dialling is not live — it lands on applyAltFont() at carrier, where
- * there is no board state yet and the reset is the right entry.
+ * A choice from the picker, for this call only. `live` once the board font is
+ * on screen, so the board's colour and charset survive the pick.
  */
 function pickAltFont(f) {
   if (!altFontActive || !f) return;
@@ -5586,32 +4615,22 @@ function openFontPicker() {
   (focus || list.firstChild).focus();
 }
 
-/**
- * What the picker offers: the Aa slots for this screen, then the board-specific
- * fonts — anything hidden that carries its own charset. The fallback bitmaps
- * are hidden with no charset, so they are not offered. The board's default is
- * always in the list, whatever it is.
- */
+/** The picker: this screen's Aa slots, then hidden fonts carrying a charset, and always the board's default. */
 function pickerFonts() {
   const list = [...cycle(), ...FONTS.filter((f) => f.hidden && (f.charset || f.charsets))];
   if (altFontActive && !list.includes(altFontActive)) list.push(altFontActive);
   return list.filter((f, i) => list.indexOf(f) === i);
 }
 
+// Reads activeFont, not currentFont(): after a load failure the fallback bitmap,
+// which has no slot, is what is on screen.
 function updateFontUI() {
   const f = activeFont;
   // Lit whenever we're off THIS DEVICE's default. Comparing against a single
   // DEFAULT_FONT_ID stopped working when the default became device-dependent:
   // a phone on its own default would have shown as "changed" forever.
   fontToggle.classList.toggle('on', f.id !== deviceDefaultFont(isMobile()).id);
-  // SAME WORDING AS THE TOAST. The tooltip used to append the technical name —
-  // `Font: Modern (Flexi IBM VGA False 1.60)` — on the reasoning that it is the
-  // only way to tell the two "Modern" variants apart. That is true and it is
-  // not the user's problem: the slot label is the whole vocabulary the UI
-  // offers, and showing a second, different name for the same thing invites the
-  // question "which of these did I pick?". The technical name is still on the
-  // registry entry for anyone debugging, and the toast and the tooltip now
-  // agree word for word.
+  // The slot label only, matching the toast.
   fontToggle.title = altFontActive
     ? `Font: ${fontLabel(altFontPick)} — this board's default is ${fontLabel(altFontActive)}; click to choose`
     : `Font: ${fontLabel(f)} — ${fontCols(f)} columns`;
@@ -5632,11 +4651,7 @@ fontToggle.addEventListener('click', () => {
   const f = currentFont();
   applyFont(f);
   updateFontUI();
-  // The FONT id is persisted, not the slot index. A slot is a position in a
-  // list that may be reordered by a future release, while an id names a
-  // specific file — and cycleIndexById() maps it back to a slot on load,
-  // device-awarely, so a preference saved on a phone still resolves on a
-  // desktop and vice versa.
+  // Persist the font id, not the slot index; cycleIndexById() maps it back per device.
   prefs.set('fontId', f.id);
   // One shape for every font, whether or not the column count moved: the slot
   // label, then the width it implies. The width is a property of the font
@@ -5645,21 +4660,10 @@ fontToggle.addEventListener('click', () => {
   showToast(`Font: ${fontLabel(f)} — ${COLS} columns`);
 });
 
-// Crossing the mobile breakpoint (rotation, window resize) re-picks the
-// automatic default — but never after the user has touched the button, and
-// never over a board font.
-//
-// A BOARD FONT IS NOT A PREFERENCE, so a rotation must not take it away. The
-// font a board is served settles its ENCODING and its column count as well as
-// its typeface — and, for a PETSCII board, its EMULATION too, so dropping it
-// mid-call swaps the parser out from under a live stream and every cell already
-// on screen is left holding bytes the new atlas cannot draw. That presents as
-// the whole screen turning to garbage on a rotation, which is how it was found.
-//
-// What the breakpoint re-picks is the USER's font, so that is what is updated:
-// the cycle index moves, and `altFontPrev` — the font endAltFont() puts back
-// when the call ends — is re-pointed at the variant this screen wants. The
-// switch then happens at hang-up, where it is free.
+// Crossing the mobile breakpoint re-picks the automatic default, never after
+// the user has chosen and never over a board font: that settles the encoding,
+// columns and emulation, and dropping it mid-call garbles the screen. During a
+// board font only `altFontPrev`, restored at hang-up, is re-pointed.
 const applyFontAcrossBreakpoint = (want) => {
   if (altFontActive) {
     altFontPrev = want;
@@ -5685,14 +4689,8 @@ window.addEventListener('resize', () => {
     applyFontAcrossBreakpoint(want);
     return;
   }
-  // A preference HAS been expressed — but what was chosen is a SLOT, not a
-  // file. If that slot has a different font on this screen, honouring the
-  // choice means switching to it, not staying on the variant meant for the
-  // other screen. So the index is held and the font behind it re-resolved.
-  //
-  // This is why the cycle's length and order must not vary by device: the held
-  // index is only meaningful if it names the same slot on both sides of the
-  // breakpoint.
+  // The user chose a SLOT: hold the index and re-resolve its font for this
+  // screen. Hence the cycle has the same length and order on every device.
   applyFontAcrossBreakpoint(currentFont());
   // NOT persisted, and not treated as a new choice. The user picked "Modern";
   // which of its two files a rotation lands on is our decision, and writing it
@@ -5701,32 +4699,13 @@ window.addEventListener('resize', () => {
 });
 updateFontUI();
 
-// ─── Outline (TTF) font wiring ──────────────────────────────────────────────
-// An outline font's atlas cannot be built until its file arrives, so the
-// renderer builds it asynchronously and calls back. Two callbacks, two cases:
-//
-//   onAtlasReady      the file landed. Repaint, and re-fit — the atlas is the
-//                     first thing that can confirm the metrics are usable.
-//
-//   onFontUnavailable the file did NOT load. FONTS.md is emphatic that this
-//                     falls back to a BITMAP font from the registry and NEVER
-//                     to a system font: a system fallback silently substitutes
-//                     different advance widths and cell metrics, so the failure
-//                     presents as a terminal whose grid is subtly wrong rather
-//                     than as an obvious error. Failing VISIBLY — moving the
-//                     control and saying so — is the entire point.
-//
-// Placed here, after the font cycle, because the fallback has to drive the same
-// state the Aa button drives. Reaching backwards for those from the render
-// stack above would work (they hoist) but would hide the coupling.
+// ─── Outline (TTF) font wiring ─────────────────────────────────────────────
+// onAtlasReady repaints and re-fits. onFontUnavailable falls back to a BITMAP
+// font, never a system font (wrong metrics, silently), and says so.
 renderer.onAtlasReady = () => { dirty = true; fitTerminal(); };
 renderer.onFontUnavailable = (font, fallback) => {
   showToast(`${font.name} unavailable — using ${fallback.name}`);
-  // fontIndex is deliberately LEFT ALONE, pointing at the slot that just
-  // failed, so the next Aa press advances past it instead of retrying the file
-  // that would not load. cycleIndexById() cannot help here — the fallback is
-  // hidden and has no slot — and updateFontUI() reads activeFont, so the
-  // button still names what is on screen.
+  // fontIndex stays on the failed slot, so the next Aa press moves past it.
   fontChosenByUser = true;          // don't let a breakpoint re-pick over this
   applyFont(fallback);
   updateFontUI();
@@ -5735,13 +4714,8 @@ renderer.onFontUnavailable = (font, fallback) => {
   // a permanent change to the user's saved choice.
 };
 
-// ─── Zoom magnification toggle (2× / 3×) ────────────────────────────────────
-// Sets how far the one-finger zoom above magnifies. Nothing else in the UI
-// changes size — this only takes effect while zooming.
-// Third setting (factor 0) disables the touch magnifier entirely. Its icon is a
-// magnifier with a red prohibition sign drawn over it in CSS (see #zoomtoggle
-// .zoomicon.off in index.html) — the emoji underneath doesn't follow the amber /
-// green button colours, but the off state is never lit, so that costs nothing.
+// ─── Zoom magnification toggle (2× / 3× / off) ─────────────────────────────
+// How far the one-finger zoom magnifies; factor 0 disables it.
 const zoomToggle = $('zoomtoggle');
 
 function updateZoomUI() {
@@ -5752,13 +4726,8 @@ function updateZoomUI() {
   zoomToggle.classList.toggle('on', zoomLevel === 1 && !zoomSuppressed());
   icon.classList.toggle('off', !zoomEnabled());
   icon.textContent = zoomEnabled() ? `${z}×` : '\u{1F50D}';
-  // Suppressed by scrollback: the button goes to the same crossed-out magnifier
-  // as the user's own off setting AND becomes unclickable, because cycling the
-  // magnification while it can't fire would be a control that visibly does
-  // nothing. The title says which switch to throw to get it back.
-  // The one place the gesture-ownership class is written. Both switches that
-  // can change the answer (this button and the scrollback toggle) already come
-  // through here, so it cannot fall out of step with zoomEnabled().
+  // Scrollback suppresses zoom: crossed out and unclickable. This is the one
+  // writer of the gesture-ownership class, and both switches come through here.
   document.body.classList.toggle('gestures-free', gesturesFree());
   zoomToggle.disabled = zoomSuppressed();
   zoomToggle.title = zoomSuppressed()
@@ -5778,18 +4747,10 @@ zoomToggle.addEventListener('click', () => {
 });
 updateZoomUI();
 
-// ─── Page-scroll grab bar ────────────────────────────────────────────────────
-// The terminal canvas sets touch-action:none (deliberately — see index.html), so
-// a drag anywhere on it belongs to the zoom-pan or the scrollback swipe and can
-// never scroll the page. In the two layouts that DO scroll — mobile with the
-// on-screen keyboard open, and short viewports — that left the page unreachable
-// by touch once the keyboard was up. This strip is the handle for it: a few
-// pixels between the terminal and the keyboard, outside the canvas, with
-// touch-action:pan-y so the browser scrolls natively from a drag starting here.
-//
-// Only the mouse needs code. It is shown only when there is actually something
-// to scroll, so it doesn't take height (or invite a drag that does nothing) in
-// the ordinary full-height desktop layout.
+// ─── Page-scroll grab bar ──────────────────────────────────────────────────
+// The canvas is touch-action:none, so in the layouts that scroll (mobile with
+// the keyboard open, short viewports) this strip outside it, pan-y, is the
+// handle. Only the mouse needs code; shown only when there is something to scroll.
 (function pageGrab() {
   const bar = $('pagegrab');
   if (!bar) return;
@@ -5868,26 +4829,9 @@ updateZoomUI();
   }, true);
 })();
 
-// ─── Welcome panel (every visit, until dismissed for good) ───────────────────
-// The same shell as the about panel, with its text coming from welcome.html as
-// a plain HTML fragment so the greeting can be reworded without touching the
-// app.
-//
-// It shows on EVERY load, not just the first, and keeps showing until the
-// visitor clicks "Don't show this again". That is the one thing that suppresses
-// it permanently — closing it, pressing Get started, reloading, or dialling a
-// board all leave it armed for next time, because a greeting nobody chose to
-// silence is the greeting a returning visitor still wants to be able to reach.
-// (The old behaviour keyed off `welcomed`, which was set merely by *opening*
-// the panel; that key is now ignored, so a browser that has been here before
-// sees the panel again until it opts out — deliberate, since there was no way
-// to opt out before.)
-//
-// Precedence is unchanged and load-bearing: a shared ?connect= link suppresses
-// the panel outright for that visit — that visitor gets the Connect prompt,
-// which is the louder and more useful of the two — and the two are never on
-// screen together. See maybeAutoConnect, which calls markWelcomed() for the
-// same reason.
+// ─── Welcome panel (every visit, until dismissed for good) ─────────────────
+// Text from welcome.html. Only "Don't show this again" silences it. A shared
+// ?connect= link suppresses it for that visit (the Connect prompt wins).
 const WELCOMED_KEY = 'welcomeDismissed';
 /** Suppress the panel from here on. The only thing that does. */
 function markWelcomed() { prefs.set(WELCOMED_KEY, true); }
@@ -5937,38 +4881,17 @@ let welcomeOpened = false;
   });
   modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
 
-  // Every visit until dismissed for good. A shared link that will raise the
-  // Connect prompt still takes precedence.
-  // Registered with the splash gate the moment it decides to open: `open()`
-  // settles once the panel is up, or once its fetch has failed and it never
-  // will be. A visit that shows no panel registers nothing.
+  // Registers with the splash gate only when it decides to open.
   if (!prefs.get(WELCOMED_KEY) && !(shared.connect && shared.host)) {
     welcomeOpened = true;
     greetings.push(open());
   }
 })();
 
-// ─── What's new panel (once per edition) ─────────────────────────────────────
-// The welcome panel's shell and typography, with its text coming from
-// whatsnew.html, and the same division of labour: the app knows nothing about
-// the content and the content carries its own edition number.
-//
-// Who sees it: exactly the visitors the welcome panel has nothing to say to.
-// Somebody being greeted for the first time is not told what changed, and a
-// shared ?connect= link still outranks both — that visitor gets the Connect
-// prompt, which is the same precedence rule welcomePanel states.
-//
-// When: once per edition. `whatsnew-version: <n>` in whatsnew.html is the whole
-// mechanism — the number is read off the fetched text and the last one seen is
-// stored, so an edit that does not bump it interrupts nobody, and bumping it
-// shows the panel once to everyone who has not seen that number. Deliberately
-// in the content file rather than in config or in the app: whoever writes the
-// update is the one who decides it is worth an interruption, and it is one file
-// to edit and reload, no rebuild and no restart.
-//
-// The splash gate holds for this one exactly as it does for the other two: it
-// is a box over the page at load, and the rain has nobody to fade for while it
-// is up. It registers the same way — one line at the point it decides to open.
+// ─── What's new panel (once per edition) ───────────────────────────────────
+// Text from whatsnew.html, shown once per `whatsnew-version: <n>` read from it,
+// so whoever writes the update decides whether it interrupts. Not to a visitor
+// being welcomed, nor over a shared ?connect= link. Holds the splash gate.
 const WHATSNEW_KEY = 'whatsnewSeen';
 
 (function whatsnewPanel() {
@@ -6017,11 +4940,7 @@ const WHATSNEW_KEY = 'whatsnewSeen';
   goBtn && goBtn.addEventListener('click', close);
   modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
 
-  // The on-demand route: any element carrying `data-whatsnew` in injected panel
-  // text. Delegated from the document rather than wired in aboutPanel, so
-  // about.html can move the link wherever it reads best without the app
-  // knowing where it is. The about panel is closed first — two panels stacked
-  // would leave Escape closing the wrong one.
+  // Any `data-whatsnew` element in panel text opens it; the about panel closes first.
   document.addEventListener('click', (e) => {
     const el = e.target.closest && e.target.closest('[data-whatsnew]');
     if (!el) return;
@@ -6035,20 +4954,10 @@ const WHATSNEW_KEY = 'whatsnewSeen';
   if (!welcomeOpened && !(shared.connect && shared.host)) greetings.push(open({ auto: true }));
 })();
 
-// ─── Share panel (⤳) ─────────────────────────────────────────────────────────
-// Two links, built fresh each time the panel opens so they always describe what
-// the controls say right now:
-//
-//   • This BBS — the current destination and modulation, with connect=1 so
-//     the recipient lands in a dialling terminal rather than on a form. Anyone
-//     who'd rather they didn't can delete that one parameter; it's plainly named.
-//   • SynthLink — the bare page URL, no query at all, which is the "here's this
-//     project" link and deliberately dials nothing.
-//
-// Copy uses the async clipboard API where it exists and falls back to selecting
-// the field, which is also why the URL lives in a readonly <input> rather than a
-// <div>: on a browser that refuses clipboard access the user can still select-all
-// and copy by hand, and on mobile a tap selects the whole thing.
+// ─── Share panel (⤳) ───────────────────────────────────────────────────────
+// Two links built fresh on open: this board and modulation (connect=1, so the
+// recipient lands on a Connect prompt), and the bare page. The URL sits in a
+// readonly <input> so it can be selected by hand where the clipboard is refused.
 (function sharePanel() {
   const btn = $('sharebtn'), modal = $('sharemodal'), closeBtn = $('shareclose');
   const bbsField = $('sharebbs'), homeField = $('sharehome');
@@ -6072,11 +4981,7 @@ const WHATSNEW_KEY = 'whatsnewSeen';
     bbsRow.hidden = !host || isSipHost(host);
     if (bbsRow.hidden) return;
     const port = portEl.value.trim() || '23';
-    // On by default (the checkbox's `checked` attribute in index.html): someone
-    // sharing a board almost always means "go and see this", and the prompt makes
-    // that safe to assume — the recipient still chooses, and closing it leaves
-    // them on a terminal already pointed at the board. Unticking drops the
-    // parameter for a link that just sets the controls.
+  // On by default: the recipient still chooses at the prompt.
     const connectOnOpen = !!(autoBox && autoBox.checked);
     bbsField.value = buildShareURL(origin, pathname, {
       host, port, speed: protocolEl.value, connect: connectOnOpen,
@@ -6118,11 +5023,8 @@ const WHATSNEW_KEY = 'whatsnewSeen';
     embedView.hidden = which !== 'embed';
   }
 
-  // The speed menu is CLONED from the header's every time the builder opens, so
-  // a protocol added to index.html reaches the wizard with nothing to update
-  // here. `direct` is the one omission: telnet bypass is gated to one dial
-  // server-wide per interval, so an embed dialling through it would queue behind
-  // every other embed anywhere, and the queue is a silent delay.
+  // Cloned from the header's menu each time, minus `direct`: bypass allows one
+  // dial server-wide per interval, so embeds would queue silently.
   function fillSpeeds(selected) {
     eSpeed.textContent = '';
     for (const o of protocolEl.options) {
@@ -6203,32 +5105,17 @@ const WHATSNEW_KEY = 'whatsnewSeen';
   }, true);
 })();
 
-// ─── Paste box ───────────────────────────────────────────────────────────────
-// Right-click over the terminal opens a small panel holding a real textarea.
-// That textarea IS the mechanism: it takes the browser's own paste, so nothing
-// here asks for clipboard permission and nothing depends on
-// navigator.clipboard.readText(), which is refused outright by browsers this
-// has to work on. Ctrl+V is deliberately untouched and still sends 0x16 down
-// the wire, because BBS editors use it.
-//
-// It works with no carrier too, and that is a feature rather than an oversight:
-// modemWrite() routes to the AT command line then, and atInput() already takes
-// a whole string a character at a time, so pasting a host:port to dial is the
-// same code path as pasting into a message editor. What is typed here goes to
-// the modem VERBATIM — nothing is stripped, rewritten or normalised.
-//
-// The context menu is claimed on the canvas alone and only on desktop; a
-// long-press on a phone keeps whatever the browser already does with it.
+// ─── Paste box ─────────────────────────────────────────────────────────────
+// Right-click on the canvas (desktop) opens a real textarea, which takes the
+// browser's own paste with no clipboard permission. Ctrl+V still sends 0x16.
+// With no carrier it feeds the AT line. Text goes to the modem verbatim.
 (function pasteBox() {
   const modal = $('pastemodal'), box = $('pastetext'), note = $('pastenote');
   const sendBtn = $('pastesend'), cancelBtn = $('pastecancel'), closeBtn = $('pasteclose');
   if (!modal || !box) return;
 
-  // What it will cost to send. With a carrier we know the negotiated rate, so
-  // say how long it will take — at 300 bps a casual paste is minutes of
-  // transmission with no way to call it back, and the number is a better answer
-  // than a length cap because it lets the user decide with the figure in front
-  // of them. Ten bits per character is the start and stop bits included.
+  // With a carrier, say how long it will take (10 bits a character): at 300 bps
+  // a paste can be minutes with no recall.
   function describe() {
     const n = box.value.length;
     if (!n) { note.textContent = carrier ? '' : 'No carrier — this goes to the command line.'; return; }
@@ -6315,21 +5202,11 @@ protocolEl.addEventListener('change', () => {
 hostportEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { commitHostPort(); connect(); } });
 hostportEl.addEventListener('change', commitHostPort);
 
-// ─── On-screen keyboard (mostly for mobile) ──────────────────────────────────
-// Data-driven so it's easy to maintain: each view is rows (or, for the numpad
-// view, two pads + a foot) of key defs. A key is { t:label, s:bytesToSend,
-// n:namedKey, c:cssClass, u:gridUnits }; `cycle:true` advances the view,
-// `mod:'ctrl'|'shift'` is a sticky modifier, and `{blank:true}` is an explicit
-// empty slot — kept in the data so a missing key can simply replace it later
-// without reflowing anything. One ⇧# key cycles the four views.
-//
-// A key carries EITHER `s` (literal bytes, used for the printable characters)
-// or `n` (a name that namedSeq() resolves against the current modifier state).
-// Everything non-printing uses `n`, so the on-screen and physical paths emit
-// identical sequences by construction rather than by two lists agreeing.
-//
-// Widths are in grid units (`u`), one unit being a column of the 10-wide letter
-// rows; see the .u1/.u2 rules in index.html for why that matters.
+// ─── On-screen keyboard ────────────────────────────────────────────────────
+// Data-driven: views of rows (or pads) of { t:label, s:bytes, n:namedKey,
+// c:cssClass, u:gridUnits }; `cycle` advances the view, `mod` is a sticky
+// modifier, `blank` an empty slot. Non-printing keys use `n`, resolved by
+// namedSeq(), so on-screen and physical keys send identical sequences.
 const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
 (function buildKeyboard() {
   const chr   = (ch, c) => ({ t: ch, s: ch, c });           // a key that sends itself
@@ -6394,12 +5271,8 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
       // soaks up the remainder, the way space does on view 1.
       [u(CYCLE, WIDE), u(SHFT, WIDE), u(F[11], MID), u(F[12], MID), TAB],
     ]},
-    // View 3 — symbols + modifiers + the full nav/arrow cluster. The arrows are
-    // repeated here (same positions as view 1) because this is the only view
-    // carrying both Ctrl and Shft, so it is where Ctrl+← (word-left) and
-    // Shift+↑ can be composed. It also holds @ [ \ ] ^ _ ? — with its own Ctrl
-    // that covers NUL, ESC, FS, GS, RS, US and DEL without the modifier having
-    // to survive a view change. Cols 6–7 of both rows are reserved.
+    // View 3 — symbols, both modifiers and the arrows, so Ctrl+← and Shift+↑ can
+    // be composed and Ctrl reaches NUL, ESC, FS-US and DEL.
     { kind: 'rows', rows: [
       chars('!@#$%^&*()'),
       chars('`~-_=+[]{}'),
@@ -6413,14 +5286,8 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
       [u(CYCLE, WIDE), u(SHFT, WIDE), u(ESC, WIDE), u(DEL, WIDE),
        u(END, WIDE), u(LF, WIDE), u(DN, WIDE), u(RT, WIDE)],
     ]},
-    // View 4 — navigation + numeric keypad. Sticky, so it keeps its own
-    // space / ⏎ / ⌫ in the foot. Arrows dropped (view 3 has them with the
-    // modifiers); ↑'s slot becomes BRK.
-    //
-    // The nav pad is rendered FIRST and the number pad second, so the digits
-    // land under the thumb of a right hand holding the phone one-handed — the
-    // digits are what you come to this view to type, the nav keys are the
-    // occasional press.
+    // View 4 — nav and numpad, sticky, with its own space/⏎/⌫. The number pad
+    // sits second, under a right thumb.
     { kind: 'pads',
       num: [ chr('7'), chr('8'), chr('9'), chr('/','mod'),
              chr('4'), chr('5'), chr('6'), chr('*','mod'),
@@ -6435,18 +5302,10 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
   // ones. The numpad (3) is absent on purpose: it stays until you cycle out.
   const ONE_SHOT_VIEWS = [1, 2];
 
-  // ── Sticky modifier + view-lock state machine ──────────────────────────────
-  // Each modifier is 'off' | 'armed' | 'locked'. A tap toggles off↔armed; a long
-  // press (see LOCK_MS) promotes to locked; a tap on either armed or locked
-  // returns to off. An armed modifier is consumed by the next key, a locked one
-  // survives it. Changing view clears both regardless — a panel change is a
-  // clean slate, which is the least surprising rule and the one that means you
-  // can never carry an invisible modifier into a view where you can't see it.
-  //
-  // `viewLocked` is the same idea for the shift-like views: long-press ⇧# and
-  // the view you land on stops being one-shot. Kept as pure functions over an
-  // explicit state object so the transitions are testable without a DOM
-  // (tools/tests/kbdmodtest.js drives exactly these).
+  // ── Sticky modifiers and view lock ─────────────────────────────────────────
+  // A modifier is 'off' | 'armed' | 'locked': tap toggles off↔armed, a hold
+  // locks, a tap clears either. Armed is consumed by the next key. A view change
+  // clears both. A held ⇧# locks the view. Pure, for kbdmodtest.
   const LOCK_MS = 550;      // hold time to promote armed → locked
   const LOCK_SLOP = 10;     // px of movement that cancels the hold
 
@@ -6460,14 +5319,8 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
     if (st[which] === 'locked') { modReleaseLocks(st); return; }
     st[which] = st[which] === 'off' ? 'armed' : 'off';
   }
-  // Hold: promote to locked (the tap already ran on pointerdown, so by now it is
-  // 'armed' — unless the tap turned it off, in which case the hold still means
-  // "lock it", which is what a user holding the key wants).
-  //
-  // Locking a modifier MUST also lock the view. On the shift-like views a
-  // keypress otherwise falls back to view 1, which strands the locked modifier
-  // on a panel that neither shows its key nor offers the capitals or symbols it
-  // was locked for — the lock would appear to release itself after one key.
+  // A hold locks even if the tap turned it off. Locking a modifier locks the
+  // view too, or a keypress drops to view 1 and strands it.
   function modHold(st, which) { st[which] = 'locked'; st.viewLocked = true; }
   // Releasing: locks come off together, but an armed modifier is left alone —
   // it belongs to the keystroke the user is part-way through composing.
@@ -6484,19 +5337,8 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
   // A view change is a clean slate.
   function modClear(st) { st.ctrl = 'off'; st.shift = 'off'; }
 
-  // Where ⇧# goes. Normally it advances through the views in order, but with
-  // ANYTHING locked — a locked view, a locked Ctrl or a locked Shift — it
-  // becomes an escape hatch back to view 0 instead.
-  //
-  // The reasoning: locking is a deliberate gesture you make to type a run of
-  // something, and ⇧# afterwards is how you say you are done. Advancing then
-  // is doubly wrong — it lands you on a further panel you did not ask for AND
-  // silently drops the lock on the way (the caller clears it either way), so
-  // one press produces two surprises. Going to view 0 is what a user wants
-  // after a locked run essentially every time, and it gives every lock one
-  // obvious way out, which is the same key that got them into it.
-  //
-  // Pure, and named, so tools/tests/kbdmodtest.js can drive it without a DOM.
+  // ⇧# advances the view, but with anything locked it returns to view 0: the
+  // way out of a locked run. Pure, for kbdmodtest.
   function nextView(view, nViews, st) {
     const locked = st.viewLocked || st.ctrl === 'locked' || st.shift === 'locked';
     return locked ? 0 : (view + 1) % nViews;
@@ -6504,19 +5346,9 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
   const modActive = (st, which) => st[which] !== 'off';
 
   // ── Alt+numpad code entry ──────────────────────────────────────────────────
-  // A period PC reached the whole upper CP437 range — ░▒▓█, the box-drawing and
-  // block characters people drew ANSI with — by holding Alt and typing a decimal
-  // code on the numpad. The renderer has had all 256 glyphs from the start, so
-  // this only ever needed an input path; the numpad view is the natural home.
-  //
-  // Always THREE digits, as it was on DOS: 065, not 65. That makes the entry
-  // self-terminating, which matters here because there is no Alt key being
-  // physically held to release — Alt is sticky instead, and the third digit is
-  // what commits. Anything that is not a digit cancels the entry and then acts
-  // normally, so an accidental Alt costs one keystroke and never swallows it.
-  //
-  // `altDigits` is null when not armed, otherwise the digits so far ('' when
-  // freshly armed). Kept as a pure accumulator so kbdmodtest can drive it.
+  // DOS-style three-digit decimal codes for all 256 glyphs. Alt is sticky, so
+  // the third digit commits; any other key cancels and then acts normally.
+  // `altDigits` is null when not armed. Pure, for kbdmodtest.
   let altDigits = null;
   const altArmed = () => altDigits !== null;
 
@@ -6531,13 +5363,8 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
   }
 
   // ── Long-press plumbing ────────────────────────────────────────────────────
-  // The timer CANNOT live on the button: every press calls render(), which
-  // rebuilds the whole keyboard, so the element that saw pointerdown is gone
-  // before its own pointerup could ever fire — the hold would then always
-  // elapse and every tap would lock. Watching the window instead survives the
-  // rebuild. pointercancel matters as much as pointerup: with the keyboard open
-  // the page itself scrolls on mobile (body.kbd-open), and a hold that turns
-  // into a scroll fires cancel, not up.
+  // render() rebuilds the keyboard on every press, so the timer watches the
+  // window, not the button; pointercancel ends a hold that became a scroll.
   let holdTimer = null, holdX = 0, holdY = 0;
   // The pointer this hold belongs to, and whether it is still down. ONE hold at
   // a time: a fresh press supersedes whatever the last one left behind, so a
@@ -6551,14 +5378,9 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
     holdDown = false; holdId = null;
     cancelKeyHold();
   }
-  // Capture to the keyboard ROOT, which render() empties but never replaces.
-  // Touch implicitly captures to the BUTTON, and render() destroys that button
-  // inside the very handler that armed the timer — the release is then routed
-  // to a removed element and reaches nothing, which is how a press nobody held
-  // was promoted. Held by the root, the release arrives whatever the embedding
-  // page does with the gesture; and hasPointerCapture() is live state, so the
-  // timer can ask whether the finger is still down rather than trust that a
-  // cancel event was delivered.
+  // Capture to the keyboard root, which render() never replaces: a button's
+  // implicit touch capture died with the button and the release went nowhere.
+  // hasPointerCapture() then tells the timer whether the finger is still down.
   function startHold(e, promote) {
     cancelKeyHold();
     holdId = (e && e.pointerId != null) ? e.pointerId : null;
@@ -6576,12 +5398,8 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
       render();
     }, LOCK_MS);
   }
-  // The root sees the captured pointer's own events; the window listeners stay
-  // for the uncaptured case and for the separate touch stream, which still
-  // arrives when the pointer stream is the thing that went wrong. blur is the
-  // tap that moves focus out of the frame.
-  // Capture phase, so it runs BEFORE the key's own handler arms a new hold: any
-  // press ends the previous one even if that one's release was never delivered.
+  // Window listeners cover the uncaptured case and the touch stream; blur is
+  // focus leaving the frame. Capture phase, so a press ends the previous hold.
   kbdEl.addEventListener('pointerdown', () => releaseKeyPointer(), true);
   kbdEl.addEventListener('pointerup', releaseKeyPointer);
   kbdEl.addEventListener('pointercancel', releaseKeyPointer);
@@ -6630,11 +5448,8 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
     b.textContent = (k.alt && altArmed())
       ? (altDigits + '___'.slice(altDigits.length)) : k.t;
 
-    // pointerdown (not click) so it fires without stealing focus and doesn't
-    // double-fire on touch; preventDefault keeps the terminal/page from
-    // scrolling. The long-press timer is layered on top WITHOUT delaying the
-    // press: the tap acts immediately as it always has, and the hold merely
-    // upgrades the result at LOCK_MS. Releasing early therefore costs nothing.
+    // pointerdown so it does not steal focus or double-fire; the tap acts at
+    // once and a hold upgrades it at LOCK_MS.
     b.addEventListener('pointerdown', (e) => {
       e.preventDefault();
 
@@ -6690,11 +5505,7 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
       const seq = keySeq(k, mods);
       if (seq != null) modemWrite(seq);
       modConsume(mods);
-      // CAPS and SYMBOLS are one-shot, like a shift key: after any keypress
-      // drop back to lowercase, which is what you want next far more often than
-      // a second capital. The NUMPAD is deliberately sticky — you go there to
-      // type a run of digits or to navigate, not for a single key. A long press
-      // on ⇧# suppresses the drop-back for as long as you stay on that view.
+      // Caps and symbols are one-shot; the numpad is sticky; a held ⇧# locks.
       if (!mods.viewLocked && ONE_SHOT_VIEWS.indexOf(view) >= 0) view = 0;
       render();
     });
@@ -6749,40 +5560,14 @@ const kbdEl = $('keyboard'), kbdToggle = $('kbdtoggle');
   openKeyboard = () => setOpen(true);
 })();
 
-// ─── Desktop keyboard shortcuts (Alt) ───────────────────────────────────────
-// Alt is the modifier the terminal never sends — keyToSeq() returns null for it
-// — which is why scrollback navigation already lives there. These are the rest
-// of it: the toggles in the button run, on the initial of what they do.
-//
+// ─── Desktop keyboard shortcuts (Alt) ──────────────────────────────────────
+// Alt is the one modifier the terminal never sends.
 //   Alt+K keyboard · Alt+A font (Aa) · Alt+Z zoom · Alt+M speaker · Alt+Enter fullscreen
 //   Alt+C connect · Alt+X hang up
-//
-// C and X are one button between them — #dial is a toggle — so each is gated on
-// the call state rather than both clicking it blind. That way Alt+C during a
-// call does nothing instead of hanging it up, which is the one thing a user
-// pressing "connect" cannot have meant. The gate is `dialing`, the same flag
-// the button's own handler branches on, so there is no second idea of what
-// state the call is in.
-//
-// EACH ONE CLICKS THE REAL BUTTON rather than calling the handler behind it. A
-// second call path would be a second place for the toast, the persisted pref
-// and the cycle order to drift, and every one of these buttons owns state that
-// only its own click handler maintains. It also means a disabled button (zoom,
-// while scrollback is on) correctly does nothing here too, with no second copy
-// of the rule that disabled it.
-//
-// Placed last so every button it names already exists.
-//
-// Not bound on mobile: there is no Alt key, and the toggles are all one tap
-// away. Skipped while a TEXT ENTRY has focus, so Alt+<letter> still belongs to
-// the browser (on macOS it composes characters) in the host:port field.
-// Alt+Enter is exempt from that — it composes nothing anywhere, and wanting
-// fullscreen while the cursor sits in a field is ordinary.
-//
-// Deliberately NOT isFormField(): that counts a BUTTON as a form control, and
-// a button is exactly what has focus after you press one. Using it here left
-// every shortcut dead from the first toolbar click until you clicked away —
-// which is the state a user is in most of the time.
+// C and X are gated on `dialing`, so Alt+C mid-call does nothing. Each clicks
+// the real button, so a disabled one does nothing here too. Not on mobile, and
+// not while a text entry has focus (Alt composes on macOS), except Alt+Enter.
+// Not isFormField(): a focused button would kill every shortcut.
 const altTypingTarget = (el) => !!el && (el.isContentEditable
   || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA');
 const ALT_SHORTCUTS = {
@@ -6818,24 +5603,17 @@ window.addEventListener('keydown', (e) => {
 updateListenUI();
 readyStatus();
 
-// Restore the last protocol before the startup echo, so the terminal opens
-// showing the modulation the user actually left it on.
-// Precedence: a URL's `speed` beats a stored choice beats the menu default.
-// The URL wins because a shared link is a specific invitation — "hear this board
-// at 33600" — and losing to whatever the visitor last picked would make the same
-// link behave differently for different people. Like the destination, it is not
-// persisted (see `shared`).
+// Restore the last protocol before the startup echo. A URL's `speed` beats the
+// stored choice, which beats the menu default; it is not persisted.
 const storedProto = prefs.get('protocol');
 if (storedProto && [...protocolEl.options].some((o) => o.value === storedProto)) {
   protocolEl.value = storedProto;
 }
 if (shared.speed) protocolEl.value = shared.speed;
 
-// ── High-traffic mode: the menu's default, while the server is busy ──────────
-// A SOFT nudge and nothing more. The visitor may still pick any modem — they
-// will get the simulated one — and a shared link's own `speed` is left alone,
-// because that link is a specific invitation to hear a board at a rate. Fetched
-// once, and a failure leaves the menu exactly as the lines above set it.
+// ── High-traffic mode: the menu's default while the server is busy ─────────
+// A soft nudge: any modem may still be picked, and a link's `speed` is kept.
+// One fetch; a failure changes nothing.
 if (!shared.speed) {
   fetch('/status.json', { cache: 'no-store' })
     .then((r) => (r.ok ? r.json() : null))

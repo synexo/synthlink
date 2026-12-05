@@ -1,30 +1,9 @@
 #!/usr/bin/env node
-// Mouse selection and the click actions that share its press: the geometry that
-// turns a pixel into a cell, the predicate that decides a cell is a menu key,
-// the URL scan, and the charset the clipboard is decoded through.
+// Mouse selection and its click actions: pixel → cell (renderer.cellAt, both
+// pitch paths), menuKeyAt/urlAt/isAlnum/rowByte from main.js, and the charset
+// Terminal.getSelectionText() decodes through. Arbitration is uitest's.
 //
 //     node tools/tests/clicktest.js
-//
-// Three sources, three ways in, and the reason for each:
-//
-//   • renderer.cellAt() is called on a SYNTHETIC `this`. The method reads only
-//     cols/rows/cellW/cellH/_layout, so a plain object exercises both the
-//     constant-pitch and the edge-table paths without a canvas, a font file or
-//     an atlas — and the edge-table path is the one that cannot be checked by
-//     eye, since its columns are deliberately not all the same width.
-//
-//   • menuKeyAt/urlAt/isAlnum/rowByte are EXTRACTED FROM public/main.js BY
-//     NAME, the trick sharelinktest, guidetest and altfonttest already use:
-//     main.js runs against a live DOM and cannot be required, and extracting by
-//     name means renaming one of these throws here rather than quietly leaving
-//     a stale copy under test.
-//
-//   • Terminal.getSelectionText() is driven directly — it is pure model.
-//
-// What is NOT here: the listeners. Whether a mousedown reaches the selection
-// action is arbitration between zoom, touch and this, which is live-DOM
-// behaviour; uitest is where that belongs, and a real device is the only place
-// the synthetic-tap question can actually be settled.
 
 const fs = require('fs');
 const path = require('path');
@@ -97,11 +76,8 @@ function extract(decl, name) {
   eq(at(flat40, 359, 349), [39, 24], '40col: bottom-right');
   eq(at(flat40, 9999, 0), [39, 0], '40col: clamps to 39, not to 79');
 
-  // ── 2. renderer.cellAt: the hybrid edge table ──────────────────────────────
-  // The path that matters. A hybrid font's columns do NOT share a pitch — the
-  // mask widens some cells by a pixel so a run of box-drawing meets — so
-  // dividing by cellW lands on the wrong column wherever the table widened one.
-  // Four columns at 8,9,8,9 and three rows at 16,17,16:
+  // ── 2. renderer.cellAt: the hybrid edge table. Hybrid columns do not share a
+  // pitch, so dividing by cellW is wrong. Columns 8,9,8,9; rows 16,17,16:
   const HY = {
     cols: 4, rows: 3, cellW: 8, cellH: 16,
     _layout: { xEdges: [0, 8, 17, 25, 34], yEdges: [0, 16, 33, 49] },
@@ -138,11 +114,8 @@ function extract(decl, name) {
     extract('const', 'URL_RE'),
     extract('fn', 'urlAt'),
   ].join('\n');
-  // COLS is a module-level binding in main.js. Here it is a getter onto the
-  // case's own width, so each row below can be as wide as it needs to be.
-  // cellIsEmpty asks the ACTIVE FONT's charset which positions draw nothing;
-  // CP437's two are NUL and NBSP, and that descriptor is what every font
-  // without an explicit charset resolves to.
+  // COLS is a getter onto each case's width. cellIsEmpty asks the active font's
+  // charset; CP437 (the default descriptor) has NUL and NBSP.
   const scope = {
     get COLS() { return ctx.COLS; },
     activeFont: null,
@@ -282,11 +255,8 @@ function extract(decl, name) {
     eq(M.urlAt(cells, 0), null, 'url: and the shading itself is not a hit');
   }
 
-  // ── 5. Copy decodes through the ACTIVE FONT's charset ──────────────────────
-  // The bug this parameter exists to stop: an Amiga board is Latin-1, so its
-  // high bytes are punctuation used as shading. Read through CP437 they come
-  // out as box drawing, and the clipboard gets mojibake for text that rendered
-  // correctly on screen.
+  // ── 5. Copy decodes through the ACTIVE FONT's charset: a Latin-1 board's high
+  // bytes read through CP437 would put box drawing on the clipboard.
   const { Terminal } = await import('../../public/terminal.js');
   const { CP437, LATIN1 } = await import('../../public/fonts/charsets.js');
 
@@ -328,15 +298,8 @@ function extract(decl, name) {
        'copy: a backwards drag selects the same text');
   }
 
-  // ── 6. isTextEntry: who may keep a keystroke away from the BBS ─────────────
-  // A live carrier used to claim every keydown on the page, so any field the
-  // user clicked into stayed empty while what they typed went down the wire.
-  // The fix turns on this predicate, and the trap it has to avoid is why it is
-  // not isFormField(): that one counts a BUTTON, which is exactly what holds
-  // focus straight after a toolbar press, so gating a carrier on it would cut
-  // the BBS off from the keyboard at the first click of any button.
-  // It compares against `canvas` — the terminal is not a text field, and a
-  // stand-in object is all that identity check needs.
+  // ── 6. isTextEntry: who may keep a keystroke from the BBS ──────────────────
+  // Not isFormField(), which counts the button focused after any toolbar press.
   const CANVAS = { tagName: 'CANVAS' };
   const isTextEntry = new Function('canvas', `${extract('fn', 'isTextEntry')}
     return isTextEntry;`)(CANVAS);

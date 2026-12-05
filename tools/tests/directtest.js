@@ -2,11 +2,9 @@
 /**
  * tools/tests/directtest.js — end-to-end test of Telnet direct (modem-bypass) mode.
  *
- * Drives the REAL server.js session code. The only thing faked is the `ws`
- * module: WebSocketServer is replaced with an EventEmitter that never listens,
- * so no persistent WS server ever enters the process tree (CLAUDE.md: that is
- * what hangs the sandbox). The BBS end is a genuine TCP socket, and the client
- * end is a fake `ws` object that records every frame the server sends.
+ * Drives the REAL server.js session code with only `ws` faked (an EventEmitter
+ * that never listens, so no WS server enters the process tree), a real TCP BBS,
+ * and a fake client socket recording every frame.
  *
  * Covers:
  *   1. direct mode — no PCM, payload both ways, byte-exact,
@@ -15,9 +13,8 @@
  *   4. an unreachable board is answered with the uniform no-connect message,
  *   4b. the two telnet-bypass dial gates: unlisted boards refused, and one
  *       bypass dial server-wide per interval (delayed, never announced),
- *   4c. the telnet-bypass RATE cap, both directions: paced, never dropped,
- *       never announced. lib/throttle.js's own suite proves the pacer; this
- *       proves it is wired to both ends of a real session,
+ *   4c. the telnet-bypass RATE cap wired to both ends: paced, never dropped,
+ *       never announced,
  *   5. a full V.32bis call through server.js with a real originate ModemDSP.
  *
  *   node tools/tests/directtest.js
@@ -56,12 +53,8 @@ const siteOverrides = {};
 // needs a destination nothing else has already taken slots on.
 let fakeDir = null;
 
-// The mock BBS below listens on loopback, and lib/netguard refuses every
-// non-public destination as a CONSTANT — there is no config key to turn it off,
-// which is the point of it. The command-line flag is the seam, and it has to be
-// in argv before netguard is first required (it reads argv once, at load).
-// Scoped to loopback rather than bare, so this harness cannot mask a bug that
-// would let some other private range through.
+// The mock BBS is on loopback, which netguard refuses as a constant; the flag
+// must be in argv before netguard loads, and loopback-only so no other range hides.
 if (!process.argv.includes('--allow-private-ips=127.0.0.0/8')) {
   process.argv.push('--allow-private-ips=127.0.0.0/8');
 }
@@ -160,11 +153,8 @@ bbs.listen(0, '127.0.0.1', () => {
     type: 'dial', host: '127.0.0.1', port: bbsPort, link: 'direct',
   })), false);
 
-  // A payload of the shape a file transfer carries: a literal 0xFF, a 0xFF
-  // followed by bytes that look like a telnet command, a doubled pair, and a
-  // long run. Raw on the wire every one of these is read as IAC by the board,
-  // which is what escapeIAC exists to stop. Kept next to the assertion rather
-  // than at file scope so the two cannot drift.
+  // 0xFF alone, before command-like bytes, doubled, and in a run: raw, the board
+  // reads each as IAC.
   const BINARY_UP = Buffer.from([
     0x01, IAC, 0x02, IAC, IAC, 0x03, IAC, DO, 0x03, 0x04,
     IAC, SB, 0x05, IAC, SE, 0x06, ...new Array(64).fill(IAC), 0x07,
@@ -207,12 +197,8 @@ bbs.listen(0, '127.0.0.1', () => {
        'keystrokes arrive byte-exact, no PCM in between',
        JSON.stringify(up.slice(0, 6).toString('latin1')));
 
-    // The wiring assertion. telnettest proves escapeIAC doubles the right
-    // bytes; only this can show it is attached to the PAYLOAD path — the same
-    // reason the pacer is proved here as well as in throttletest. Note the
-    // count: 64 of these bytes are 0xFF, so an unescaped upload would arrive
-    // some 70 bytes short, with the board's parser having eaten the rest as
-    // commands.
+    // escapeIAC on the PAYLOAD path (telnettest proves the function): 64 bytes
+    // are 0xFF, so an unescaped upload would arrive about 70 bytes short.
     ok(up.equals(expectUp),
        'a binary upload full of 0xFF arrives byte-exact (IAC escaped on the way out)',
        `expected ${expectUp.length}B, got ${up.length}B: ${up.toString('hex')}`);
@@ -287,13 +273,8 @@ bbs.listen(0, '127.0.0.1', () => {
     }, 500);
   }
 
-  // Deferring the connect means failures land after the handshake, so they must
-  // be reported explicitly rather than as a bare NO CARRIER.
-  //
-  // The message used to be `proxyError`, carrying the errno text. It is now a
-  // bare `busy`, identical for every cause, because the errno told a caller
-  // refused from filtered from unreachable — which is what a port scan needs.
-  // The client answers this with a reorder tone and BUSY.
+  // Failures land after the handshake, so they are reported: a bare `busy`,
+  // the same for every cause (an errno would serve a port scan).
   function noConnectMessage() {
     const ws4 = new FakeWS();
     wss.emit('connection', ws4, { socket: { remoteAddress: 'test4' } });
@@ -317,13 +298,8 @@ bbs.listen(0, '127.0.0.1', () => {
     }, 300);
   }
 
-  // Gate 1: telnet bypass only reaches boards the directory offers. A modem
-  // call is paced by its own handshake; bypass is a TCP connect the instant the
-  // dial lands, so without this the server is an open proxy to anywhere.
-  //
-  // The assertion that matters is the CONNECTION COUNT, not the message: a
-  // refusal that still dialled the board would satisfy any check on what the
-  // client was told.
+  // Gate 1: bypass reaches only listed boards, or the server is an open proxy.
+  // Asserted on the CONNECTION COUNT, not the message.
   function bypassGate() {
     console.log('\n── telnet bypass: unlisted boards refused');
     const before = bbsConnections;
@@ -355,12 +331,8 @@ bbs.listen(0, '127.0.0.1', () => {
     }, 200);
   }
 
-  // The port policy: on a host the directory does NOT offer, port 23 and
-  // anything from 1024 up, and nothing else. One clause covers the whole
-  // well-known range without keeping a copy of /etc/services, and it is the
-  // right shape because a board avoids low ports precisely so it need not run as
-  // root. A LISTED board is exempt — some answer on 80 or 443 to get through a
-  // restrictive firewall.
+  // The port policy for an unlisted host: 23 and 1024 up only. A LISTED board is
+  // exempt (some answer on 80 or 443 to get through firewalls).
   function portPolicy() {
     console.log('\n── port policy on unlisted hosts');
     const before = bbsConnections;
@@ -386,14 +358,9 @@ bbs.listen(0, '127.0.0.1', () => {
     dial('port-redis', 6379, false, 'a blocked service port above 1024 is refused');
   }
 
-  // Gate 2: one bypass dial SERVER-WIDE per interval, applied as a DELAY and
-  // never announced. Two dials back to back; the second must reach the board a
-  // full interval after the first.
-  //
-  // The two come from DIFFERENT addresses on purpose. That is the assertion: a
-  // per-client limiter is what a rotating source defeats, so this one is global
-  // and two unrelated visitors share the interval. Driving both from one address
-  // would pass either way and prove nothing.
+  // Gate 2: one bypass dial SERVER-WIDE per interval, as a silent delay. The two
+  // dials come from different addresses: a per-client limit is what a rotating
+  // source defeats.
   function bypassThrottle() {
     console.log('\n── telnet bypass: one dial server-wide per interval');
     const dial = (ws) => ws.emit('message', Buffer.from(JSON.stringify({
@@ -519,12 +486,8 @@ bbs.listen(0, '127.0.0.1', () => {
     }, 50);
   }
 
-  // The per-board concurrency cap: no more than N connections to any one
-  // destination, server-wide, keyed on the RESOLVED address and port. This is
-  // the limit that protects the BOARDS rather than this server, and it is the
-  // only one a real visitor can meet — so unlike the bypass interval it SPEAKS,
-  // and the client answers it with the same reorder tone every other failed
-  // connect gets.
+  // The per-board concurrency cap, keyed on the resolved address and port. It
+  // protects the BOARDS and a real visitor can meet it, so it SPEAKS (reorder tone).
   function perBoardCap() {
     console.log('\n── per-board concurrency cap');
     // Its OWN board, on its own port. The mock BBS above is already carrying the
@@ -582,31 +545,15 @@ bbs.listen(0, '127.0.0.1', () => {
     }, 600);
   }
 
-  // The bypass RATE cap, through the real session code. lib/throttle.js's own
-  // suite (throttletest.js) proves the pacer on a clock it owns; what is left
-  // to prove here is the wiring, and there are only two claims worth making
-  // about it.
-  //
-  // The first is that the payload survives. A rate limiter in a BBS session is
-  // only acceptable if it delays — a dropped byte is a corrupted screen, and
-  // the corruption would look like a telnet bug rather than like this.
-  //
-  // The second is that it actually delays, in BOTH directions. The cap is
-  // turned right down for the section so the delay is a fraction of a second
-  // rather than the eight seconds the shipped 128 kbps would take on a payload
-  // this size; the ratio is what is asserted, not the wall clock.
-  //
-  // Note what is NOT asserted: any message to the client. The cap is silent by
-  // design, exactly as the dial interval is — see the note on the gates above.
+  // The bypass rate cap through the real session (throttletest proves the
+  // pacer): payload survives, and both directions are delayed. The cap is
+  // turned down so the ratio, not the wall clock, is asserted. Nothing is told
+  // to the client.
   function rateCap() {
     console.log('\n── telnet bypass: the rate cap');
     const SIZE = 24 * 1024;
     const BPS = 96000;                          // 12000 B/s, so SIZE takes ~2 s
-    // A counter, so a lost or reordered middle fails on CONTENT rather than on
-    // length alone — mod 251 rather than mod 256 because telnet terminates at
-    // the server and an 0xFF in the payload is an IAC, not a byte. That is the
-    // filter working, and a test payload that trips it would be measuring the
-    // wrong thing in both directions.
+    // A counter mod 251 (an 0xFF would be IAC), so a lost middle fails on content.
     const blob = Buffer.alloc(SIZE);
     for (let i = 0; i < SIZE; i++) blob[i] = i % 251;
 
@@ -639,11 +586,8 @@ bbs.listen(0, '127.0.0.1', () => {
         ok(part < SIZE, 'and a 24 KB burst is NOT delivered at loopback speed',
            `${part} of ${SIZE} bytes had arrived at 400 ms`);
 
-        // The client sends the same volume back the other way, to show the
-        // upstream is capped too. A human cannot type this fast; a paste, an
-        // upload and a hostile client all can.
-        // Everything the board has received SO FAR is the client's negotiation
-        // block, which is not payload and must not be counted as any of it.
+        // The same volume back, to show upstream is capped too. What the board
+        // has received so far is the client's negotiation, not payload.
         const negotiated = fromLoud.reduce((n, b) => n + b.length, 0);
         w.emit('message', blob, true);
         setTimeout(() => {
@@ -674,16 +618,8 @@ bbs.listen(0, '127.0.0.1', () => {
     });
   }
 
-  // The live session registry, seen the only way it is ever read: through
-  // /sysop.json, with a real call in progress.
-  //
-  // It is asserted HERE rather than in sysoptest.js because this is the only
-  // harness that can put a call on the wire — the registry's whole job is to
-  // describe a session, and a suite with no sessions can only check that the
-  // list is empty. The BBS NAME is the half worth pinning: the address comes
-  // straight off the dial, but the name is a lookup that can silently start
-  // returning nothing, and a dashboard of unnamed addresses would look like a
-  // directory problem rather than a broken join.
+  // The live session registry via /sysop.json during a real call (the only
+  // harness that has one). The BBS NAME is a lookup that could silently fail.
   function liveRegistry() {
     console.log('\n── the live session registry, through /sysop.json');
     const sysop = require('../../lib/sysop');
@@ -777,14 +713,9 @@ bbs.listen(0, '127.0.0.1', () => {
     }, THROTTLE_S * 1000 + 400);
   }
 
-  // ── /status.json: what the PAGE asks before anyone has dialled ─────────────
-  //
-  // The menu's bypass default reads this at load, and the visitor asking has no
-  // session yet — the socket is opened by Connect. So the question it answers is
-  // "would a call dialled now be simulated", the asker counted in. Asking it the
-  // other way is a real bug rather than an off-by-one: with the key at 1 — every
-  // call simulated — an idle server answered "no" and the menu never took the
-  // hint, which is exactly what the operator saw.
+  // ── /status.json: what the page asks before dialling ───────────────────────
+  // "Would a call dialled now be simulated", the asker counted in: at 1 an
+  // idle server once answered no.
   function statusProbe() {
     console.log('\n── /status.json');
     for (const w of allSockets.slice()) { try { w.emit('close'); } catch (_) {} }
@@ -816,13 +747,8 @@ bbs.listen(0, '127.0.0.1', () => {
   }
 
   // ── High-traffic mode: a simulated modem call ──────────────────────────────
-  //
-  // What has to be true, and none of it is visible from the client's own copy of
-  // the feature: no DSP is built (no PCM leaves the server), the board is NOT
-  // dialled until the client announces carrier, the announced steps are held to
-  // their floors, and payload is paced at the protocol's own rate rather than at
-  // the bypass cap. The last one is the reason this mode does not simply hand a
-  // 300 bps caller a 128 kbps pipe.
+  // No DSP built, the board dialled only on the client's carrier, the steps held
+  // to their floors, payload paced at the protocol's rate, not the bypass cap.
   function simulated() {
     console.log('\n── high-traffic mode: simulated modem');
     for (const w of allSockets.slice()) { try { w.emit('close'); } catch (_) {} }
@@ -896,12 +822,8 @@ bbs.listen(0, '127.0.0.1', () => {
     }, 200);
   }
 
-  // The server-wide session ceiling. Every dialled session owns a software modem
-  // and a 5 ms transmit timer, so this is what bounds the cost of a flood.
-  //
-  // Asserted RELATIVELY — open sockets until one is refused — because earlier
-  // sections in this file have already opened some and the absolute count is not
-  // this test's business.
+  // The server-wide session ceiling (each session owns a modem and a 5 ms timer).
+  // Asserted relatively: open sockets until one is refused.
   function sessionCap() {
     console.log('\n── server-wide session ceiling');
     // Close every call this file has opened, so the count starts from zero. The
@@ -939,13 +861,8 @@ bbs.listen(0, '127.0.0.1', () => {
   }
 });
 
-// Both telnet-bypass gates are a configuration value and a directory lookup, so
-// the harness supplies both rather than editing the operator's files:
-// config/site.json and config/curated.txt belong to whoever is running this, and
-// a harness that dies mid-run must not leave them rewritten (CLAUDE.md names
-// that trap for logtest and sitetest). The two modules are WRAPPED, not
-// replaced — everything server.js uses is the real implementation except the
-// two answers this test has to control.
+// The gates' config and directory answers are supplied by wrapping lib/site and
+// lib/bbslist, never by editing the operator's files.
 function requireServerAndGetWSS(bbsPort) {
   const before = FakeWSS.prototype;   // identity check only
   let instance = null;

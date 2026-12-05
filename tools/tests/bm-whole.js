@@ -1,27 +1,18 @@
 #!/usr/bin/env node
 'use strict';
 // tools/tests/bm-whole.js — whole calls against BinModem for V.32, V.32bis and
-// V.34: SynthLink as a ModemDSP, V.8 and all, exactly what the web client and the
-// server run, and BinModem's V.8 in front of its pump (bmpeer --v8), as its own
-// modem does. Then the line levels a real line gives.
+// V.34: SynthLink as a ModemDSP with V.8, as the client and server run it,
+// against BinModem's V.8 and pump (bmpeer --v8). Then real line levels.
 //
 //   node tools/tests/bm-whole.js
 //
 // DEVELOPMENT ONLY, and SKIPs cleanly — not counted as a pass — when the Rust
 // peer is not built (cargo build --release --manifest-path tools/bridge/Cargo.toml).
 //
-// bm-v32 and bm-v34 test the protocol classes with V.8 assumed done; this is the
-// handover from V.8 into them, against a far end that is not ours.
-//
-// LEVELS. bmpeer puts BinModem on the line at its internal scale, about +3 dBm0,
-// where a modem transmits at −9 to −14; ours run −8 to −14. `bmOutDb: −13` puts it
-// at a modem's −10, and `bmLevelDb` then moves loss between the two directions.
-// BinModem's own V.8 signals sit 9 dB under its data. What these hold down, each
-// once failing: ANSam heard at a fixed 0.03 (−24 dBm0); V.21's carrier detect at
-// −35 dBm0 and dropping at every FSK transition; V.32's squelch at −29 dBm0 and
-// S's onset at a fixed level; V.34's Phase 2 detectors at fixed fractions of our
-// own level, which a front-end AGC now brings the far end up to. At 20 dB of loss
-// each way, nothing but V.22bis had connected.
+// Levels: bmpeer runs at about +3 dBm0; `bmOutDb: −13` puts it at a modem's −10
+// and `bmLevelDb` moves loss between directions. These hold down detectors that
+// once sat at fixed levels (ANSam, V.21 carrier detect, V.32's squelch and S,
+// V.34's Phase 2, now behind an AGC); at 20 dB loss only V.22bis had connected.
 // Each assertion is a FLOOR: raise it, never lower it.
 
 const path = require('path');

@@ -1,26 +1,10 @@
 #!/usr/bin/env node
-// UI-behaviour checks that need a REAL browser, in the same shape as
-// tools/tests/urltest.js: the page is served from memory by Playwright's request
-// router and WebSocket is a recorder, so server.js is never started and the
-// WS-listener sandbox hang (CLAUDE.md) is never tripped.
+// UI behaviour that needs a REAL browser: layout, panels, the font cycle per
+// viewport, gestures, destination controls, what goes out on the socket. Served
+// from memory with WebSocket as a recorder, as urltest does; no server.js.
 //
 //     npm install --no-save playwright-core
-//     node tools/tests/uitest.js
-//     PW_CHROMIUM=/path/to/chrome node tools/tests/uitest.js   # if the binary needs pointing at
-//
-// Covers three things that are all live-DOM behaviour and cannot be stubbed:
-//
-//   • Scrollback and zoom are mutually exclusive, the zoom button says so, and
-//     the user's magnification survives the round trip.
-//   • The page-scroll grab bar appears exactly when the page can scroll.
-//   • The welcome panel: shown on EVERY visit until "Don't show this again" is
-//     clicked, and suppressed by a shared ?connect= link (which counts as
-//     dismissed).
-//   • 40-column mode: entered ONLY by selecting the 9x14 font, resizing the
-//     real canvas and riding out to the server on the dial message.
-//   • The font cycle is three NAMED SLOTS, and the "Modern" slot resolves to a
-//     different file on a phone than on a desktop — which only a real viewport
-//     can show.
+//     node tools/tests/uitest.js    # PW_CHROMIUM=/path/to/chrome if needed
 
 const BROWSER_PKG = (() => {
   for (const p of ['playwright', 'playwright-core']) {
@@ -80,14 +64,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
 (async () => {
   const b = await chromium.launch(LAUNCH);
 
-  // viewport is a parameter here (unlike urltest) because two of the three
-  // features under test are layout-dependent: the mobile breakpoint is 640px
-  // and the grab bar keys off whether the page actually scrolls.
-  // `dpr` is a parameter for §11 only: the full-width check below is arithmetic
-  // on device pixels, and a fractional device pixel ratio (2.625 is the common
-  // Android case) is where the rounding it guards actually goes wrong. At the
-  // default dpr 1 every quantity in it is a whole number and the test would
-  // pass against code that gives a CSS pixel away.
+  // `viewport` because the breakpoint (640px) and the grab bar are layout; `dpr`
+  // for §11, whose rounding only goes wrong at a fractional ratio (2.625).
   async function boot(query, { prefs, viewport, dpr, directory, answerConnected, clientId, session,
                                 altfonts, simModem, statusBusy, simulate, touch, sipDials } = {}) {
     const ctx = await b.newContext({ viewport: viewport || { width: 1100, height: 700 },
@@ -119,12 +97,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
         return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
       }
       if (u.pathname.endsWith('dsp-bundle.js')) {
-        // The inert stub every section but the simulated-call one runs against:
-        // a modem that never trains, so nothing reaches carrier by accident.
-        // With `simModem`, the originate side reports a carrier shortly after
-        // start — enough for the UI path of a simulated call (the steps, the
-        // phone button, the payload route) without a real DSP in a harness.
-        // The DSP itself is dsptest2's business, not this file's.
+        // A modem that never trains, so nothing reaches carrier by accident;
+        // with `simModem` the originate side reports a carrier soon after start.
         const SIM_STUB = [
           'window.SynthModemDSP = {',
           '  Buffer: { from: function (b) { return b; } },',
@@ -189,13 +163,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
           readyState: 1, url, binaryType: 'arraybuffer',
           send(d) {
             window.__sent.push(d);
-            // The page will not dial until the server answers its `resolve`, so
-            // the recorder has to play that one part of the server. Everything
-            // after the dial message is left unanswered — the point of these
-            // tests is what goes OUT, not what a call does next.
-            // A live call echoes: the bytes sent come back as terminal output,
-            // which is the only way a test can get KNOWN TEXT onto the screen to
-            // click at. Opt-in with the same flag, so nothing above sees it.
+            // Play the server's `resolve` reply only; the tests are about what
+            // goes OUT. A live call echoes, which puts known text on screen.
             if (typeof d !== 'string') {
               if (wantConnected) {
                 setTimeout(() => o.onmessage && o.onmessage({ data: d }), 0);
@@ -447,12 +416,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 3b. The splash gate ──────────────────────────────────────────────────
-  // One rule, read off the markup rather than wired panel by panel: a box over
-  // the page holds the rain until it is closed, and a page with no box fades
-  // without being told. The what's-new half is asserted in its own section
-  // below, and a box the VISITOR opens is covered by the same rule — which is
-  // the property the per-panel promises this replaced did not have.
+  // ── 3b. The splash gate ────────────────────────────────────────────────────
+  // A box over the page holds the rain until closed; with none it fades unbidden.
   {
     const { page, ctx, errs } = await boot('');
     eq(await page.locator('#welcomemodal').isVisible(), true, 'splash: the panel is up');
@@ -590,17 +555,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     // that it is not the 40-column geometry.
     eq((await canvasSize())[0] !== 360, true, 'starts at 80 columns');
 
-    // Cycle the Aa button until 40-column mode comes up. It must be REACHABLE
-    // this way and only this way, so a bounded search that finds it is the
-    // assertion; the registry test pins that nothing else selects it.
-    //
-    // Driven off the TOAST, not off a font id or a canvas width. The cycle is
-    // three named slots now and the font behind the "Modern" one depends on
-    // the screen, so an id is the wrong thing to search for; and a hybrid
-    // font's canvas is whatever the device works out to, so a width cannot
-    // distinguish 80 columns from 40. The toast states the column count
-    // directly, which is what these assertions were always about.
-    // FONTS.md flags exactly this coupling.
+    // Cycle Aa until 40 columns comes up: reachable this way is the assertion.
+    // Driven off the toast, which states the column count; ids and canvas
+    // widths vary by device.
     let found = false;
     for (let i = 0; i < 6 && !found; i++) {
       await page.click('#fonttoggle');
@@ -645,25 +602,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 5b. The "Modern" slot is a different file on a phone ────────────────
-  //
-  // One slot, one label, one position in the cycle — two files, chosen by
-  // screen width. Only a real viewport can demonstrate it, which is why it is
-  // here rather than in a unit harness: arithmetic can prove cycleFonts(true)
-  // returns Flexi True, but not that the page asks it the right question.
-  //
-  // THE ASSERTION IS WHICH FONT FILE LOADED, not what any label says. It used
-  // to be the tooltip, on the reasoning that it was the one place both names
-  // were visible — the slot the user picked and the file actually rendering.
-  // The tooltip now shows only the slot label (it says the same thing as the
-  // toast, deliberately), so that observation point is gone.
-  //
-  // Reading `document.fonts` is a better test than the one it replaces, and
-  // would have been the right one all along: a tooltip only proves a STRING was
-  // written, while an @font-face family in document.fonts proves the browser
-  // actually fetched and registered that file. A test that checked the toast
-  // would pass even if the substitution never happened, since the toast says
-  // "Modern" on either device.
+  // ── 5b. The "Modern" slot is a different file on a phone ───────────────────
+  // Asserted on which @font-face family document.fonts registered, which proves
+  // the file was fetched; labels say "Modern" on either device.
   for (const [label, viewport, want] of [
     ['desktop', { width: 1100, height: 700 }, 'Flexi IBM VGA False A160 437'],
     ['mobile',  { width: 390, height: 844 },  'Flexi IBM VGA True 437'],
@@ -672,27 +613,14 @@ const WHATSNEW_SEEN_ALL = 1e9;
       prefs: { welcomeDismissed: true }, viewport,
     });
     eq(errs, [], `${label}: no page errors on the default font`);
-    // A fresh visit starts on slot 0, "Pixel", which is the same file on both
-    // devices — so getting to the substituting slot takes one press. That is
-    // the point of the press, not an incidental setup step: it is what proves
-    // the SLOT resolves per device rather than the default doing so.
-    // UNLIT WHILE UNTOUCHED — the button means "you have changed this". Asserted
-    // here, before any press, because that is the only moment it is true; the
-    // presses below deliberately leave the default. Comparing against a single
-    // DEFAULT_FONT_ID would have left every phone permanently lit back when the
-    // default was device-dependent, which is why the check is against
-    // deviceDefaultFont() rather than the constant.
+    // A fresh visit is on slot 0 (the same file on both), so one press reaches
+    // the substituting slot. The button is unlit while untouched.
     eq(await page.evaluate(
          () => document.getElementById('fonttoggle').classList.contains('on')), false,
        `${label}: the Aa button is unlit on this device's own default`);
     await page.click('#fonttoggle');
-    // `document.fonts.ready` is NOT enough, and this was an intermittent
-    // failure until it was: it resolves when the loads pending AT THAT MOMENT
-    // have settled, and the font-cycle handler registers its FontFace
-    // asynchronously — so the await can return before the new face has even
-    // joined the set, leaving only the previous font's family in it. Poll for
-    // the family instead, which is the fact under test; the timeout keeps a
-    // genuine failure a failure rather than a hang.
+    // Poll for the family: document.fonts.ready can resolve before the cycle
+    // handler's FontFace has joined the set.
     const families = await page.evaluate(async (wanted) => {
       // Unquoted: some Chromium builds give FontFace.family back with its CSS quotes.
       const read = () => { const o = []; document.fonts.forEach((f) => o.push(f.family.replace(/^["']|["']$/g, ''))); return o; };
@@ -710,53 +638,14 @@ const WHATSNEW_SEEN_ALL = 1e9;
 
   // ── 6. Switching columns re-flows the screen instead of clearing it ──────
   {
-    // Terminal.reflow() is proved at the model level by tools/tests/reflowtest.js.
-    // What can only be checked here is that the WIRING reaches it — a font
-    // change used to blank the terminal, and a unit test of Terminal alone
-    // cannot see that.
-    //
-    // Read through the rendered canvas rather than a test-only global: the
-    // page deliberately exposes no handle on its terminal, and adding one just
-    // for a harness would put test surface into the shipped app. Ink coverage
-    // and a pixel hash are enough to tell "re-flowed" from "cleared".
+    // The wiring from a font change to Terminal.reflow() (reflowtest covers the
+    // model), read through the canvas: ink coverage and a pixel hash tell
+    // "re-flowed" from "cleared", with no test handle in the app.
     const { page, ctx } = await boot('', { prefs: { welcomeDismissed: true } });
-    // The startup modem-init echo is already real content on screen, drawn by
-    // the real render stack — no need to fabricate any.
-    // Sampled THREE times ~350ms apart and intersected, not twice at ~600ms.
-    //
-    // The cursor blinks on a 500 ms timer, so it is lit for 500 ms out of every
-    // 1000 and any single sample is a coin flip. Two samples 600 ms apart do
-    // NOT fix that: 600 is longer than the on-window but shorter than the
-    // period, so a pair starting late in an on-window (t=450, t=1050) lands on
-    // TWO lit samples and the cursor survives the intersection. That is the
-    // known 40 -> 80 flake CLAUDE.md records, and measuring it here showed it
-    // at roughly one run in three — two stable hashes, 276 lit pixels apart,
-    // which is exactly one cursor block.
-    //
-    // Three samples spanning 700 ms cannot all be lit, because the on-window is
-    // only 500 ms: whatever the phase, at least one sample falls outside it and
-    // the intersection drops the cursor. The rule generalises — the span must
-    // exceed the ON time, not the period — and CLAUDE.md's "sample twice ~600 ms
-    // apart" should be read as superseded by it.
-    // THE WHOLE INTERSECTION RUNS INSIDE THE PAGE, and that is not an
-    // optimisation — it is what makes the rule above true. Sampling used to be
-    // driven from here: one `page.evaluate` per shot with
-    // `page.waitForTimeout(350)` between them. The gap that actually resulted
-    // was 350 ms PLUS the cost of serialising a ~455,000-entry array across the
-    // CDP boundary — large, and variable — so the real spacing drifted to
-    // roughly 600-700 ms and the three-sample span could exceed a full 1000 ms
-    // period. At that point all three samples CAN land in an on-window, the
-    // cursor survives the intersection, and the round-trip hash differs by
-    // exactly one cursor block.
-    //
-    // THAT is the "40 -> 80 flake" this file carried for several sessions: ~1
-    // run in 3, measured delta 230 lit pixels, px identical. It was never the
-    // re-flow — and it was not the blink rule either. It was the harness
-    // failing to keep to the interval the blink rule specifies.
-    //
-    // With the timing on the page's own clock the gaps are the gaps, and only
-    // the finished {lit, hash, px} crosses the boundary — three numbers instead
-    // of three bitmaps, which also makes settledInk()'s retries cheap.
+    // The startup echo is the content. Three samples ~350 ms apart, intersected,
+    // so the 500 ms-on cursor cannot be lit in all of them (the span must exceed
+    // the ON time). Timed on the page's own clock: driving each sample over CDP
+    // stretched the gaps past a whole blink period (the old 40 -> 80 flake).
     const ink = () => page.evaluate(async () => {
       const c = document.getElementById('terminal-canvas');
       const g = c.getContext('2d');
@@ -783,19 +672,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
       return { lit, hash: h, px: c.width * c.height };
     });
 
-    // ...and then repeated until two whole ink() readings AGREE.
-    //
-    // ink() already handles the 500 ms cursor blink by intersecting two
-    // samples. What it cannot handle is an ASYNCHRONOUS ATLAS: the default font
-    // is an outline font now, so its glyph atlas is built only once the woff2
-    // has loaded and is REBUILT whenever the layout changes — including on the
-    // way back from the 40-column font. A reading taken across that rebuild
-    // catches a half-painted screen, and the round-trip hash below then differs
-    // for a reason that has nothing to do with re-flow. This made the known
-    // 40 -> 80 flake (CLAUDE.md) reproducible rather than rare.
-    //
-    // Two agreeing readings mean nothing repainted between them, which is the
-    // honest definition of "the screen has settled" from outside the page.
+    // ...repeated until two readings agree: the outline atlas is rebuilt
+    // asynchronously on every layout change, and a reading across a rebuild
+    // catches a half-painted screen.
     async function settledInk() {
       let prev = null;
       for (let i = 0; i < 6; i++) {
@@ -830,14 +709,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     eq(at40.lit > at80.lit * 0.5, true,
        'the text is still there after the switch (re-flowed, not cleared)');
 
-    // ...and the round trip is lossless, pixel for pixel.
-    //
-    // Cycle until the STARTING font comes back round, rather than assuming one
-    // more click does it. The comparison is against `at80`, which was captured
-    // on the default font, so it is only meaningful once that same font is
-    // active again. The id is read from the REGISTRY rather than written in
-    // here, so this stays honest however the cycle is reordered and whichever
-    // font the default happens to be.
+    // Cycle until the default font (read from the registry) is back before
+    // comparing against `at80`.
     const defaultId = await page.evaluate(async () =>
       (await import('/fonts/index.js')).DEFAULT_FONT_ID);
     let home = false;
@@ -881,14 +754,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     eq(s.cls, true, 'scrollback off + zoom off: page goes gestures-free');
     eq(s.touchAction, 'auto', 'and the canvas hands touch back to the browser');
 
-    // Turning scrollback back on takes ownership again — either switch alone is
-    // enough to reclaim the gesture.
-    //
-    // Ownership is ONE switch pair, deliberately. Handing the pinch back on the
-    // zoom setting alone (`touch-action:pinch-zoom` while scrollback is on) was
-    // tried and did not work on a device, so it was reverted rather than left
-    // in as a plausible-looking rule nothing exercised. `none` here is the
-    // whole of it: if either switch is on, the canvas claims every gesture.
+    // Either switch on reclaims the gesture (`touch-action:none`); handing the
+    // pinch back on zoom alone did not work on a device.
     await page.click('#scrolltoggle');
     s = await ta();
     eq([s.scrollOn, s.cls], [true, false], 'scrollback on: gestures-free released');
@@ -908,13 +775,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
   }
 
   // ── 6. Scope sizing: the header must never grow to fit the oscilloscope ────
-  // This is the regression the sizing rework exists to prevent, and it only
-  // showed at width — the old viewport-derived height crossed #bar's floor past
-  // ~1560px and pushed the terminal down. Checked at three widths so a fix that
-  // merely moved the crossover point would still fail here.
-  //
-  // All three are above the 1320px stacking breakpoint, because this section is
-  // about the INLINE layout. The stacked one is section 6b.
+  // The old viewport-derived height pushed the terminal down past ~1560px; three
+  // widths, all above the 1320px stacking breakpoint (6b covers stacked).
   {
     for (const width of [1400, 1680, 1920]) {
       const { page, ctx } = await boot('', {
@@ -998,18 +860,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
        'the scope is wider at 1920 than at 1400');
   }
 
-  // ── 6b. The control column's own flow is NOT the scope's business ─────────
-  // The header flow below the wide widths — how the control rows wrap, how tall
-  // that makes the bar, how wide the scope is beside them — was settled long
-  // before this rework and must come through it unchanged. It did not, twice:
-  // once by removing the scope's reserved width (the controls then took the
-  // whole line), and once by moving the stacking breakpoint to 1320px (which
-  // stacked the header at desktop widths that had never stacked).
-  //
-  // So this pins the width RESERVATION, which is what the control wrap keys
-  // off: the scope holds exactly the original clamp — 20vw between 200 and
-  // 320 — at every width where the controls still need room, and only grows
-  // once they are satisfied.
+  // ── 6b. The control column's flow is not the scope's business ──────────────
+  // The scope keeps its reservation, 20vw clamped to 200-320, wherever the
+  // controls still need room, and grows only once they are satisfied.
   {
     for (const width of [700, 900, 1100, 1200, 1280]) {
       const { page, ctx } = await boot('', {
@@ -1082,12 +935,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     eq(await layoutAt(1000), 'inline', 'a narrow desktop window is NOT stacked');
   }
 
-  // ── 6c. fitBar() must converge, not oscillate ─────────────────────────────
-  // Measuring a wrapped layout and then writing a width back into it is the
-  // shape of a feedback loop, so the fixed point is asserted directly: running
-  // it repeatedly must not move the number, and the width it settles on must
-  // still be one where every row fits (no extra wrapping, so the bar cannot
-  // grow taller on a later pass).
+  // ── 6c. fitBar() converges: repeated runs do not move it, and every row
+  // still fits at the width it settles on ──────────────────────────────────
   {
     const { page, ctx } = await boot('', {
       viewport: { width: 1200, height: 800 }, prefs: { welcomeDismissed: true },
@@ -1130,20 +979,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
   }
 
   // ── 6d. The header must not gain a row for a manual entry, or for a dial ──
-  // Every pixel the header takes comes off the terminal, so a second control
-  // row on a window with hundreds of spare pixels beside the scope is a real
-  // cost, not a cosmetic one.
-  //
-  // The cause was fitBar measuring at the column's MAX-CONTENT width. That is
-  // not the width the row needs on one line — `#dest`'s children are sized in
-  // percentages, which contribute nothing to intrinsic width — so the column
-  // measured ~140px short, the row wrapped inside the measurement, and the
-  // wrapped line became the pin. Any small width change could cross the
-  // threshold; the two below are the ones a user actually hits.
-  //
-  // Asserted as the HEADER HEIGHT before and after, at several wide widths.
-  // Height is the thing that matters and the thing that was wrong; row counts
-  // and pinned widths are implementation.
+  // fitBar once measured at max-content (~140px short, #dest's children being
+  // percentages), so small width changes added a row. Asserted as header height.
   {
     for (const width of [1400, 1600, 1860]) {
       const { page, ctx } = await boot('', {
@@ -1222,14 +1059,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     eq(s.stored, true, 'the collapse is persisted');
     eq(s.up, false, 'with no carrier the strip is grey, not green');
 
-    // Carrier colour. Driven through setLed() rather than a real call, because
-    // that is the choke point the strip actually rides on — if someone adds a
-    // second place that writes the LED, this stops covering it, which is the
-    // point. The shade is the dim green, NOT the bright --green: the strip is a
-    // status line, not the thing the eye should go to.
-    // The strip transitions its colour, and getComputedStyle mid-transition
-    // returns the value it is currently AT, not the target — reading straight
-    // after the class flip reports the old grey. Wait the transition out.
+    // Through setLed(), the strip's choke point. The dim green, not --green.
+    // Wait out the colour transition: getComputedStyle reads mid-transition.
     const strip = await page.evaluate(async () => {
       const el = document.getElementById('scope-collapsed');
       const bar = el.querySelector('i');
@@ -1313,14 +1144,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     eq(info.isSelected, false, 'it is never the selected entry');
     eq(/^@/.test(info.host), false, 'and no sentinel leaked into #host');
 
-    // Selecting it opens the guide and puts the dropdown back on a real board.
-    //
-    // window.open is stubbed rather than letting a real tab open: the change is
-    // dispatched programmatically here, which browsers do not treat as a user
-    // gesture, so a genuine popup would be blocked and the test would be
-    // asserting the popup blocker rather than the page. The arguments are
-    // checked instead — including the noopener, which is what keeps the opened
-    // tab from reaching back into this one through window.opener.
+    // Opens the guide and restores a real board. window.open is stubbed (a
+    // programmatic change is no gesture, so a popup would be blocked) and its
+    // arguments checked, noopener included.
     const before = await page.evaluate(() => document.getElementById('bbs').value);
     const after = await page.evaluate(() => {
       const calls = [];
@@ -1348,19 +1174,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
   }
 
   // ── 9. The terminal is re-fitted when the header's height settles ────────
-  // The bug: on a desktop landscape first load the terminal came up smaller
-  // than the space allowed, with dead margin around it, and snapped to the
-  // right size on the first window resize. The header is not at its final
-  // height when fitTerminal() first runs — the status line, the dropdown and
-  // the font metrics all land later and can re-wrap the control rows — and a
-  // resize was the only thing that re-ran the fit.
-  //
-  // Asserted two ways. The first — the loaded size equals the size a resize
-  // would produce — is the symptom as the user sees it, but it is a weak guard
-  // here: headless, the header settles inside the boot wait, so it passes even
-  // with the fix removed. The second is the one with teeth: force the bar
-  // taller and the terminal must give the height back with no window resize
-  // involved. Verified by removing the fix and watching only that one fail.
+  // Late arrivals re-wrap the header after the first fit. Asserted as: loaded
+  // size equals post-resize size (weak headless), and forcing the bar taller
+  // gives the height back with no resize (the one that fails without the fix).
   {
     const { page, ctx } = await boot('', { prefs: { welcomeDismissed: true } });
     const box = () => page.evaluate(() => {
@@ -1426,26 +1242,10 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 11. Mobile uses the FULL width, on every font ─────────────────────────
-  // A phone has no width to spare, so the terminal takes all of it: fitTerminal
-  // sets no margin on mobile precisely so that it can. It did not, and the
-  // reason is worth keeping because nothing about it looks like a width bug.
-  //
-  // fitTerminal computed an aspect-preserving height for the width it wanted,
-  // floored that height to whole device pixels, and handed the pair to
-  // `layout()` as the available box. But layout() derives the height itself
-  // (§3.4/§3.4a: width drives, the available height clamps) — so the floored
-  // height came back as a height CONSTRAINT, and layout narrowed the terminal
-  // to keep the aspect against it. A fraction of a device pixel of height,
-  // rounded away, cost two device pixels of width. Then the CSS box was floored
-  // again on the way out, which at a fractional dpr gave away up to a whole CSS
-  // pixel more and made the browser resample the canvas on top of it (§3.1).
-  //
-  // Both errors are sub-pixel per step and neither is visible in a screenshot;
-  // what shows is a hairline of page background down the screen edge. So this
-  // asserts the ARITHMETIC, at the tightest bound the snap allows: the terminal
-  // must reach within one DEVICE pixel of the available width. One CSS pixel of
-  // slack would have passed the bug.
+  // ── 11. Mobile uses the FULL width, on every font ──────────────────────────
+  // Handing layout() a floored aspect height read as a height limit and cost
+  // two device pixels of width; flooring the CSS box gave away more and
+  // resampled. Asserted within one DEVICE pixel of the available width.
   {
     // The 80-column fonts are the subject — 40-column mode is the same code but
     // kinder arithmetic, and it happened to land on the full width already,
@@ -1484,14 +1284,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
         ok((m.availW - m.cssW) * m.dpr < 1,
            `${tag}: the terminal fills it to within a device pixel ` +
            `(short by ${((m.availW - m.cssW) * m.dpr).toFixed(2)} device px)`);
-        // And the backing store still matches what is displayed — the snap is
-        // only worth having if the browser is not resampling it away (§3.1).
-        // Half a device pixel, not zero: a CSS length is quantised twice on the
-        // way to this reading (main.js writes it to three decimals, the engine
-        // then snaps to its own 1/64 px layout unit), so an exact equality here
-        // would be asserting the engine's arithmetic rather than ours. The
-        // failure this guards is a WHOLE pixel of disagreement, which is what a
-        // floor on either side produces.
+        // Backing store against the displayed box, within half a device pixel:
+        // the CSS length is quantised twice (three decimals, then 1/64 px);
+        // the failure is a whole pixel.
         const skew = Math.abs(m.backingW - m.cssW * m.dpr);
         ok(skew < 0.5,
            `${tag}: backing store still equals the displayed box ` +
@@ -1501,12 +1296,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     }
   }
 
-  // ── 12. The directory panel behind the "BBS" label ───────────────────────
-  // Three actions, all asserted by what they change elsewhere: favouriting
-  // writes the same list the heart writes, and Random both moves the
-  // destination AND dials it. The guide button opens a search and is offered
-  // unconditionally, so there is no condition left to assert about it — the
-  // label is prose and deliberately not tested.
+  // ── 12. The directory panel behind the "BBS" label ─────────────────────────
+  // Favouriting writes the heart's list; Random moves the destination and dials.
   {
     const { page, ctx } = await boot('', { prefs: { welcomeDismissed: true } });
     const open = async () => { await page.click('#bbslabel'); await page.waitForTimeout(50); };
@@ -1569,14 +1360,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 12b. The heart opens the same panel ──────────────────────────────────
-  // During a call the heart REPLACES the "BBS" label, and it used to favourite
-  // on the spot. It now opens this panel instead: the fill still says whether
-  // the board is a favourite, so nothing about the hint is lost, and the guide
-  // search — which is worth reaching mid-call and was unreachable — comes with
-  // it. The assertions are what CHANGED as a result: a press must not write the
-  // favourites list by itself, and Random must not be offered while the
-  // destination is locked to a call in progress.
+  // ── 12b. The heart opens the same panel ────────────────────────────────────
+  // A press must not write the favourites list by itself, and Random is not
+  // offered while the destination is locked to a call.
   {
     const { page, ctx } = await boot('', {
       prefs: { welcomeDismissed: true }, answerConnected: true,
@@ -1730,12 +1516,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 15. A narrow terminal must not shrink the keys past legibility ───────
-  // 40-column mode in mobile landscape: height binds, so the terminal comes out
-  // far narrower than the screen, and the keyboard used to follow it down until
-  // a 4-character label no longer fitted its button. The floor lets the
-  // keyboard be wider than the terminal instead. `width:100%` is what keeps
-  // that from overflowing, so the viewport bound is asserted too.
+  // ── 15. A narrow terminal must not shrink the keys past legibility ─────────
+  // 40 columns in mobile landscape; the keyboard may exceed the terminal but
+  // not the viewport.
   {
     const { page, ctx } = await boot('', {
       viewport: { width: 740, height: 360 },            // phone, landscape
@@ -1762,12 +1545,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 16. Hang up during the dial actually stops the dial ──────────────────
-  // The dial sequence is ~3 s of audio scheduled onto the audio clock in ONE
-  // call, and the modem starts from a promise that resolves when it finishes.
-  // So the assertion is about what reaches the socket: a call hung up mid-dial
-  // must never send its `dial` message. The positive control runs first, so a
-  // pass cannot come from dialling being broken outright.
+  // ── 16. Hang up during the dial actually stops the dial ────────────────────
+  // A call hung up mid-dial never sends `dial`; the positive control runs first.
   {
     const { page, ctx } = await boot('', { prefs: { welcomeDismissed: true } });
     const dialMsgs = async () => page.evaluate(() => (window.__sent || [])
@@ -1788,13 +1567,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await page.waitForTimeout(4500);                 // let the old promise resolve
     eq(await dialMsgs(), 0, 'a call hung up mid-dial never sends its dial message');
 
-    // The stale socket's close must not tear down the call that replaced it.
-    // A real close is asynchronous, so hanging up and immediately redialling
-    // lands the OLD socket's onclose inside the NEW call. Without a per-call
-    // guard that runs cleanup() over a live call: the button falls back to
-    // "Connect" with the call still going.
-    // #dial is a toggle, so establish a live call first, THEN hang up and
-    // redial in the same tick.
+    // The old socket's async onclose must not tear down the redialled call.
+    // #dial toggles, so make a live call, then hang up and redial in one tick.
     await page.evaluate(() => { window.__sent.length = 0; });
     await page.click('#dial');                       // Connect (call to be replaced)
     await page.waitForTimeout(300);
@@ -1878,12 +1652,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 19. scrollbackLines reaches the browser ──────────────────────────────
-  // config/site.json -> lib/site.js -> {{SCROLLBACK}} meta -> term.MAX_SCROLLBACK.
-  // The tag going missing is the regression that happened, and it made the
-  // setting silently do nothing, which is worse than not having it. (The
-  // assignment itself is not asserted here: `term` is deliberately not exposed
-  // on window, and a production hook for a test is the wrong trade.)
+  // ── 19. scrollbackLines reaches the browser ────────────────────────────────
+  // site.json -> lib/site.js -> {{SCROLLBACK}} meta (`term` is not exposed).
   {
     const { page, ctx } = await boot('', { prefs: { welcomeDismissed: true } });
     const meta = await page.evaluate(() =>
@@ -1895,16 +1665,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 20. Guide sort order ─────────────────────────────────────────────────
-  // The three sort entries are options that ACT and then put the dropdown back,
-  // the same trick the guide link uses. Three things have to hold and only one
-  // of them is the sorting itself: the order must actually change, the choice
-  // must survive as a preference, and — the one that would be a real bug — the
-  // sentinel must never reach #host, which is one step away from renderBBS()'s
-  // "adopt what's displayed" branch.
-  //
-  // Only the guide tier moves. Featured is the order config/curated.txt is
-  // written in, which is somebody's deliberate choice.
+  // ── 20. Guide sort order ───────────────────────────────────────────────────
+  // The order changes, survives as a preference, never puts a sentinel in
+  // #host, and moves only the guide tier.
   {
     const SORTDIR = {
       curated: [{ name: 'Zeta Featured', host: 'z.example.org', port: 23 },
@@ -2022,13 +1785,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // 21b. SELECTION claims nothing on a phone. Note what this cannot assert: a
-  // phone defaults to scrollback off, which leaves zoom enabled, and zoom
-  // legitimately claims the press — so "nothing claims it" is false there and
-  // was the wrong assertion. Zoom is switched off first (two presses of the
-  // 2x/3x/off cycle), which on a DESKTOP is exactly the state §21 just showed
-  // selection claiming. Same state, different viewport, opposite answer, and
-  // that difference is the whole of the mobile gate.
+  // 21b. Selection claims nothing on a phone. Zoom is switched off first (it
+  // legitimately claims the press), the state in which §21's desktop claims it.
   {
     const { page, ctx } = await boot('', {
       prefs: { welcomeDismissed: true }, viewport: { width: 400, height: 780 },
@@ -2055,12 +1813,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── 21c. The click that brings the window back only focuses ───────────────
-  // A click on empty screen is Enter, which is what a BBS pager wants. But the
-  // click that brings the window back from another application means "I am
-  // looking at this again", and spending a keystroke on it is a surprise — so
-  // that one focuses and stops. A carrier makes both cases observable: with the
-  // modem bypassed, whatever is sent goes out on the socket as a binary frame.
+  // ── 21c. The click that brings the window back only focuses ────────────────
+  // Not an Enter. Bypass carrier, so what is sent shows on the socket.
   {
     const { page, ctx } = await boot('', {
       prefs: { welcomeDismissed: true }, answerConnected: true,
@@ -2198,12 +1952,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // 22a. The paste box accepts typing WITH A CARRIER UP — the reported bug, and
-  // it only exists in that state. A live carrier used to claim every keydown on
-  // the page outright, so the textarea stayed empty while what was typed went
-  // down the wire. The call is brought up through the modem-bypass path, which
-  // is the one route to a carrier that needs no DSP: pick "Telnet · max speed",
-  // dial, and let the recorder answer the dial with `connected`.
+  // 22a. The paste box takes typing WITH A CARRIER UP (a live carrier once
+  // claimed every keydown). Carrier via bypass, which needs no DSP.
   {
     const { page, ctx } = await boot('', {
       prefs: { welcomeDismissed: true }, answerConnected: true,
@@ -2260,19 +2010,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
   }
 
   // ── The manual field must never outrank the destination ────────────────────
-  //
-  // connect() folds the manual host:port field back into #host/#port before it
-  // dials (commitHostPort), so if that field is stale it WINS — silently, and
-  // after the user has pressed Connect.
-  //
-  // The reported case: `ATDT some.host` to an address the directory does not
-  // carry flips the page into manual mode and leaves the typed address in the
-  // field. Choosing a board from the directory afterwards moved #host/#port
-  // correctly, and Connect then dialled the typed address anyway.
-  //
-  // Asserted on the DIAL MESSAGE, which is the only thing that says where the
-  // call actually went — every control on the page can look right while the
-  // socket goes somewhere else, which is precisely what happened.
+  // After ATDT to an unlisted address, picking a board must be what Connect
+  // dials. Asserted on the dial message, the one thing that says where it went.
   {
     console.log('\n── the destination a control shows is the one that is dialled');
     const { ctx, page } = await boot('', { prefs: { welcomeDismissed: true } });
@@ -2442,17 +2181,7 @@ const WHATSNEW_SEEN_ALL = 1e9;
   }
 
   // ── …including the board the dropdown was ALREADY showing ──────────────────
-  //
-  // The reported reproduction, exactly: the dropdown is sitting on a board,
-  // `ATDT` goes to an address the directory does not carry (which flips the page
-  // to manual), then back to the directory — where that same board is still
-  // displayed — and Connect. It dialled the ATDT address.
-  //
-  // What makes this its own case rather than a repeat of the one above: the user
-  // "picks" the option the <select> is ALREADY on, and a <select> fires no
-  // `change` for that. Nothing runs, nothing syncs, and every fix that lives in
-  // the change handler misses it. Picking a DIFFERENT board worked, which is
-  // what pointed at the missing event.
+  // Re-picking the current option fires no `change`, so no handler runs.
   {
     console.log('\n── re-picking the board already displayed still dials it');
     const { ctx, page } = await boot('', { prefs: { welcomeDismissed: true } });
@@ -2486,18 +2215,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
       return o ? o.value : null;
     }), shown, 'and the dropdown is still showing the board it started on');
 
-    // NOTHING is done to the dropdown here, and that is the test.
-    //
-    // The user re-picks the board the <select> is already sitting on, which in a
-    // real browser fires no `input` and no `change` — the selection did not
-    // change, so there is no event. The page state after that is identical to
-    // the state right now: the option displayed, and nothing having run.
-    //
-    // Do NOT reach for page.selectOption() to express this. Playwright
-    // dispatches change unconditionally, including for a selection that does not
-    // move, so it drives the change handler the browser would never have called
-    // — which makes the broken code pass. It did, on the first version of this
-    // test, which is why the note is here rather than the call.
+    // Nothing is done to the dropdown: that is the test. Not page.selectOption(),
+    // which dispatches change even for an unchanged selection.
     eq(await page.evaluate(() => document.getElementById('host').value),
        String(shown).split(':')[0],
        'returning to the directory makes the destination match what is displayed');
@@ -2514,13 +2233,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── file transfer: the controls, not the protocols ───────────────────────
-  // xfertest drives the engines against lrzsz; what can only be checked in a
-  // browser is that the buttons appear when there is a board to transfer with
-  // and not before, and that the picker offers exactly what xfer.js implements.
-  // The menu is read out of the page rather than restated here, so a protocol
-  // added to xfer.js is exercised without touching this harness — the trick
-  // embedtest uses for the speed menu, for the same reason.
+  // ── File transfer: the controls, not the protocols ─────────────────────────
+  // Buttons appear only with a board to transfer with, and the picker offers what
+  // xfer.js implements, read from the page.
   {
     console.log('\n── file transfer controls');
     const { page, ctx } = await boot('', {
@@ -2580,8 +2295,7 @@ const WHATSNEW_SEEN_ALL = 1e9;
        false, 'opening the panel stops the flash');
     await page.click('#bbsclose');
 
-    // The sign-in control is absent until the operator configures one, which is
-    // the shipped default — see the Google sync section in HANDOFF.md.
+    // No sign-in control until the operator configures a client id (the default).
     eq(await vis('bbssignin'), false, 'no sign-in control without a configured client id');
     await ctx.close();
   }
@@ -2635,15 +2349,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     }
   }
 
-  // ── Touch scrollback: proportional, with the remainder carried ───────────
-  // The only assertion of the touch scroll path there has ever been. It is
-  // arithmetic on finger travel, so it is asserted as arithmetic: a swipe of a
-  // known distance moves a known number of lines, and the leftover travel is
-  // still on the clock for the next event rather than thrown away.
-  //
-  // Synthetic TouchEvents rather than Playwright's touchscreen, which taps but
-  // does not drag. touchmove is reached without a touchstart on purpose: this
-  // is the scroll path, and the press/zoom path is a separate gesture.
+  // ── Touch scrollback: proportional, with the remainder carried ─────────────
+  // Synthetic TouchEvents (Playwright's touchscreen does not drag), touchmove
+  // without touchstart: the scroll path, not the press path.
   {
     const { page, ctx, errs } = await boot('', {
       prefs: { welcomeDismissed: true }, answerConnected: true, touch: true });
@@ -2770,15 +2478,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await page.keyboard.press('Escape');
     eq(await vis('fontmodal'), false, 'board font: Escape closes the picker');
 
-    // ── The board's own state survives a pick ───────────────────────────────
-    // The two PETSCII widths are ONE dialect at two widths, and the board is
-    // mid-page when the user picks: it set its colour and selected the
-    // lower-case set once and says nothing about either again. A pick carries
-    // both across, where the call's own entry points (carrier, hang-up) reset
-    // them. Asserted on the text that arrives AFTER the pick, never on the
-    // screen already painted — those cells hold raw bytes and raw attribute
-    // indices and are re-read through the new font's palette, which is
-    // reflow's and the palette's business rather than this.
+    // ── The board's own state survives a pick ──────────────────────────────
+    // Colour and lower-case set carry across a PETSCII width pick, asserted on
+    // text arriving after the pick.
     const boardSays = (bytes) => page.evaluate((b) => {
       window.__ws.onmessage({ data: new Uint8Array(b).buffer }); }, bytes);
     const TEXT = [...'abcdef'].map((c) => c.charCodeAt(0));
@@ -2895,12 +2597,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── High-traffic mode: the caller's half ──────────────────────────────────
-  // The server's half is directtest's. What can only be seen here is what the
-  // PAGE does with it: the steps it announces and in what order, that the phone
-  // button is out with a tooltip that says why, that typed bytes go out as
-  // payload rather than as audio, and that a busy server preselects bypass in
-  // the menu without forcing it.
+  // ── High-traffic mode: the caller's half (directtest has the server's) ─────
+  // The steps in order, the phone button out with its tooltip, typing as
+  // payload, and a busy server preselecting bypass without forcing it.
   {
     const { page, ctx, errs } = await boot('', {
       prefs: { welcomeDismissed: true }, simulate: true, simModem: true,
@@ -2950,12 +2649,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await ctx.close();
   }
 
-  // ── Nothing carries from one call to the next ─────────────────────────────
-  // The first board leaves reverse video on and hangs up mid-way through an
-  // ANSI music string. The second board's first act is a clear-screen, which
-  // erases in the CURRENT background: inherited reverse paints the whole
-  // screen light grey, and an inherited music state swallows the clear
-  // altogether and leaves the first board's screen up.
+  // ── Nothing carries from one call to the next ──────────────────────────────
+  // Reverse video or a half-read music string left by the first board would
+  // paint or swallow the second board's clear-screen.
   {
     const { page, ctx, errs } = await boot('', { prefs: { welcomeDismissed: true }, answerConnected: true });
     const board = (s) => page.evaluate((t) =>

@@ -1,25 +1,16 @@
 /*
  * atasciiterm.js — the ATASCII terminal DIALECT: parser, key encoding, palette.
  *
- * fonts/atascii.js is the ENCODING — which glyph a byte draws. This file is what
- * an Atari board's control bytes DO. The authority is SyncTERM's CTerm
- * (cterm_atascii.c and the ATASCII rows of cterm.c / utf8_codepages.c), because
- * CTerm is what a BBS is tested against, and it is followed here where it
- * departs from the hardware — most visibly in ESC mode, below.
- *
- * NO ESCAPE SEQUENCES. Every operation is one byte, so this is a flat
- * dispatcher like petsciiterm.js, and a separate parser for the reason that
- * file gives: a board is in ATASCII mode or it is not, settled by the font id
- * before the dial.
+ * What an Atari board's control bytes DO, after SyncTERM's CTerm where it
+ * departs from the hardware (ESC mode). One byte per operation, so a flat
+ * dispatcher, separate for the reason petsciiterm.js gives.
  *
  * SynthLink's own code, GPL-3.0-or-later.
  */
 
 /**
- * CTerm's ATARI_PALETTE: attribute 0 is the screen, every other index is the
- * ink. So the normal attribute (7) and ESC mode's "inverse" attribute (1) draw
- * the SAME two colours — inverse video on an Atari is in the glyph, never in the
- * colour, and bytes 0x80-0xFF already carry it.
+ * CTerm's ATARI_PALETTE: attribute 0 is the screen, every other the ink, since
+ * Atari inverse video is in the glyph (bytes 0x80-0xFF), never the colour.
  */
 const ATARI_BG = '#005181';
 const ATARI_FG = '#60B7E7';
@@ -31,12 +22,8 @@ export const ATASCII_ESC_ATTR = 1;
 export const EOL = 0x9B;
 
 /**
- * ESC mode's translation: ATASCII to the Atari's internal screen code.
- *
- * CTerm stores the TRANSLATED value in the cell, and the cell indexes a font
- * laid out in ATASCII order — so ESC + 'A' (0x41) draws cell 0x21, '!'. A real
- * Atari's ESC shows the next byte's own glyph instead. The owner chose CTerm's
- * behaviour; this function is that choice, verbatim.
+ * ESC mode: ATASCII to screen code, stored in the cell as CTerm does, so ESC + 'A'
+ * draws '!'. A real Atari would draw 'A'; the owner chose CTerm's behaviour.
  */
 export function atasciiEscTranslate(b) {
   if (b < 32) return b + 64;
@@ -56,11 +43,7 @@ export class ATASCIIParser {
     this.reset();
   }
 
-  /**
-   * The dialect's own state back to power-on. Called on construction and at
-   * cleanup, so it leaves the shared Terminal alone — that belongs to whichever
-   * emulation is active.
-   */
+  /** The dialect's state to power-on; the shared Terminal is left alone. */
   reset() {
     this._esc = false;
     this.tabs = new Set(DEFAULT_TABS);
@@ -138,15 +121,9 @@ export class ATASCIIParser {
 }
 
 /**
- * What a named key SENDS on an ATASCII board: CTerm's `atascii_keys` plus the
- * ciolib codepage rows for Backspace, Tab and Enter. `null` sends nothing — a
- * key above 255 has no raw byte in CTerm, and the ANSI answer would print its
- * tail into the board's input. `undefined` defers to the ANSI table (Break,
- * which is telnet). Modifiers are ignored, as CTerm ignores them.
- *
- * The values are TEXT, because main.js sends a key's sequence through the same
- * encoder as typing: Enter is CR and Tab is TAB, and ATASCIIKeys.encode() turns
- * them into EOL and 0x7F exactly as ciolib does for a typed one.
+ * What a named key SENDS on an ATASCII board: CTerm's `atascii_keys` plus
+ * ciolib's Backspace, Tab and Enter. null sends nothing; undefined defers to
+ * ANSI (Break). Values are text, encoded by ATASCIIKeys.encode() as typing is.
  */
 const ATASCII_KEYS = {
   Backspace:  '\b',      // -> 0x7E
@@ -175,14 +152,8 @@ export const ATASCII_KEY_TABLE = ATASCII_KEYS;
 const TYPED = { 0x07: 0xFD, 0x08: 0x7E, 0x09: 0x7F, 0x0D: 0x9B, 0x7F: 0xFE };
 
 /**
- * Typed text → bytes, with SyncTERM's inverse-typing toggle.
- *
- * The backtick is the Atari's inverse key in CTerm: it toggles a flag and sends
- * nothing. With the flag set, a printable character goes out with bit 7 set —
- * the inverse glyph, which is what that key does on the machine.
- *
- * A code unit from 0x80 to 0xFF goes out as that byte, as it does on the ANSI
- * path; Insert's 0xFF depends on it. Anything above 0xFF has no byte and is '?'.
+ * Typed text → bytes. The backtick toggles inverse typing (bit 7 set), as in
+ * CTerm. 0x80-0xFF go out as bytes; anything higher is '?'.
  */
 export class ATASCIIKeys {
   constructor() { this.inverse = false; }

@@ -1,13 +1,8 @@
 #!/usr/bin/env node
 // Unit tests for SynthLink's shareable-link handling in public/main.js:
 // the query-string parser, the protocol-name ⇄ <option> token mapping, and the
-// link builder behind the share panel.
-//
-// Same extraction trick as tools/tests/kbdmodtest.js — main.js is a browser module
-// that runs top-to-bottom against a live DOM and an AudioContext, so it can't be
-// required. The four pure functions are pulled out of the source by name and run
-// here, so the test tracks the real implementation instead of a copy that drifts.
-// Node supplies URLSearchParams globally, which is all they depend on.
+// link builder behind the share panel, extracted by name (main.js cannot be
+// required).
 //
 //   node tools/tests/sharelinktest.js
 

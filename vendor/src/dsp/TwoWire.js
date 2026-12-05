@@ -1,25 +1,13 @@
 'use strict';
 
 /**
- * TwoWire.js — a 2-wire local loop, as this end hears it: its own echo, and the
- * line's loss on the far end's signal.
- *
- * Echo is this end's own transmit coming back: through its own hybrid at once
- * (near) and off the far hybrid a round trip later (far). Both are functions of a
- * signal this end already has, so each end builds its own 2-wire line locally
- * and the transport stays 4-wire:
- *
- *   rx[n] = far[n]·line + near·tx[n − dNear] + far·tx[n − dFar]
- *
- * Only the line, and outside the modem: ModemDSP applies it where the transport
- * meets the modem, and Handshake and the protocols never see it. They run exactly
- * as on 4-wire, as real modems do, not knowing which line they are on.
- *
- * A line is real time: what arrives at instant n carries the echo of what left
- * at n − d. The transport does not give that (transmit is paced by the wall
- * clock, receive by packet arrival), so the line holds receive sample n until
- * transmit sample n has gone, the same hold ClockPair.js is. A transmit sample
- * that does not exist reads as zero.
+ * A 2-wire local loop as this end hears it: its own echo (its hybrid at once,
+ * the far hybrid a round trip later) and the line's loss on the far signal,
+ *   rx[n] = far[n]·line + near·tx[n − dNear] + far·tx[n − dFar].
+ * Built locally from this end's own transmit, so the transport stays 4-wire, and
+ * applied by ModemDSP outside the modem, which runs exactly as on 4-wire. Receive
+ * sample n is held until transmit sample n has gone (ClockPair's hold), so the
+ * echo lines up as in real time; a missing transmit sample reads zero.
  */
 
 const { ClockPair } = require('./ClockPair');

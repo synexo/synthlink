@@ -2,15 +2,9 @@
 // Unit tests for the Telnet BBS Guide tier's two halves: the APPEND-ONLY merge
 // in lib/bbslist.js, and the sort the dropdown offers over the result in
 // public/main.js.
-//
-// They are one feature and are tested together on purpose. "Sort by newest" can
-// only mean anything because the merge records a first-seen date and never
-// rewrites one; a merge that replaced the cache each month would leave the sort
-// silently telling the user that every board arrived on the same day.
-//
-// lib/bbslist.js is a plain module and is required outright — mergeEntries
-// touches no filesystem. The sort side uses the extraction trick from
-// tools/tests/sharelinktest.js, since public/main.js cannot be required.
+// Tested together: "newest" means something only because the merge records a
+// first-seen date and never rewrites it. bbslist is required outright; the sort
+// is extracted from main.js by name.
 //
 //   node tools/tests/guidetest.js
 

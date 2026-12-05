@@ -4,26 +4,12 @@
 //
 // public/xfer.js — XMODEM / YMODEM / YMODEM-G / ZMODEM, as pure state machines.
 //
-// No DOM, no timers, no transport. Bytes arrive through feed(), leave through
-// opts.send(), and every timeout is measured against the `now` the host passes
-// to tick(). That is what makes this testable against a real peer (lrzsz) in a
-// harness and against a live board in a browser without a second implementation
-// — and it is the same seam lib/throttle.js and public/rxjitter.js use, for the
-// same reason: a component whose job is timing cannot be tested on the clock it
-// is trying to control.
-//
-// FLOW CONTROL IS THE HOST'S. The engine asks opts.ready() before every write
-// and stops when the answer is false; the host calls pump() when its transport
-// has drained. A streaming sender (YMODEM-G, ZMODEM) that ignored this would
-// grow the DSP's transmit queue without bound, which is the crash server.js's
-// modemFlow() exists to prevent, reproduced in the tab. See main.js.
-//
-// The protocols themselves are the published ones: Christensen's XMODEM with
-// the CRC-16 and 1K extensions, Forsberg's YMODEM and YMODEM-g (ymodem.txt),
-// and ZMODEM (zmodem.txt). PROVENANCE.md §3.1.
-//
-// Served to the browser as a classic script, like rxjitter.js, and required
-// from tools/tests/xfertest.js off the same file on disk.
+// No DOM, timers or transport: bytes in by feed(), out by opts.send(), time from
+// tick(now), so lrzsz can drive it in a harness. Flow control is the host's: it
+// asks opts.ready() before every write and the host calls pump() when drained,
+// or a streaming sender would grow the DSP's transmit queue without bound.
+// Protocols as published: Christensen's XMODEM (CRC-16, 1K), Forsberg's YMODEM
+// and YMODEM-g, and zmodem.txt. A classic script, also required by xfertest.
 
 (function (root) {
 
@@ -52,14 +38,9 @@ const CANFDX = 0x01, CANOVIO = 0x02, CANFC32 = 0x20;
 // against a screenful of block graphics is nil.
 const ZAUTO = Uint8Array.from([ZPAD, ZPAD, ZDLE, ZHEX, 0x30, 0x30]);
 
-// ─── CRCs ───────────────────────────────────────────────────────────────────
-// XMODEM's CRC-16 is MSB-first with polynomial 0x1021 and a zero preset.
-//
-// NOT BitFrame.crc16, which is the reflected 0x8408 form V.34's Figure 14 draws
-// (see HANDOFF.md on the cycle that got that orientation the right way up).
-// Both are "CRC-16-CCITT" in casual use and they are not the same function;
-// sharing one would have been a wrong constant that round-trips perfectly,
-// which is the failure this repo keeps finding.
+// ─── CRCs ──────────────────────────────────────────────────────────────────
+// XMODEM's CRC-16: MSB-first, 0x1021, zero preset. Not BitFrame.crc16, the
+// reflected 0x8408 form; both get called CRC-16-CCITT.
 const CRC16_TAB = (() => {
   const t = new Uint16Array(256);
   for (let i = 0; i < 256; i++) {
@@ -157,19 +138,9 @@ class Sink {
 const enc = (s) => Uint8Array.from(String(s), (c) => c.charCodeAt(0) & 0xFF);
 const dec = (b) => Array.from(b, (c) => String.fromCharCode(c)).join('');
 
-// ─── XMODEM / YMODEM / YMODEM-G ─────────────────────────────────────────────
-//
-// One class for all three because they ARE one protocol: YMODEM is XMODEM-1K
-// with a block 0 carrying the filename and a batch terminator, and YMODEM-G is
-// YMODEM with the per-block acknowledgement removed. Implementing them
-// separately would have been three copies of the same block framing, and the
-// CRC would have been transcribed three times.
-//
-// Timeouts are generous on purpose. A 1024-byte block at 300 bps is 34 seconds
-// on the wire, so a timeout chosen for a LAN would abort every Bell 103
-// transfer at the first block; the host paces, and a stalled link is better
-// ended by the user's Cancel than by a constant nobody can pick for ten
-// protocols at once.
+// ─── XMODEM / YMODEM / YMODEM-G ────────────────────────────────────────────
+// One class: YMODEM is XMODEM-1K plus a filename block and batch end, and -G
+// drops the per-block ACK. Timeouts are generous: a 1K block takes 34 s at 300 bps.
 const HS_INTERVAL_MS = 3000;     // how often a receiver re-offers C / NAK / G
 const HS_TRIES = 20;             // ~60 s of offering before giving up
 const ACK_TIMEOUT_MS = 60000;    // sender waiting for an ACK
@@ -281,18 +252,9 @@ class XYTransfer {
     return this.crcMode ? CRCCHR : NAK;
   }
   _rxTick(now) {
-    // THE OFFER STOPS ON THE FIRST SIGN OF AN ANSWER, not when a block has been
-    // parsed. A real board prints a paragraph before it sends anything —
-    // "Beginning YMODEM-g download of the 1 file matching…" — and the block
-    // that follows can itself take longer than the re-offer interval at BBS
-    // speeds. A receiver that kept offering would put a second 'C'/'G' into a
-    // sender that has already started.
-    //
-    // For YMODEM-G that is fatal rather than untidy: a G sender expects nothing
-    // from the receiver but CAN, and one observed answer is to resend block 0 —
-    // which then fails this end's sequence check, sends five CANs back, and the
-    // board reports an operator abort. Invisible over a pipe, where a block
-    // lands in microseconds, which is why lrzsz never showed it.
+    // Stop offering at the first byte of an answer: boards print a paragraph
+    // first, and a second 'G' into a started YMODEM-G sender made it resend
+    // block 0 and abort.
     if (this.state === 'handshake' && !this.answered) {
       if (now < this.nextOffer) return;
       if (this.tries >= HS_TRIES) return this._fail('no response from the board');
@@ -693,12 +655,8 @@ class XYTransfer {
   // YMODEM and YMODEM-G in one branch.
   _txPump() {
     if (this.done || this.state !== 'data') return;
-    // A lock-step protocol has at most ONE block in flight. pump() is called
-    // whenever the transport drains, which is far more often than once per
-    // block, so without this the same block goes out repeatedly — the receiver
-    // ACKs each copy, the sender counts each ACK as progress, and the two ends
-    // walk off the sequence together. It presents as a transfer that completes
-    // and then hangs in the batch terminator.
+    // Lock-step: one block in flight, or pump() resends it and both ends walk
+    // off the sequence.
     if (this.outstanding && !this.streaming) return;
     do {
       if (!this._ready()) return;
@@ -728,22 +686,11 @@ class XYTransfer {
   }
 }
 
-// ─── ZMODEM ─────────────────────────────────────────────────────────────────
-//
-// The one protocol here that STREAMS by default and recovers without restarting
-// the file, and the only one whose receiver can be started by the sender — the
-// `**\x18B00` announcement is what makes a download begin by itself when the
-// board's D command is typed.
-//
-// What is implemented is the transfer core: ZRQINIT/ZRINIT, ZFILE/ZRPOS/ZDATA/
-// ZEOF/ZFIN, hex and binary headers, CRC-16 and CRC-32 subpackets, and ZDLE
-// escaping. What is NOT: compression (never widely used), ZCOMMAND (a remote
-// shell, which is not something a terminal should offer a board), and the
-// crash-recovery half of ZRPOS beyond honouring a position the peer asks for.
-//
-// ZDLE escaping is the part that has to be exactly right in both directions: a
-// missed escape does not corrupt a byte, it desynchronises the frame and the
-// transfer dies several kilobytes later where the cause is invisible.
+// ─── ZMODEM ────────────────────────────────────────────────────────────────
+// The transfer core: ZRQINIT/ZRINIT, ZFILE/ZRPOS/ZDATA/ZEOF/ZFIN, hex and binary
+// headers, CRC-16/32 subpackets, ZDLE escaping, and honouring a ZRPOS position.
+// Not compression or ZCOMMAND. A missed escape desynchronises the frame, so
+// ZDLE must be exact both ways.
 const ZDLE_ESC = [ZDLE, 0x10, 0x11, 0x13, 0x90, 0x91, 0x93];
 function zNeedsEscape(b) {
   return ZDLE_ESC.indexOf(b) >= 0;
@@ -1148,14 +1095,10 @@ class ZTransfer {
   }
 }
 
-// ─── The tail of an ended X/YMODEM transfer ─────────────────────────────────
-//
-// A sender that has not yet seen our CANs keeps streaming blocks, and a text
-// file's blocks pass any "does this look like text" test — which is how a
-// failed download of an .ANS drew the file over the board's abort message.
-// So swallow by FRAME: whole blocks with a valid sequence complement, CAN and
-// EOT, and the few bytes a board may print between blocks. The first run that
-// is none of those is the board talking again, and it is returned to be drawn.
+// ─── The tail of an ended X/YMODEM transfer ────────────────────────────────
+// A sender that has not seen our CANs keeps streaming, and text blocks look
+// like text, so swallow by frame (valid blocks, CAN, EOT, a few spinner bytes);
+// the first other run is the board talking and is returned to be drawn.
 const STRAY_MAX = 8;             // spinner bytes a board may put between blocks
 
 class TailDrain {
@@ -1201,19 +1144,10 @@ class TailDrain {
   _release(arr) { this.done = true; this.stray = []; this.hold = []; return Uint8Array.from(arr); }
 }
 
-// ─── Stream sniffing ────────────────────────────────────────────────────────
-//
-// What lets a download start itself, and what lets the panel pre-select a
-// protocol instead of asking. Deliberately a passive observer over the terminal
-// stream rather than anything that consumes bytes: it is wrong often enough
-// (a board that prints `**` at the wrong moment) that it must never be able to
-// eat a byte the terminal was going to draw.
-//
-// `C`/`NAK`/`G` polling is the other half. A receiver offering a transfer sends
-// one of those about once every three seconds with nothing else in between, so
-// three of them inside twenty seconds with no other traffic is a board waiting
-// for an upload — and which one it sent says whether it wants CRC, checksum or
-// G, which is exactly what the sender would otherwise have to be told.
+// ─── Stream sniffing ───────────────────────────────────────────────────────
+// A passive observer of the terminal stream, never consuming a byte: it spots
+// the ZMODEM announcement, and three C/NAK/G polls within 20 s with nothing else
+// as a board waiting for an upload (which also says CRC, checksum or G).
 class Sniffer {
   constructor() { this.reset(); }
   reset() {
@@ -1285,9 +1219,8 @@ function createTransfer(opts) {
 
 const API = {
   createTransfer, Sniffer, TailDrain, PROTOCOLS, PROTOCOL_LABELS,
-  // Exported for the harness, which asserts them against the published tables
-  // rather than against a round trip — a CRC both ends compute the same way is
-  // not a checked CRC. → HANDOFF.md.
+  // For the harness, which holds them to the published tables: a round trip
+  // cannot catch a CRC both ends share.
   crc16, crc32, crc16Seed, checksum, ZAUTO,
   XYTransfer, ZTransfer, ByteQ,
   SOH, STX, EOT, ACK, NAK, CAN, SUB, CRCCHR, GCHR,

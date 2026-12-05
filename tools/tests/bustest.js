@@ -1,16 +1,9 @@
 // bustest — the local mix bus, in Node, with no browser and no AudioContext.
 //
-// The bus is the one place carrier audio, call-progress tones and the handset
-// clip are mixed, and it is what the oscilloscope and the spectrum read. That
-// makes the whole visual chain a pure function of PCM, which is the point of
-// this file: before the bus existed the scope read an AnalyserNode, so it could
-// only be tested through a real browser — and the case that actually broke
-// (`connect=auto`, where the AudioContext never starts) was not reachable even
-// there, because headless Chromium does not enforce the autoplay policy.
-//
-// monitor and tones are extracted from public/main.js by name; main.js cannot be
-// required, it runs against a live DOM. Renaming either throws here rather than
-// testing a stale copy.
+// The bus mixes carrier, tones and the handset clip, and the scope and spectrum
+// read it, so the visual chain is a pure function of PCM (connect=auto, where
+// the context never starts, is unreachable headless). monitor and tones are
+// extracted from main.js by name; a rename throws.
 const fs = require('fs');
 const path = require('path');
 
@@ -233,18 +226,9 @@ ok(peak(win) > 0.5, 'still reading carrier after twenty seconds, well past one l
 ok(Number.isFinite(monitor.busCleared) && monitor.busCleared > monitor.playPos(),
    'the clear frontier stays ahead of the play position');
 
-// ── a tone that outlives its call must STOP ─────────────────────────────────
-// The bug this pins: the ring is only zeroed by _reserve(), and _reserve() only
-// runs from _mix(). While anything is writing — a carrier, a clip — the span
-// ahead of the play position is always freshly zeroed. When NOTHING is writing,
-// busCleared stops advancing and the pump reads back what was in the ring one
-// lap ago and sounds it again, and again, every BUS_LEN samples.
-//
-// It could not happen until something had to make a sound after the call that
-// caused it had ended: every hang-up before that reset the bus in the same tick
-// the carrier stopped. The reorder tone on a failed connect is exactly that, and
-// the symptom was a busy signal that never stopped — through the end of the
-// call, and audible under the NEXT one.
+// ── A tone that outlives its call must STOP ────────────────────────────────
+// With nothing writing, the unzeroed ring replayed every BUS_LEN: the reorder
+// tone on a failed connect never stopped.
 console.log('\nan unattended bus goes quiet');
 fresh();
 // A sink and a running context, so the pump actually hands samples out and we
@@ -340,15 +324,9 @@ ok(lap < 1e-9, `and does not return a lap later (loudest ${lap})`);
 monitor.sink = null; monitor.ctx = null;
 
 
-// ── the sink's resampler, both channels on one cursor ────────────────────────
-// Nothing else here builds a real sink: every section above runs the connect=auto
-// path where the AudioContext never starts. But the interpolation inside
-// _makeSink is where a stereo bus can go wrong in a way no level assertion sees —
-// two channels stepping on separate cursors accumulate different rounding and
-// walk apart, which is the same class of fault as the re-anchoring that used to
-// click. So drive it directly, at a ratio that is not 1: a phone's audio unit
-// runs at 48 kHz, where step is 1/6 and every sixth output sample is the only one
-// landing on an input sample.
+// ── The sink's resampler, both channels on one cursor ──────────────────────
+// At 48 kHz (step 1/6), the ratio a phone runs at; separate cursors would
+// walk apart.
 console.log('\nthe sink resamples both channels on one cursor');
 fresh();
 {

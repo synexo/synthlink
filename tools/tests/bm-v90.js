@@ -5,15 +5,11 @@
 //   node tools/tests/bm-v90.js
 //
 // DEVELOPMENT ONLY, and SKIPs cleanly — not counted as a pass — when the Rust
-// peer is not built (cargo build --release --manifest-path tools/bridge/Cargo.toml).
-//
-// BinModem's analogue modem has connected to real ISP servers, which makes it the
-// nearest thing to a real V.90 far end this repo can reach. bmpeer puts BinModem's
-// own G.711 network model between us: µ-law, an upstream at -12 dB, a 10 ms delay
-// and a little noise. So this is also the first time our upstream V.34 receiver
-// has heard a transmitter that is not ours, through a path that is not lossless.
-//
-// What is asserted is how far a call gets, and it is a FLOOR: everything below it
+// BinModem's analogue modem has met real ISP servers. bmpeer's G.711 network
+// model sits between us (µ-law, upstream at -12 dB, 10 ms delay, some noise),
+// so our upstream V.34 receiver hears a foreign transmitter over a lossy path.
+// The assertion is how far a call gets, a FLOOR: raise it, never lower it.
+// Where the call stops is printed after the assertions.
 // works against an independent modem today. Raise it as the start-up is fixed;
 // never lower it. Where the call stops is printed after the assertions.
 

@@ -6,17 +6,13 @@
 //
 //   node tools/tests/bm-fsk.js
 //
-// DEVELOPMENT ONLY, and SKIPs cleanly — not counted as a pass — when the Rust
-// peer is not built (cargo build --release --manifest-path tools/bridge/Cargo.toml).
+// DEVELOPMENT ONLY; SKIPs (not a pass) when the Rust peer is not built.
 //
 // Runs in REAL TIME (about a minute): Handshake.js ends FSK training on a
-// setTimeout, which a faster-than-real-time lockstep would outrun.
-//
-// The case this exists for: BinModem's V.21 answerer sends a V.25 answer tone
-// before its mark, even after V.8, and a caller that took that 2100 Hz tone for
-// carrier — the high channel's space filter at 1850 Hz passes it — declared data
-// three seconds early and sent into it. V21.farEndIdle (200 ms of mark) is what
-// the handshake now waits for. Each assertion is a FLOOR: raise it, never lower it.
+// setTimeout, which lockstep would outrun. BinModem's V.21 answerer sends a V.25
+// tone before its mark even after V.8, which passes our 1850 Hz space filter;
+// the caller waits for V21.farEndIdle (200 ms of mark). Each assertion is a
+// FLOOR: raise it, never lower it.
 
 const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');

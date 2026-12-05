@@ -15,6 +15,125 @@ digest. When sessions move there, condense them the same way.
 
 ---
 
+## Session — the harnesses' comments trimmed (m48)
+
+CLAUDE.md rule 9's 20% for `tools/tests/`: 24.5% → 19.9% over 98 files (5873 →
+4511 comment lines), every file identical to the old tree under esbuild
+minify-whitespace. The long tail: v90-dil-level-check 53% → 31%, boxsheet 49% →
+28%, ttftest 38% → 19%, uitest 767 → 463 comment lines. v34-phase3-check stays at
+41%: its header is §10.1.3's clauses quoted literally, which is the transcription
+it exists to hold. The ITU citations stayed everywhere.
+
+Stale claims corrected on the way: petsciitest's header said the face was not in
+the registry yet; sitetest's said an absent site.json gets defaults (absent is
+fatal); v34-phase4-signal-check's carried backlog history. Repo-doc cites removed
+from v32-startup-check (PROTOIMPROVE.md, a retired document), uitest, xfertest,
+telnettest, sysoptest, embedhosttest, urltest, sinktest and
+tools/petscii-derive.js. Kept as printed: run-tests.js's "copy each *.example into
+place (CLAUDE.md)" and v90-map-check's "see PROTOCOLS.md" — messages to the person
+running them, not comments.
+
+Lesson: four of the specs were written from block listings without rereading the
+file; two of those cut into the middle of a block (a `//` paragraph landing inside
+a JSDoc, a sentence losing its second half). Code-identical, so samecode could not
+see it; only reading the result back did. Read a header after replacing it.
+
+## Session — public/'s comments trimmed (m47)
+
+Same method as m45 and m46 (esbuild minify-whitespace of every changed file
+against the old tree, so the code is identical). public/ 42% → 26%: fonts/index.js
+61% → 25%, main.js 41% → 27%, renderer.js 46% → 26%, terminal.js 36% → 23%,
+fontscale.js 62% → 39% (mostly @param lines), and the small files to 15-40%. The
+font registry's per-entry essays (aspect derivations, design grids, why each hidden
+entry exists) are now two to five lines each; the derivations themselves are
+FONTS.md's. No repo-doc cites remain in public/ (four DEVLOG/HANDOFF pointers and
+the FONTS.md/PETSCII.md section references went).
+
+Stale claims corrected: main.js said narrow screens start on a taller font (the
+default is the same on both); its header-width note said the measurement runs with
+the width override cleared and, further down, that doing so is wrong (fitBar lays
+the column out at its available width, which is what the note now says);
+fontscale.js said the device box derives from the snapped ink extent (it is
+`round(cols * pitchX)`, the fractional pitch); renderer.js's header narrated the
+old overlay bugs; terminal.js's TelnetFilter block still announced the move to
+lib/telnet.js. The orphaned docs above DERIVE_THRESHOLD, STRETCH_X and the
+altfonts header were moved to the functions they describe (deriveOutlineBitmap,
+classifyStretch, updateFontUI). terminal.js's ANSIParser comments, including its
+two BUG FIX notes, are untouched: the licence header calls that class unmodified.
+
+The checker caught two of my own slips, both a JSDoc whose closing `*/` my
+replacement range swallowed (rxjitter.js, fonts/petscii.js); either would have
+commented out the code after it. A range must end on the block's own last line.
+
+## Session — lib/ and server.js comments trimmed (m46)
+
+Same method as m45. server.js 42% → 31%, lib/ overall about 38% → 24%; no repo-doc
+cites left in either. Corrected on the way: lib/site.js's header still described
+the best-effort loader (a malformed file degrading to defaults) that configload.js
+replaced; every key is validated and a bad one stops the server. The long
+rationales (the strict loader, the uniform BUSY, global bypass pacing, scrypt's
+memo and single slot, the port policy living only in site.json) are kept as one or
+two sentences each. Checked: code identical, and sitetest, sysoptest, logtest,
+telnettest, netguardtest, throttletest, httptest, dnstest, idletest and directtest
+pass.
+
+## Session — vendor/'s comments trimmed (m45)
+
+Asked: retire HANDOFF Forward 1 (done in m44) and carry on with the comment trim
+(rule 9).
+
+- **Method.** Comments only, each file checked code-identical by esbuild
+  `--minify-whitespace --legal-comments=none` against a copy of the tree from before;
+  licence headers kept whole. Doc blocks that had drifted away from their method
+  (V34, V90, V32, Handshake) moved back to it.
+- **vendor/ went from 39.9% to 25.4% comment** (11 184 of 28 016 lines to 5 728 of
+  22 560); the rebuilt bundle is 1.01 MB, from 1.13. The big files: V22 50→28%,
+  Handshake 43→26%, V32 40→34%, V8 43→32%, V22Demodulator 39→24%, FskCommon 46→26%,
+  V8Sequencer 36→29%, V90Mapper 40→29%, V34Phase3 57→40%, V34 44→21%, V90 41→19%.
+  The ITU citations stay, so the protocol files will not reach 10%.
+- **Stale claims corrected, for the record of what they had said.** V22.js's banner
+  called V22bis "TESTING / NOT KNOWN WORKING" and unadvertised; it is the default and
+  connects to real modems, and both its ends exist (its constructor still said
+  originate fell back to the answer flow). Handshake's registry repeated that.
+  Primitives said V.32bis and V.34 had been removed and kept
+  CostasLoop/GardnerTiming/LMSEqualizer for a future V.22bis fix. V34Phase4 and
+  V90Phase4 said MP, CP and E crossed as DLE-framed bytes, "wired to nothing yet";
+  V34 and V90 send them modulated. V34Phase3/V34Phase2/V90Phase3 said nothing is
+  measured from PP/TRN; V34 trains its equaliser on them (L1/L2 and DIL still are
+  not analysed here). V22Demodulator quoted V22.js's old 0.02 detection threshold;
+  ModemDSP and Handshake's `skipV8` described synthmodem's `auto` backend and
+  slmodemd-pjsip; synthlink-config.js said the link was pinned to V.21 because
+  V.22/V.22bis/V.23 had no clean loopback.
+- **Dropped as history:** V22's PEAK_TARGET steps (0.15, 0.25, 0.32) and the guard
+  tone's "optional" episode; V.23's pre-port bugs (rounded symbol period, 0.4
+  amplitude); V.21/Bell 103's extraction into FskCommon; spandsp source paths under
+  /home/claude.
+- **Result:** `npm test` 93 of 93, 10.8 min; browser-path check OK.
+- **Scratch-tool lesson:** a `*_gen(…) {` generator method line starts with `*` and
+  was once taken for a comment line and deleted; the code check caught it.
+
+## Session — the test suite's lanes (m44)
+
+Asked: HANDOFF Forward 1, the suite shrink, while the owner's full real-modem run goes.
+
+- **Where the time went** (12.2 min run, 2 pool slots on 4 CPUs): the SOLO lane was
+  about 732 s of the wait (uitest 148, sip-server-check 144, sip-loop-check 105,
+  v8-skip-check 104, phasetest 50, v34-phase2-recovery 48, lost-carrier-check 41,
+  directtest 32); the pool's 257 s of work finished long before it.
+- **A BROWSER lane.** boxjointest, embedhosttest, sinktest, uitest and urltest
+  (181 s) were SOLO only because they read config/site.json, which the scratch-config
+  writers swap. Those four writers (idletest, logtest, sitetest, sysoptest) now run
+  first, then SOLO and BROWSER start together, BROWSER on one of the pool's slots.
+  `TEST_JOBS=1` is still all serial.
+- **v8-skip-check** queued its two deaf controls, which always run their full 30–40 s,
+  last in a pool of four; they now start first.
+- **Looked at, left alone:** sip-server-check is nine real trainings of 9–15 s each
+  (timed step by step), and its 30 s time-limit call is the cap from m38; faster
+  protocols on its web dials would save seconds and change what a section dials.
+  uitest is 75 page boots; its fixed waits total about 40 s.
+- **Result:** `npm test` 93 of 93, nothing skipped (bmpeer built this time), 10.8 min:
+  the previous 12.2 min skipped the seven `bm-*` (about 280 s of pool work).
+
 ## Session — the 2026-12-04/05 real-modem batteries read; SABME timeout (m42)
 
 Asked: read the batteries (m36-check, clean, degraded, internet, m24, outbound,
@@ -58,6 +177,11 @@ capture run at V.22bis and V.32bis, then fix what was found.
   site.json.example). HANDOFF had said V32/V32bis were on the V.42 list; the code
   and example never had them. sitetest and attest pin the shipped lists and follow
   them (V.22bis now `+ES=3,0,2`; V.21 holds the without-V.42 case).
+- Docs (m43): outbound V.90 to Netstalgia came off SIP.md's list (the owner's web
+  dial connected V.90 at 56 000 on 2026-12-05, having been tabled while nsdiald's
+  JM offered no PCM); the simulated dial before a SIP board's audio is heard live
+  and confirmed. HANDOFF's SIP paragraph no longer says "not tried live" of either,
+  or of the jitter buffer.
 
 ---
 

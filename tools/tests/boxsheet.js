@@ -2,56 +2,14 @@
 /*
  * boxsheet.js — the CP437 line/block joining test sheet.
  *
- * One place that knows what the sheet contains, used three ways:
- *   - tools/tests/boxjointest.js imports it, renders it through the real render
- *     stack, and MEASURES the joins.
- *   - run directly, it writes tools/out/boxsheet.ans — the same sheet as a
- *     plain CP437 byte stream, to look at in a terminal or upload to a board.
- *   - the CASES table below is the machine-checkable part: each case names a
- *     stroke that MUST be continuous, so a failure says which join broke
- *     rather than "the picture looks wrong".
- *
- * WHAT IT IS FOR
- * ==============
- * Box-drawing characters are the one part of a CP437 font where a glyph's
- * correctness depends on its NEIGHBOUR. A letterform that is a pixel narrow
- * looks fine; a `─` that is a pixel narrow leaves a hole in a table border, and
- * a `┌` whose arm stops early leaves a notch at every corner of every menu on
- * every BBS. Those are exactly the defects that do not show up in a
- * single-glyph test, so this sheet is built out of ADJACENCY: every junction
- * character sits between the strokes it has to meet.
- *
- * COVERAGE
- *   1. single-line, all 11 characters and all junctions
- *   2. double-line, all 11
- *   3. mixed single-vertical / double-horizontal (the ╒╤╕ ╞╪╡ ╘╧╛ family)
- *   4. mixed double-vertical / single-horizontal (the ╓╥╖ ╟╫╢ ╙╨╜ family)
- *   5. solid and half blocks — █ ▄ ▀ ▌ ▐ — as fills and as runs
- *   6. the three shades ░ ▒ ▓ as fills
- *
- * Sections 1-4 are the ones that catch corner misalignment; 5 catches gaps
- * between block characters; 6 catches the cell-boundary GUTTER.
- *
- * SECTION 6 USED TO SAY "by eye only, because a shade is periodic by design and
- * continuous is not what it should be". That was true of the measure it had —
- * the `solid` case, which fails on any background pixel — and false as a
- * conclusion, and the exemption is how a real defect shipped: every nine-wide
- * font in the repo drew ░ ▒ ▓ with a blank ninth column (IBM's 9-dot text mode
- * duplicates column 8 only for 0xC0-0xDF), so a run of them came out with a
- * one-pixel black gutter between every pair of cells. The eye that looked was
- * looking at the eight-wide AST, which has no ninth column and never had it.
- *
- * The measure that works on a dithered field is the `shade` case below: a
- * periodic field may have background anywhere, but ▒ and ▓ have ink in EVERY
- * column of their cell in every font here, so a fully blank device column in a
- * rendered run of them is the gutter and nothing else. ░ is deliberately not
- * asserted — its lattice legitimately leaves whole columns blank in an
- * eight-wide cell — and is covered instead by tools/tests/ttftest.js §9, which can
- * ask the sharper question of the glyph outline directly.
- *
- * CP437 code points, not Unicode. The renderer indexes glyphs by CP437 byte;
- * fonts/cp437.js maps those to Unicode for the outline path. Writing the sheet
- * in bytes keeps it in the same alphabet as everything it tests.
+ * Box-drawing glyphs are correct only against their neighbours, so the sheet
+ * puts every junction between the strokes it must meet: single, double and
+ * both mixed families, solid and half blocks, and the three shades. boxjointest
+ * renders it through the real stack and measures the CASES; run directly it
+ * writes tools/out/boxsheet.ans. The `shade` case finds the cell-boundary
+ * gutter a blank ninth column leaves (9-dot text mode duplicates column 8 only
+ * for 0xC0-0xDF); ░ is asserted only on nine-wide cells, and ttftest checks its
+ * outline. Written in CP437 bytes, the renderer's own alphabet.
  *
  * SynthLink's own code, GPL-3.0-or-later.
  */
@@ -99,13 +57,7 @@ function put(g, r, c, byte) {
   if (r >= 0 && r < ROWS && c >= 0 && c < COLS) g[r][c] = byte;
 }
 
-/**
- * A 3-column-wide, 3-row-tall grid of boxes sharing every edge — which is what
- * puts each junction character between the four strokes it must meet.
- *
- * `w` is the interior width of one cell and `h` its interior height, so the
- * whole figure is 2w+3 wide. Interiors are left blank: this is about edges.
- */
+/** A 3x3 grid of boxes sharing every edge; `w`/`h` are a cell's interior, blank. */
 function grid(g, row, col, set, w, h) {
   const xs = [col, col + w + 1, col + 2 * (w + 1)];
   const ys = [row, row + h + 1, row + 2 * (h + 1)];
@@ -125,43 +77,19 @@ function text(g, row, col, str) {
 }
 
 /**
- * Build the sheet.
+ * Build the sheet: { grid, cases }.
  *
- * Returns { grid, cases }. `cases` is the machine-checkable part — see the
- * CASE SHAPES note below.
- *
- * CASE SHAPES
- *   { kind: 'hrun', row, col0, col1 }
- *       A horizontal stroke that must be continuous from the middle of the
- *       cell at col0 to the middle of the cell at col1. Corners are included
- *       at the ends deliberately: a corner's arm reaches the cell edge, so the
- *       run through it must not notch.
- *   { kind: 'vrun', col, row0, row1 }   the same, transposed.
- *   { kind: 'solid', row, col, w, h }
- *       A region that must be 100% foreground — no background pixel, and no
- *       partially-covered pixel either. Both failures are gaps; the second is
- *       the antialiased kind that comes from drawing a full-cell glyph with
- *       fillText instead of from the thresholded bitmap.
+ *   { kind: 'hrun', row, col0, col1 }  a stroke continuous from mid-cell col0
+ *                                      to mid-cell col1, corners included
+ *   { kind: 'vrun', col, row0, row1 }  the same, transposed
+ *   { kind: 'solid', row, col, w, h }  100% foreground: no background and no
+ *                                      partial pixel (an antialiased full-cell
+ *                                      glyph)
  *   { kind: 'shade', row, col, w, h, nineWide? }
- *       A region filled with ONE periodic shade character. Background is
- *       expected everywhere; what must not exist is a device column, or row,
- *       that is blank all the way across the region AND SITS ON A CELL
- *       BOUNDARY. That is the gutter — see the header — and it is the only
- *       thing this case looks for.
- *
- *       The boundary clause is load-bearing, not a tolerance. A blank column
- *       in the INTERIOR of a cell is the dither's own lattice failing to align
- *       with the device grid, which tiles perfectly and is invisible; a blank
- *       column at the seam is one cell's edge showing through. Counting both
- *       assumes the glyph inks every column of its cell, which is true of some
- *       faces and not others.
- *
- *       `nineWide` restricts a case to fonts whose ROM cell is nine columns.
- *       ░ needs it: at eight columns its lattice legitimately leaves whole
- *       columns blank and still tiles, because its period divides eight. At
- *       nine no shade period divides the cell, so a blank column there can only
- *       be a dislocation. The harness supplies the width — see `romCols` in
- *       boxjointest.js — because a font's ROM cell is not its registry cellW.
+ *       one shade character: no device column or row blank across the region
+ *       ON A CELL BOUNDARY (an interior one is the dither and tiles).
+ *       `nineWide` limits it to fonts whose ROM cell is nine columns (romCols
+ *       in boxjointest.js), since ░'s period divides eight.
  */
 function build() {
   const g = blank();
@@ -240,13 +168,8 @@ function build() {
   fill(g, 16, 20, 8, 8, LIGHT);
   fill(g, 16, 29, 8, 8, MEDIUM);
   fill(g, 16, 38, 8, 8, DARK);
-  // ░ is the LOW-density case, and it only makes sense on a nine-wide cell —
-  // see `nineWide` in the CASE SHAPES note. It is here because it is the shade
-  // that actually regressed: ░ is the one whose original outline starts a
-  // column in from the cell edge, so it is the one carrying a non-zero hmtx
-  // lsb, and re-drawing it to reach the edge without moving the lsb shifted
-  // every ░ one design column right. ▒ and ▓ were clean throughout and this
-  // sheet said everything was fine.
+  // ░ is the shade that regressed: a non-zero hmtx lsb left behind when its
+  // outline was redrawn to the edge shifted it one design column.
   cases.push({ kind: 'shade', row: 16, col: 20, w: 8, h: 8, nineWide: true,
                what: '░ light-shade fill (9-wide only) — no blank column at a cell boundary' });
   cases.push({ kind: 'shade', row: 16, col: 29, w: 8, h: 8,

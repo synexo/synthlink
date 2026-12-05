@@ -12,10 +12,12 @@
 //   TEST_TIMEOUT_S=900 npm test   per-harness limit (default 600 s; bm-wan's own is 3000)
 //   TEST_JOBS=1 npm test          everything one at a time, as before
 //
-// Two lanes. SOLO harnesses run one at a time: real time, a browser, a listener,
-// or a scratch config/ file, where contention or a swapped file is not a finding.
-// The rest run beside them on the spare cores. A new harness that is any of
-// those goes on SOLO. Each harness's output goes to a log whose path is printed;
+// Three lanes. SOLO harnesses run one at a time: real time, a listener, or a
+// scratch config/ file, where contention or a swapped file is not a finding; the
+// scratch-config writers go first. BROWSER harnesses (Playwright, no modem in real
+// time, config/site.json read) run one at a time on one of the pool's slots, once
+// those writers are done. The rest run on the other slots. A new harness that is
+// any of those goes on SOLO or BROWSER. Each harness's output goes to a log whose path is printed;
 // a failure prints its tail.
 
 const fs = require('fs');
@@ -33,11 +35,14 @@ const limitMs = (file) => (+process.env.TEST_TIMEOUT_S || LIMIT_S[file] || 600) 
 
 // Real-time and minutes each (about 45 min together): --full, or by name.
 const LONG = new Set(['block-budget-check.js', 'lv-v90.js', 'twowire-check.js', 'bm-wan.js']);
-const SOLO = new Set(['altfonttest', 'atlastest', 'block-budget-check', 'bm-fsk', 'bm-nov8', 'bm-wan', 'boxjointest',
-  'bundle-smoke', 'bustest', 'directtest', 'dsptest2', 'embedhosttest', 'guidetest', 'httptest', 'idletest', 'logtest',
-  'lost-carrier-check', 'lv-v90', 'netguardtest', 'phasetest', 'sinktest', 'sip-loop-check', 'sip-server-check',
-  'sitetest', 'sysoptest', 'twowire-check', 'uitest', 'urltest', 'v34-phase2-recovery', 'v8-skip-check',
+const SOLO = new Set(['altfonttest', 'atlastest', 'block-budget-check', 'bm-fsk', 'bm-nov8', 'bm-wan',
+  'bundle-smoke', 'bustest', 'directtest', 'dsptest2', 'guidetest', 'httptest', 'idletest', 'logtest',
+  'lost-carrier-check', 'lv-v90', 'netguardtest', 'phasetest', 'sip-loop-check', 'sip-server-check',
+  'sitetest', 'sysoptest', 'twowire-check', 'v34-phase2-recovery', 'v8-skip-check',
   'v90-phase2-check', 'xfertest'].map((n) => n + '.js'));
+const BROWSER = new Set(['boxjointest', 'embedhosttest', 'sinktest', 'uitest', 'urltest'].map((n) => n + '.js'));
+// They swap config/ files out and back: nothing that reads config/ may overlap them.
+const WRITERS = new Set(['idletest', 'logtest', 'sitetest', 'sysoptest'].map((n) => n + '.js'));
 const JOBS = Math.max(1, +process.env.TEST_JOBS || Math.min(4, os.cpus().length - 2));
 
 const args = process.argv.slice(2);
@@ -116,8 +121,11 @@ function run(file) {
   const lane = async (list) => { while (list.length) await one(list.shift()); };
   if (JOBS === 1) await lane([...chosen]);
   else {
-    const solo = chosen.filter((f) => SOLO.has(f)), pool = chosen.filter((f) => !SOLO.has(f));
-    await Promise.all([lane(solo), ...Array.from({ length: JOBS }, () => lane(pool))]);
+    const writers = chosen.filter((f) => WRITERS.has(f)), solo = chosen.filter((f) => SOLO.has(f) && !WRITERS.has(f));
+    const browser = chosen.filter((f) => BROWSER.has(f)), pool = chosen.filter((f) => !SOLO.has(f) && !BROWSER.has(f));
+    const written = lane(writers);
+    const poolLanes = Math.max(1, JOBS - (browser.length ? 1 : 0));
+    await Promise.all([written.then(() => lane(solo)), written.then(() => lane(browser)), ...Array.from({ length: poolLanes }, () => lane(pool))]);
   }
   const n = (k) => results.filter((r) => r.kind === k).length;
   console.log(`\n${chosen.length} harnesses: ${n('PASS')} passed, ${n('FAIL')} failed, ${n('SKIP')} skipped (a skip is not a pass)`);

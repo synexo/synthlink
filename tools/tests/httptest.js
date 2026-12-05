@@ -2,25 +2,12 @@
 /**
  * tools/tests/httptest.js — the static handler's two refusals.
  *
- * Both of these were live bugs, and both are the kind that come back the next
- * time someone tidies the top of the request handler:
+ *   1. `GET /%`: decodeURIComponent's URIError, thrown synchronously in the
+ *      handler, once exited the process. Asserted: the process still runs.
+ *   2. `startsWith(PUBLIC)` without a separator accepted sibling directories
+ *      (public.bak, public-old).
  *
- *   1. `GET /%` — decodeURIComponent throws URIError on a malformed escape, the
- *      throw is synchronous inside the request handler, and an unhandled one
- *      there reaches uncaughtException and EXITS THE PROCESS. One unauthenticated
- *      request, no rate limit in front of it, every call in progress lost. The
- *      assertion that matters is not the status code — it is that the process is
- *      still running afterwards.
- *
- *   2. `startsWith(PUBLIC)` with no separator also accepts every SIBLING
- *      directory whose name merely begins with "public": public.bak, public-old,
- *      public.orig, which is exactly what an operator leaves behind before an
- *      upgrade.
- *
- * Drives the REAL server.js. Like directtest.js, the only thing faked is the
- * `ws` module — a persistent WS server in the process tree hangs the sandbox
- * (CLAUDE.md). The HTTP listener is a plain one that exits cleanly, which is
- * fine, and is what we actually want to talk to here.
+ * The real server.js, with only `ws` faked; its HTTP listener exits cleanly.
  *
  *   node tools/tests/httptest.js
  */

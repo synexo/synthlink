@@ -3,27 +3,11 @@
  * tools/tests/idletest.js — the server's idle disconnect (config/site.json:
  * idleDisconnectMinutes).
  *
- * Drives the REAL server.js session code with the same `ws` stub directtest.js
- * uses: WebSocketServer is replaced with an EventEmitter that never listens, so
- * no persistent WS server enters the process tree (CLAUDE.md — that is what
- * hangs the sandbox). The BBS end is a genuine TCP socket that banners once and
- * then says nothing, which is exactly the condition being measured.
- *
- * Three things are worth asserting, and they are the three ways this can be
- * wrong:
- *
- *   1. A silent call is dropped, with a reason that names it.
- *   2. Traffic POSTPONES it. A timer that fires on a schedule rather than on
- *      silence would disconnect people mid-session, which is far worse than not
- *      having the feature.
- *   3. 0 disables it outright. A `||` anywhere on this value would turn "no
- *      idle timeout" back into the 30-minute default, silently.
- *
- * lib/site.js caches its config on first read and server.js reads it at session
- * construction, so the two configurations cannot coexist in one process: the
- * file re-runs itself as a child per case. The scratch config/site.json is
- * written by the CHILD and restored on its exit — same pattern, and the same
- * caveat, as logtest.js and sitetest.js: if one dies mid-run, check that file.
+ * The real server.js with directtest's `ws` stub, against a TCP BBS that
+ * banners once and goes quiet. Asserted: a silent call is dropped with a reason;
+ * traffic postpones it; 0 disables it (a `||` would restore the 30-minute
+ * default). lib/site.js caches its config, so each case runs as a child that
+ * writes the scratch config/site.json and restores it on exit.
  *
  *   node tools/tests/idletest.js
  */

@@ -1,95 +1,14 @@
 'use strict';
 
 /**
- * ITU-T V.8 (05/99) — Procedures for starting sessions of data transmission
- * over the public switched telephone network.
+ * ITU-T V.8 (05/99) CI, CM, JM and CJ: encoder, bit-level decoder and the
+ * byte-level form used over UART-framed V.21.
  *
- * Spec-conformant encoder/decoder for V.8 signalling (CI, CM, JM, CJ).
- *
- * ═══════════════════════════════════════════════════════════════════════════
- *
- * Key spec facts (V.8 §5, §7):
- *
- *   Modulation:
- *     CI, CM, CJ   →  V.21 channel 1 (low-band)  — called V.21(L) in spec
- *     JM           →  V.21 channel 2 (high-band) — called V.21(H) in spec
- *     Baud:         300 bit/s
- *
- *   Signal structure:
- *     Each of CI/CM/JM begins with a preamble: 10 ones followed by 10
- *     synchronisation bits. Sync pattern distinguishes CI from CM/JM:
- *       CI  sync: "0000000001"
- *       CM/JM sync: "0000001111"
- *     After preamble: one or more octets. Each octet is framed with a
- *     start bit (0) before and stop bit (1) after.
- *     Bits are transmitted in time order b0..b7 (b0 first = LSB).
- *
- *     CJ is different — three consecutive zero octets with start/stop bits,
- *     NO preamble. Signals "end of CM".
- *
- *   Octet types (§5.1, §5.2):
- *     Category octet:   b4 = 0, b0-b3 = category tag, b5-b7 = option bits
- *     Extension octet:  b3 = 0, b4 = 1, b5 = 0, b0-b2 + b6-b7 = extension
- *                        option bits (extends the immediately preceding
- *                        category octet).
- *     The fixed bits (b4=0 for category, b3=0 b4=1 b5=0 for extension)
- *     prevent the HDLC flag octet (0x7E = 01111110) from appearing in the
- *     bit stream.
- *
- *   Category tags (§6, Table 2) — given as transmitted-order bits b0 b1 b2 b3:
- *     1000  = Call function     (b0=1, b1=0, b2=0, b3=0)
- *     1010  = Modulation modes  (b0=1, b1=0, b2=1, b3=0)
- *     0101  = Protocols         (b0=0, b1=1, b2=0, b3=1)
- *     1011  = PSTN access       (b0=1, b1=0, b2=1, b3=1)
- *     1111  = Non-standard
- *     1110  = PCM modem avail   (b0=1, b1=1, b2=1, b3=0)  ← Table 5, not Table 2
- *     1110  = Defined in T.66
- *
- *   Call function option bits (§6.1, Table 3):
- *     000 = reserved
- *     100 = PSTN Multimedia terminal (H.324)
- *     010 = Textphone (V.18)
- *     110 = Videotext (T.101)
- *     001 = Transmit facsimile from call terminal (T.30)
- *     101 = Receive facsimile at call terminal (T.30)
- *     011 = Data (unspecified application) ← we use this
- *     111 = Extension (next octet)
- *
- *   Modulation modes octets (§6.2, Table 4):
- *     modn0 (category octet, b4=0):
- *       b5 = PCM modem availability present
- *       b6 = V.34 duplex
- *       b7 = V.34 half-duplex
- *     modn1 (extension, b3=0,b4=1,b5=0):
- *       b0 = V.32bis / V.32
- *       b1 = V.22bis / V.22
- *       b2 = V.17
- *       b6 = V.29 half-duplex
- *       b7 = V.27 ter
- *     modn2 (extension, b3=0,b4=1,b5=0):
- *       b0 = V.26 ter
- *       b1 = V.26 bis
- *       b2 = V.23 duplex
- *       b6 = V.23 half-duplex
- *       b7 = V.21
- *
- *   Timing (§8):
- *     Call DCE:
- *       - ≥1 s silence after off-hook
- *       - Send CI (optional) with ON periods ≥3 sequences (≤2 s) and
- *         OFF periods 0.4-2 s
- *       - Wait for ANS / ANSam / sigA
- *       - On ANSam: stop CI, silence for Te (≥0.5 s, ≥1 s if echo-canceller
- *         disabling needed), then start CM
- *       - On ≥2 identical JM: complete current octet, send CJ
- *       - After CJ: 75 ± 5 ms silence, then sigC
- *     Answer DCE:
- *       - ≥0.2 s silence after connection
- *       - Send ANSam
- *       - On ≥2 identical CM: start JM; continue until CJ detected
- *       - After all 3 CJ octets received: 75 ± 5 ms silence, then sigA
- *
- * ═══════════════════════════════════════════════════════════════════════════
+ * CI, CM and CJ go on V.21 channel 1, JM on channel 2, at 300 bit/s. CI/CM/JM
+ * start with ten ones and a ten-bit sync (CI 0000000001, CM/JM 0000001111), then
+ * octets framed start(0) b0..b7 stop(1); CJ is three zero octets with no preamble
+ * (§5, §7). A category octet has b4 = 0, an extension b3b4b5 = 010, which keeps
+ * the HDLC flag out of the stream. Categories and their bits: Tables 2-7.
  */
 
 // ─── Preamble sync patterns ─────────────────────────────────────────────────
@@ -308,17 +227,10 @@ function buildCJ() {
   return bits;
 }
 
-// ─── Decoder state machine ────────────────────────────────────────────────
-//
-// Scans a continuous bit stream (from V.21 demodulator) and extracts
-// V.8 messages. Uses a sliding-window matcher on the 20-bit preamble
-// (10 ones + 10 sync bits) to find the start of each CI/CM/JM message.
-// After the preamble, reads 10-bit framed octets until the category-chain
-// terminates (implementation-defined stopping criterion: no extension
-// follows, or buffer runs dry).
-//
-// CJ is detected as three consecutive zero octets (with start/stop bits)
-// when we are in the "expecting CJ" state (call DCE waiting for CJ).
+// ─── Decoder state machine ─────────────────────────────────────────────────
+// Slides a 20-bit preamble match over the V.21 bit stream, then reads framed
+// octets until no extension follows or the input runs dry. CJ (three zero
+// octets) is looked for only while CJ is expected.
 
 class V8Decoder {
   constructor() {
@@ -553,29 +465,10 @@ function selectProtocol(remote, preference) {
   return null;
 }
 
-// ─── Byte-level V.8 API for use with UART-framed V.21 ───────────────────────
-//
-// The V.8 bit structure happens to align with UART framing (start + 8 data
-// + stop). Even the 10-bit sync pattern is a valid UART frame. This means
-// V.8 messages can be sent/received as byte sequences over an existing
-// UART-framed V.21 implementation, without needing raw-bit access.
-//
-// Sync-byte values (the 10-bit sync pattern interpreted as a UART frame,
-// data bits in LSB-first order):
-//   CI    sync "0000000001" → byte value 0x00  (data = 00000000, stop = 1)
-//   CM/JM sync "0000001111" → byte value 0xE0  (data = 00000111, stop = 1)
-//
-// Known octet values for V.8 categories (LSB-first byte encoding):
-//   Call function (Data):  0xC1
-//   Modulation modes modn0, V.34 avail flags all zero:  0x05
-//                    modn0 with b5=pcm:                  0x25
-//                    modn0 with b6=v34:                  0x45
-//   modn1 extension (any combination of v32bis/v22bis/v17/v29hd/v27ter):
-//     base value = 0x10 (start b0..b7 = 00010000, i.e. b4=1)
-//     set bits: v32bis=|0x01, v22bis=|0x02, v17=|0x04, v29hd=|0x40, v27ter=|0x80
-//   modn2 extension (v26ter/v26bis/v23/v23hd/v21):
-//     base value = 0x10
-//     set bits: v26ter=|0x01, v26bis=|0x02, v23=|0x04, v23hd=|0x40, v21=|0x80
+// ─── Byte-level V.8 API for use with UART-framed V.21 ──────────────────────
+// V.8's framing is UART framing, and each sync pattern is itself a valid frame:
+// CI's is 0x00, CM/JM's 0xE0, LSB first. Call function Data is 0xC1; modn0 is
+// 0x05 (|0x20 PCM, |0x40 V.34), modn1 and modn2 extensions 0x10 plus their bits.
 
 const V8_BYTE_CI_SYNC    = 0x00;
 const V8_BYTE_CMJM_SYNC  = 0xE0;
@@ -668,35 +561,14 @@ function buildJMBytes(modes) {
     ..._modModesBytes(modes), ..._protocolBytes(modes), ..._pcmCategoryBytes(modes)]);
 }
 
-/** Build the CJ byte sequence: three zero octets. No sync byte.
- *
- *  CJ has NO preamble per spec — the 10-ones idle is suppressed, and
- *  there's no sync pattern. This makes CJ distinguishable from a new
- *  CM only by the absence of sync. We send three 0x00 bytes back-to-back;
- *  the peer's V.8 state machine (already expecting CJ after JM exchange)
- *  will treat this as CJ.
- *
- *  CAVEAT: a UART-framed transmitter will insert start/stop bits around
- *  each 0x00 byte, making each of our three 0x00 bytes LOOK like a
- *  properly framed V.8 octet with start(0)+data(00000000)+stop(1). The
- *  peer will see three zero octets. This is what spec §7 describes as CJ.
- *  Spec text "three zero octets with start/stop bits but without the
- *  preceding ones and sync" matches this exactly. */
+/** CJ: three 0x00 bytes, no sync. UART framing makes each exactly §7's "zero
+ *  octet with start/stop bits but without the preceding ones and sync". */
 function buildCJBytes() {
   return Buffer.from([0x00, 0x00, 0x00]);
 }
 
-/** Parse a byte stream for V.8 messages. Stateful.
- *
- *  Usage:
- *    const parser = { buf: Buffer.alloc(0) };
- *    // On each incoming 'data' event from V.21:
- *    const msgs = parseV8Bytes(parser, incomingBuf);
- *    for (const m of msgs) { ... }
- *
- *  Returns an array of message objects:
- *    { type: 'CI' | 'CM/JM' | 'CJ', modes?: {...}, callFn?: int }
- */
+/** Parse a byte stream for V.8 messages; `state` is { buf }. Returns
+ *  [{ type: 'CI' | 'CM/JM' | 'CJ', modes?, callFn? }]. */
 function parseV8Bytes(state, newBytes) {
   if (!state.buf) state.buf = Buffer.alloc(0);
   state.buf = Buffer.concat([state.buf, Buffer.from(newBytes)]);
@@ -706,30 +578,14 @@ function parseV8Bytes(state, newBytes) {
   while (state.buf.length > 0) {
     const b0 = state.buf[0];
 
-    // CJ: three consecutive 0x00. Need at least 3 bytes.
-    // Also CI sync is 0x00 followed by call-fn byte. So 0x00 alone is
-    // ambiguous — could be start of CI or start of CJ. Disambiguate:
-    //   0x00 followed by 0xC1 (call fn = Data) → CI
-    //   0x00 0x00 0x00 → CJ
-    //   0x00 0x00 not followed by 0x00 → possibly CI with call-fn=0x00 (reserved)
-    //     which we treat as ambiguous — skip one byte and try again.
+    // 0x00 opens a CI (then 0xC1) or a CJ (then 0x00).
     if (b0 === V8_BYTE_CI_SYNC) {
       if (state.buf.length < 2) return msgs;  // need more data
       const b1 = state.buf[1];
       if (b1 === 0x00) {
-        // Possible CJ. V.8 §5.2 nominally says CJ is "at least three
-        // octets of binary 0", but real modems frequently send only
-        // 2 full zero octets before falling silent (capture
-        // 2026-04-30T15:28:54 shows exactly this behaviour from a
-        // V.8-capable AT modem). Spandsp's CJ matcher also accepts
-        // less than three zeros in practice — its bit-stream-level
-        // matcher is far more lenient than a strict octet count.
-        //
-        // We accept 2 zero octets as CJ. Risk of false positives is
-        // minimal: this branch only fires after seeing a leading 0x00
-        // byte at the V.8-byte-stream level, which is extremely
-        // unlikely in CM/JM payload (every category/extension octet
-        // has its low bits set to a non-zero category tag).
+        // Two zero octets are taken as CJ: real modems often send only two before
+        // going silent (spandsp's bit-level matcher accepts as much). A leading
+        // 0x00 almost never occurs inside CM/JM, whose octets carry non-zero tags.
         if (state.buf.length < 2) return msgs;
         // If a third zero is in view, consume all three (saves the
         // parser from having to re-process the third byte on a later
@@ -761,32 +617,11 @@ function parseV8Bytes(state, newBytes) {
     }
 
     if (b0 === V8_BYTE_CMJM_SYNC) {
-      // CM/JM message: sync + call-function + 1..N modulation-mode octets.
-      // The challenge with byte-stream parsing: a complete CM has a
-      // variable number of octets (1 modn0 + 0/1/2 extension octets),
-      // and the only way to know "no more extensions follow" is to see
-      // either (a) a fresh sync byte starting the next message, or
-      // (b) at least one octet AFTER the would-be modn1/modn2 to confirm
-      // it's not actually a continuation. Parsing eagerly the moment we
-      // have sync+callfn+modn0 would discard real modn1/modn2 octets if
-      // they arrive in a later byte buffer (the typical pattern when
-      // bytes are delivered one at a time by the V.21 UART decoder).
-      //
-      // Rule: don't emit a CM/JM until either the buffer ends with a
-      // candidate-terminator (next sync byte or 0x00) OR it has so many
-      // octets after the call-function that even three back-to-back
-      // extension octets are accounted for. Concretely we wait for
-      // length ≥ 2 + 3 + 1 = 6 (sync + callfn + up-to-3-octets +
-      // 1 terminator candidate) before emitting WITHOUT a terminator;
-      // OR length ≥ 3 plus a terminator byte already in view.
-      //
-      // For pre-emit holdoff we need at minimum sync + callfn + modn0
-      // + one byte that's either the next message's sync or the modn1
-      // extension. So minimum useful buffer is 4 bytes.
-      // A sync with no plausible call-function octet after it is a CM cut short —
-      // a caller stops repeating CM mid-sequence to send CJ — and is dropped as
-      // soon as that octet is in view: waiting for four bytes left a CJ that
-      // followed it unparsed until something else arrived, 200 ms later.
+      // A CM's extension octets can arrive in later buffers, one byte at a time
+      // from the UART, so it is emitted only once its end is in view (a sync, a
+      // zero, another call-function octet) or enough octets have come. A sync
+      // with no plausible call-function octet after it is a CM cut short for CJ,
+      // dropped at once: waiting left a following CJ unparsed for 200 ms.
       if (state.buf.length >= 2 && (state.buf[1] & 0x1F) !== 0x01) { state.buf = state.buf.subarray(1); continue; }
       if (state.buf.length < 4) return msgs;  // wait for at least sync+callfn+modn0+lookahead
 

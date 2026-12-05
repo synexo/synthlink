@@ -8,32 +8,13 @@
 // DEVELOPMENT ONLY, and SKIPs cleanly — not counted as a pass — when the Rust
 // peer is not built (cargo build --release --manifest-path tools/bridge/Cargo.toml).
 //
-// bmpeer's V.32 has no V.8 in front of it, so this is the class with
-// setV8Complete(true) — what Handshake.js does after a real V.8 — and, for V.32,
-// once without it, where the call modem has to hear the answer tone or the AC
-// tones itself (§5.4.1 and its note 1). BinModem's answerer sends V.25's full
-// 3.3 s tone, which is why SynthLink-calls runs connect later.
-//
-// What it holds down, each once missing:
-//   §5.4's AA/CC and AC/CA opening, with the reversals answered 64 ± 2 T later
-//     and NT / MT measured (V32Preface.js);
-//   circuit 109 and the first data 128 T after the FAR end's E, not our own —
-//     the call modem's first characters were going into BinModem's settling;
-//   Figure 1/V.32bis's convolutional encoder — an invented one slices perfectly
-//     without Viterbi and decodes as a flood of bytes with it;
-//   V.32bis's line level, which was 6 dB under V.32's and under BinModem's tone
-//     detectors;
-//   V.32bis's trellis, decoded: noise at 45 dB, where the slicer lost every byte;
-//   V.32bis's lower rates, 12 000 to 4800, each on its own figure;
-//   V.32's trellis mode and 4800, and a false E taken out of noise;
-//   §5.5's retrain, BinModem's and ours, where its AA came out as a byte flood;
-//   the first rate chosen from the line, where a noisy one came up and retrained;
-//   the answer modem's CA, which BinModem missed at 3 to 6 dB of loss;
-//   a dispersive line, which needs an equaliser and an S test a tilt cannot fool;
-//   a far clock ±100 ppm off (§2's symbol-rate tolerance, 0.01%), through the
-//   bridge's resampler — our receiver once locked timing, phase and gain on S and
-//   free-ran, and BinModem's text came out as garbage; and the call modem's
-//   reversal test, which a clock 100 ppm fast made blind (V32Preface.js).
+// bmpeer's V.32 has no V.8, so this is the class with setV8Complete(true), and
+// for V.32 once without it (the call modem must hear the answer tone or AC,
+// §5.4.1 note 1). BinModem answers with V.25's 3.3 s tone. Covered, each once
+// broken: §5.4's opening with NT/MT; circuit 109 after the FAR end's E; Figure
+// 1/V.32bis's encoder and trellis decoding; V.32bis's level; every rate; V.32's
+// trellis and 4800; §5.5 retrains both ways; the first rate from the line;
+// CA at 3-6 dB loss; a dispersive line; a far clock ±100 ppm off.
 // Each assertion is a FLOOR: raise it, never lower it.
 
 const path = require('path');
@@ -103,12 +84,9 @@ async function main() {
     }
   }
 
-  // The far clock off by the tolerance, both ways. Our receive must be exact. Far
-  // from 0 ppm, BinModem in the CALL role can frame a few junk bytes coming out of
-  // its own training before our text arrives; that is its receiver, so the
-  // assertion on its side is that our text arrives whole, in order. BinModem's
-  // answer modem stretches its TRN to 1.7 s when the far clock is off (§5.2.3
-  // allows it), so these calls run longer.
+  // The far clock off by §2's tolerance both ways: our receive exact. BinModem
+  // calling may frame junk out of its own training, so on its side our text
+  // must arrive whole; its TRN stretches to 1.7 s (§5.2.3 allows it).
   for (const cls of ['V32', 'V32bis']) {
     for (const ppm of [100, -100]) {
       for (const role of ['originate', 'answer']) {
@@ -161,13 +139,9 @@ async function main() {
     }
   }
 
-  // A dispersive line (peer.js lineFilter): loss rising across the band and group
-  // delay rising toward its edges, under 10 dB of loss and noise at 60 dB. Without
-  // an equaliser our receivers turned BinModem's text into garbage at the mildest
-  // of these; and S itself, two tones the tilt weights unequally, failed the
-  // constant-modulus test that used to confirm it. BinModem as the call modem
-  // frames a few bytes of its own ahead of ours on this line, so on its side the
-  // assertion is that our text arrives whole.
+  // A dispersive line (peer.js lineFilter), 10 dB loss, noise at 60 dB: needs an
+  // equaliser and an S test a tilt cannot fool. BinModem calling frames a few
+  // bytes of its own first, so on its side our text must arrive whole.
   for (const cls of ['V32', 'V32bis']) {
     for (const disperse of [{ tiltDb: 8, edgeDelayMs: 1 }, { tiltDb: 12, edgeDelayMs: 2 }]) {
       for (const role of ['originate', 'answer']) {
@@ -179,13 +153,10 @@ async function main() {
     }
   }
 
-  // Every V.32bis rate, forced from our side by setMaxRate (bmpeer offers them all):
-  // 12 000, 9600 and 7200 on Figures 2-2 to 2-4 through the trellis, 4800 on
-  // Figure 2-5's four states without it. Clean, then 2-wire with the far echo 5 ms
-  // out and noise at 45 dB. Our receive must be exact. BinModem as the CALL modem
-  // frames a byte or more of its own at its E-to-data change (it does the same
-  // against itself, at every rate: tools/bridge/bmbm.js with MAX_RATE), so on
-  // that side our text must arrive whole.
+  // Every V.32bis rate forced by setMaxRate (Figures 2-2 to 2-5), clean and on
+  // 2-wire with echo 5 ms out and noise at 45 dB. Our receive exact; BinModem
+  // calling frames a byte at its E-to-data change (against itself too), so on
+  // its side our text must arrive whole.
   for (const rate of [12000, 9600, 7200, 4800]) {
     for (const line of [{}, { ...TWO, noiseDb: 45, echoDelay: 40 }]) {
       for (const role of ['originate', 'answer']) {
@@ -292,15 +263,9 @@ async function main() {
     ok(res.bmRx.toString('latin1').endsWith(AFTER), `${tag} ours after the retrain reached BinModem`);
   }
 
-  // The first rate from the line. Our error on the far end's conditioning signal
-  // (four states far apart, the line's own noise) leaves out of R2/R3 the rates it
-  // would be unsatisfactory at, so a noisy line comes up at what it can carry
-  // rather than at 14 400 and retraining a second later.
-  // 44 and 40 were the 42 and 38 these were written at, before bmLevelDb went
-  // from −11 to −13 (see the 37 dB section above): the same SNR at our receiver.
-  // 39, not 40: at 40 the caller's error sat at 0.72–0.75 against 9600's 0.75, on
-  // the edge, and which side it fell depended on the canceller training (and being
-  // undone) beside the equaliser. Both rates came up there with text exact.
+  // The first rate from the line: our error on the far end's conditioning
+  // leaves unsatisfactory rates out of R2/R3. 39 dB, not 40, where the caller's
+  // error sat on 9600's 0.75 edge.
   for (const [noiseDb, want] of [[44, 12000], [39, 7200]]) {
     for (const role of ['originate', 'answer']) {
       const res = await run('V32bis', role, true, 0, { lossDb: 10, noiseDb, bmLevelDb: -13 });

@@ -64,7 +64,7 @@
  *   font is chosen for what it measures AFTER the column halving, which is the
  *   only mode it is ever used in.
  *
- * Two things measurement settled here (the checks DEVLOG.md asks for):
+ * Two things measurement settled here:
  *   - Cell height 14 is EVEN, so the two-phase 0xB0/0xB1 checkerboards keep
  *     their phase across the cell boundary. The banding that ruled out the
  *     8x19 PRC19 font is intrinsic to ODD heights and does not arise here.

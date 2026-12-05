@@ -4,39 +4,13 @@
 //
 //   node tools/tests/txflowtest.js
 //
-// Why this exists. The modem path had no backpressure at all: `transportWrite`
-// handed the board's bytes straight to `dsp.write()`, and the DSP's transmit
-// queue was the only record of the difference between what a board sends and
-// what a carrier can carry. A board outruns Bell 103 by a factor of 100000, so
-// that queue grew until V8 refused to grow the array — `RangeError: Invalid
-// array length` at 112.8M elements, thrown synchronously inside the telnet
-// socket's data handler, which reaches uncaughtException and takes down every
-// call on the server. See DEVLOG.md.
-//
-// What is asserted, and why in this shape:
-//
-//   • `txPending` is in PAYLOAD BYTES for every protocol, which means each
-//     class divides by its own framing. Three different divisors are in play
-//     (10 for the FSK trio, 11 for V.22's two stop bits, 1 for the byte-queue
-//     protocols) and the caller must not need to know which. A test that only
-//     checked "depth goes up" would pass on all three being wrong.
-//   • V.90 reports through the role split its own `write()` makes. The analogue
-//     modem queues nothing locally — it hands bytes to its V.34 instance — so
-//     reading `txByteQ` for both roles reports an upstream that is never
-//     draining as permanently empty. That is the same mirror `setPhase3Lead`
-//     and `setPhase2Profile` exist for, and it is asserted per role rather than
-//     inferred.
-//   • The depth FALLS as audio is generated. A depth that only ever rises would
-//     satisfy every assertion above and still pause a board forever.
-//   • The pause/resume rule is edge-triggered with hysteresis, and is driven
-//     here on synthetic state rather than through a socket. `modemFlow` and
-//     `setModemWindow` are extracted from server.js BY NAME, so renaming one
-//     throws instead of testing a stale copy — the same trick clicktest and
-//     embedtest use on public/main.js.
-//
-// Deliberately NOT a round trip. Whether the two ends agree says nothing about
-// whether the queue is measured in the unit the transport compares against a
-// threshold, which is the only thing here that can be wrong.
+// Without backpressure a board outran the DSP's transmit queue until V8 refused
+// the array (RangeError inside the socket handler, every call on the server
+// gone). Asserted: txPending is PAYLOAD bytes whatever the framing (10, 11 or 1
+// bit-units a byte); V.90 reports through its own role split (the analogue
+// modem queues in its V.34 instance); the depth falls as audio is generated;
+// and modemFlow/setModemWindow, extracted from server.js by name, pause and
+// resume with hysteresis. Not a round trip: the unit is what can be wrong.
 
 const fs   = require('fs');
 const path = require('path');
@@ -51,11 +25,8 @@ function ok(c, what) { if (c) { pass++; return; } fail++; console.log(`  FAIL ${
 
 const P = (f) => path.join(__dirname, '..', '..', 'vendor', 'src', 'dsp', 'protocols', f);
 
-// ─── 1. txPending is payload bytes, per protocol ────────────────────────────
-// The expected value is the framing arithmetic written out, not a number copied
-// from a run: N bytes at 10 bits each is ceil(10N/10), which is N — the point
-// being that the DIVISOR matches the framing the class transmits, so a class
-// that forgot to divide reports 10x and fails here.
+// ─── 1. txPending is payload bytes, per protocol ───────────────────────────
+// Framing arithmetic written out: a class that forgot to divide reports 10x.
 
 console.log('1. txPending reports payload bytes');
 
@@ -98,11 +69,8 @@ for (const [file, cls] of [['V29.js', 'V29'], ['V32.js', 'V32'],
   eq(p.txPending, N, `${cls} reports ${N} bytes for ${N} written`);
 }
 
-// ─── 2. V.90 reports through its own role split ─────────────────────────────
-// §9's asymmetry is real: the digital modem queues codewords locally, the
-// analogue modem hands its bytes to a V.34 instance. `txPending` has to follow
-// `write()` into the same branch or one of the two roles reports zero forever
-// — and it is the ANALOGUE side, whose upstream is the slow half.
+// ─── 2. V.90 reports through its own role split ────────────────────────────
+// The analogue side, whose upstream is the slow half, must not read zero.
 
 console.log('2. V.90 reports for both roles');
 {

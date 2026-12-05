@@ -1,43 +1,9 @@
 'use strict';
 
 /**
- * DSP Primitives
- *
- * Low-level signal processing building blocks used by all modem protocols.
- * Everything operates on Float32Array at 8000 Hz.
- *
- * ── cleanup-phase-2 retention note (April 2026) ─────────────────────────
- *
- * The following classes are NOT used by any currently-active protocol
- * (V.21, V.22, Bell 103) after the cleanup-phase-2 removal of spandsp,
- * V.32bis, and V.34:
- *
- *   AGC            — was used by ModemDSP.js for inbound level
- *                    normalisation; disabled by default and removed in
- *                    Phase 2 because no surviving protocol benefited
- *   CostasLoop     — carrier recovery loop (was used by V.34's pure-JS
- *                    QAM demodulator)
- *   GardnerTiming  — symbol-timing recovery (was used by V.34)
- *   LMSEqualizer   — adaptive equaliser (was used by V.34 and the old
- *                    pre-spandsp V.22bis)
- *   Scrambler      — V.34-style self-synchronising scrambler (was used
- *                    by V.32bis and V.34; the V.22 PUREJS implementation
- *                    has its own internal V22Scrambler class and does
- *                    NOT use this one)
- *
- * They are intentionally retained here as building blocks / reference
- * material for any future native-V.22bis fix work. The pure-JS V.22bis
- * class preserved in V22.js is TESTING-status and not known-working;
- * fixing it (or implementing a fresh native V.22bis) will likely lean
- * on these primitives rather than reinvent them. Removing them now
- * would force that future work to either re-derive each one from a
- * spec or recover them from git history — not worth the small win in
- * surface-area trim.
- *
- * If a future cleanup phase concludes that V.22bis is being deleted
- * outright (rather than fixed), these classes lose their last
- * justification and can be removed at that time.
- * ────────────────────────────────────────────────────────────────────────
+ * Low-level DSP building blocks, Float32Array at 8000 Hz. AGC, CostasLoop,
+ * GardnerTiming, LMSEqualizer and Scrambler are not used by the current protocols
+ * (each has its own); they are kept as building blocks.
  */
 
 const TWO_PI = Math.PI * 2;
@@ -163,27 +129,9 @@ class BiquadFilter {
 // ─── AGC (Automatic Gain Control) ─────────────────────────────────────────────
 
 /**
- * Automatic Gain Control for modem RX audio.
- *
- * QAM signals have non-constant envelope — outer 16-QAM constellation
- * points are 3× the inner-points' amplitude, which is information, not
- * channel fade. A naive per-sample AGC that tracks |x| would "correct"
- * this amplitude structure and destroy the slicer's ability to decode.
- *
- * This AGC measures block RMS over ~120ms (960 samples @ 8kHz, ~72 symbols
- * at V.22bis 600 baud) — much longer than any one symbol — and updates
- * gain by ~1% per block. That tracks real channel-level drift without
- * disturbing symbol-to-symbol amplitude information.
- *
- * agcTargetLevel should match the natural RMS of your expected signal.
- * For loopback (local-generated G.711) this is about 0.28 for the default
- * AMP=0.4 QAM TX level (theoretical: AMP × √0.5 = 0.283). If the target
- * matches the input RMS, AGC converges to gain=1 and is effectively a
- * pass-through — useful behaviour in loopback while still being able to
- * correct real-channel level drift when enabled.
- *
- * Disabled by default in config.modem.native.agcEnabled; ModemDSP skips calling
- * AGC.process() entirely when it's disabled.
+ * Block AGC: RMS over ~120 ms and ~1% gain steps a block, so it follows channel
+ * level, not QAM's amplitude structure, which is information. agcTargetLevel is
+ * the expected signal's natural RMS.
  */
 class AGC {
   constructor(cfg) {
@@ -448,37 +396,15 @@ function generateTone(freq, durationMs, sampleRate, amplitude = 0.5) {
 }
 
 /**
- * Generate ITU-T V.8 ANSam (modified answer tone).
- *
- * Spec (ITU-T V.8 §3.1, §3.2):
- *
- *   ANSam = 2100 Hz carrier, amplitude-modulated by a 15 Hz sinewave.
- *   Envelope ranges between (0.8 ± 0.01) and (1.2 ± 0.01) times the
- *   average amplitude — that is, envelope(t) = avg * (1 + 0.2 * sin(2π·15·t)).
- *
- *   Phase reversals: when network echo canceller disabling is required,
- *   the 2100 Hz carrier shall be 180° phase-reversed every `reversalIntervalMs`
- *   (typically 450 ms). The AM envelope is NOT phase-reversed — it runs
- *   continuously across the carrier reversals.
- *
- *   Total duration per §8: 5 ± 1 s if not terminated by CM detection.
- *
- *   Power: per V.2, around -12 to -13 dBm at modem output. In our
- *   normalized float signal that's about 0.15 peak (envelope max) when
- *   later encoded to PCMU. A previous version used 0.45 peak which is
- *   15+ dB too hot and causes codec distortion on the AM peaks.
- *
- * A previous implementation of this function produced only a 2100 Hz
- * carrier with sign flips at reversalIntervalMs — no 15 Hz AM at all,
- * which real modems recognise as legacy V.25 ANS, not ANSam. That is
- * why V.8 negotiation was not happening.
+ * V.8 ANSam (§3): 2100 Hz with 15 Hz AM between 0.8 and 1.2 of the average
+ * amplitude, the carrier (not the envelope) reversed every reversalIntervalMs
+ * where echo cancellers must be disabled. Without the AM it is plain V.25 ANS,
+ * and V.8 callers do not answer it.
  *
  * @param {number} durationMs
  * @param {number} sampleRate
- * @param {number} reversalIntervalMs  carrier phase-reversal interval (e.g. 450)
- * @param {number} amplitude           peak amplitude of the modulated envelope
- *                                     (default 0.15; the average amplitude is
- *                                     amplitude/1.2 so envelope peaks reach `amplitude`)
+ * @param {number} reversalIntervalMs  e.g. 450
+ * @param {number} amplitude           envelope peak; the average is amplitude/1.2
  * @returns {Float32Array}
  */
 function generateANSam(durationMs, sampleRate, reversalIntervalMs, amplitude = 0.15) {

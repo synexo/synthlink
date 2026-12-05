@@ -1,23 +1,12 @@
 'use strict';
 // bell103capturetest — our Bell 103 demodulator against a REAL capture.
 //
-// Everything else that exercises Bell 103 here is a loopback: our modulator into
-// our demodulator, which is the arrangement that cannot fail on a wrong constant
-// because both ends read it. `tools/datasource/bell103-capture.wav` is not that.
-// It is an outside recording of a Bell 103 call carrying a known sentence, so it
-// can fail on a wrong mark frequency, a wrong space frequency, an inverted
-// polarity, a wrong bit order, a wrong stop-bit count or a wrong baud — none of
-// which a round trip can see.
-//
-// This is the only real-signal artefact for Bell 103 in the repo and it is worth
-// more than its size. The whole receiver here is built for a lossless channel;
-// this file is a small piece of evidence about what happens when the signal did
-// not come from us.
-//
-// The capture: 5.43 s at 8 kHz, mono. 2100 Hz answer tone to 2.51 s, then the
-// originate band's mark carrier, then 300 bps FSK from 3.52 s. The demodulator is
-// constructed in the ANSWER role because that is the end that listens to the
-// originate band (1070 space / 1270 mark).
+// Every other Bell 103 test is a loopback, blind to a constant both ends share.
+// tools/datasource/bell103-capture.wav is an outside recording of a known
+// sentence, so it fails on a wrong mark or space frequency, polarity, bit order,
+// stop bits or baud. 5.43 s at 8 kHz: 2100 Hz answer tone to 2.51 s, the
+// originate mark carrier, 300 bps FSK from 3.52 s. Demodulated in the ANSWER
+// role, which hears the originate band (1070 space / 1270 mark).
 //
 //   node tools/tests/bell103capturetest.js
 const fs = require('fs');

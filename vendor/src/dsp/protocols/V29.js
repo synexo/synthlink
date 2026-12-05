@@ -1,70 +1,23 @@
 'use strict';
 
 /**
- * V.29 — 9600 bps, per ITU-T Recommendation V.29 (11/1988), operated as a
- * HALF-DUPLEX PING-PONG data modem in the manner of the consumer 9600 modems
- * that used V.29 modulation before full-duplex V.32 existed.
+ * V.29 (11/88), 9600 bit/s, run half-duplex ping-pong as consumer modems (Hayes's
+ * Express 96) ran it before V.32: full duplex on a 2-wire line needs an echo
+ * canceller V.29 does not have. Bursts also keep idle silent, where a continuous
+ * carrier would flood the peer with descrambled idle bytes.
  *
- * ── Why ping-pong (the honest history) ──────────────────────────────────────
- * V.29 is a half-duplex 16-QAM modem. Full-duplex 9600 on an ordinary 2-wire
- * dial-up line was not possible without echo cancellation — that is precisely
- * what V.32 added later. So before V.32, a consumer who wanted 9600 over V.29
- * modulation on a normal phone line used a HALF-DUPLEX PING-PONG scheme: the
- * modem buffers data locally, blasts a burst of V.29 in one direction, then
- * turns the line around for the reverse burst. The Hayes V-series "Express 96"
- * is the canonical example (standard V.29 16-QAM at 9600, run half-duplex with
- * local buffering and line-reversal turnaround). This class emulates that.
+ * V.29's 16 points (two rings: 3/5 on axis, √2/3√2 diagonal, spandsp's order),
+ * differential phase from Q2Q3Q4 and absolute amplitude from Q1 (§4), 2400 baud
+ * on 1700 Hz, scrambler 1 + x⁻¹⁸ + x⁻²³ reset at each burst. Each burst opens
+ * with an alternating segment (AGC, timing) then a constant one whose boundary is
+ * frame sync. Bytes are start-stop framed as AT\N0 (no V.42), so idle mark makes
+ * none.
  *
- * Our transport is two independent WebSocket directions (a 4-wire equivalent),
- * so strictly we COULD run full-duplex — but that is not how a consumer used
- * V.29 on a real line, and (just as importantly) a continuous full-duplex V.29
- * carrier has no way to distinguish an idle carrier from data and floods the
- * peer with descrambled idle bytes. Emulating the Express 96 burst discipline
- * is both the honest representation and the clean fix: the carrier is present
- * only during a burst, the receiver re-acquires per burst (which is exactly
- * what this DSP's preamble acquisition front-end is built for), and idle is
- * true silence — no phantom bytes.
- *
- * ── What is genuine V.29 here ───────────────────────────────────────────────
- *   - The real V.29 16-point constellation (spandsp point ordering): two
- *     amplitude rings, 3/5 on the on-axis phases, sqrt(2)/3*sqrt(2) diagonal.
- *   - Real V.29 encoding: differential PHASE (Q2 Q3 Q4 -> phase change, §4
- *     table) + absolute AMPLITUDE (Q1). 2400 baud, 4 bits/symbol = 9600 bps.
- *   - The real V.29 self-synchronising scrambler, 1 + x^-18 + x^-23, reset at
- *     the head of each burst (a genuine V.29 turn-on scrambles from a known
- *     state; the descrambler is self-synchronising within 23 bits regardless).
- *   - 1700 Hz carrier; 2400 baud => 3.333 samples/symbol at 8 kHz, via
- *     continuous root-raised-cosine synthesis + fractional matched filtering
- *     (rolloff 0.25).
- *   - The preamble is the V.29-style two-segment turn-on: an alternating
- *     segment (SEG_A) for AGC + symbol-timing recovery, then a constant
- *     segment (SEG_B) whose alternating->constant boundary is the frame-sync
- *     marker and phase/gain seed.
- *
- * ── The async framing layer (genuine "direct-mode" modem behaviour) ─────────
- * Data bytes are carried with start/stop (UART) framing: each byte is 1 start
- * bit (space=0), 8 data bits LSB-first, 1 stop bit (mark=1). Between bytes and
- * during turn-on warm-up/trailer the line is mark (1). This is exactly how a
- * modem in direct async mode (AT\N0) carries data, and it makes idle within a
- * burst emit nothing — only a start bit begins a byte. (No V.42; raw async.)
- *
- * ── Line discipline / turnaround ────────────────────────────────────────────
- *   - Each end starts with one short training burst (preamble + mark) so the
- *     peer acquires and we fire 'ready' (== "connected"). Both sides do this
- *     regardless of what they hear, so mutual training can't deadlock.
- *   - A data burst is sent only when the line is free (we are not currently
- *     receiving a peer burst) — the ping-pong courtesy. Bursts are capped at
- *     MAX_BURST_BYTES so a long download is a train of bursts with gaps,
- *     leaving room for the reverse direction (a keystroke, an abort) to take a
- *     turn. This reproduces Express 96's "high latency under heavy two-way
- *     traffic" trade-off.
- *   - While idle we emit a periodic short keepalive burst so the peer's RX and
- *     the DSP's silence-hangup timer never see a dead line during quiet reading.
- *
- * Interface (unchanged, matches the other protocol classes so HandshakeEngine
- * can drive it): constructor(role); generateAudio(n)->Float32Array;
- * receiveAudio(f32); write(buf); emits 'data' (Buffer) and 'ready'
- * ({bps, remoteDetected}); getters bps and carrierDetected.
+ * Each end sends one training burst and fires 'ready', whatever it hears, so the
+ * two cannot deadlock. Data bursts wait for a free line and are capped at
+ * MAX_BURST_BYTES so the reverse direction gets turns (Express 96's latency under
+ * two-way traffic); idle sends keepalive bursts. Interface as the other protocol
+ * classes.
  */
 
 const { TONE_AMP, LINE_RMS, rmsAt } = require('../LineLevel');
@@ -135,15 +88,10 @@ const ACQ_MIN = Math.ceil((PRE + 10) * SPS);
 // than this, so a real first byte is never missed.
 const UART_ARM_MARKS = 8;
 
-// ── Audible connect handshake (Hayes "Express 96" flavour) ──────────────────
-// Pure V.29 has no negotiation — on a leased line it just starts training on
-// carrier detect, which is nearly silent. Consumer V.29 modems (Express 96)
-// were reached over the PSTN, so the caller heard the answerer's V.25 answer
-// tone (2100 Hz) followed by the harsh V.29 training burst before CONNECT 9600.
-// We reproduce that SOUND without disturbing the receiver: none of these
-// pre-roll bursts frame-sync the peer (see _buildConnectScript / _buildLongTrain),
-// so the RX squelch discards each on the guard silence that follows it and the
-// receiver still locks on the final 'lock' preamble exactly as it did before.
+// ── Audible connect (Express 96's) ─────────────────────────────────────────
+// V.29 has no negotiation; over the PSTN the caller heard ANS then training before
+// CONNECT 9600. None of these pre-roll bursts frame-syncs the peer: its squelch
+// drops each on the guard silence after, and it locks on the final preamble.
 const ANS_TONE_FREQ    = 2100;                  // V.25 answer tone (answerer only)
 const ANS_TONE_AMP     = TONE_AMP;                // −10 dBm0 (LineLevel.js)
 // −10 dBm0 for the data (LineLevel.js). 0.06 measured −9.0 averaged over data.

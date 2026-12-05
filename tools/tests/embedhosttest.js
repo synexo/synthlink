@@ -11,10 +11,8 @@
 // markup. So the snippet under test here is not written out again; it is READ
 // OUT OF THE WIZARD and pasted into the host page exactly as an embedder would.
 //
-// It does NOT start server.js, so it does not trip the WS-listener sandbox hang
-// (CLAUDE.md): the pages are served from memory by Playwright's request router,
-// and WebSocket is replaced with a recorder so "did it dial?" is observable with
-// nothing listening.
+// No server.js (a persistent WS listener hangs the sandbox): pages are served from
+// memory and WebSocket is a recorder, so "did it dial?" needs nothing listening.
 //
 // Playwright is deliberately not a repo dependency — install it just for a run:
 //

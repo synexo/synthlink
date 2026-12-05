@@ -3,32 +3,10 @@
 //
 //   node tools/tests/rxjittertest.js
 //
-// Same reasoning as throttletest.js: a real-clock test of a component whose
-// entire job is timing is a flake generator and takes as long as the audio it
-// paces. The `clock` option is the seam and exists for this.
-//
-// What is actually worth asserting here is not "does it delay things" — that is
-// the easy half and a wrong implementation passes it. It is the two properties
-// the transport makes non-negotiable, both of which follow from the link being
-// TCP:
-//
-//   CONSERVATION — every sample pushed comes out, in order, exactly once. A
-//   buffer that dropped a late frame would leave a hole in a carrier the
-//   receiver is tracking, and the round trip would still complete, and nothing
-//   anywhere would say so.
-//
-//   NO INVENTION — nothing comes out that did not go in. An RTP buffer conceals
-//   a lost packet with silence; here a late frame is not lost, so manufactured
-//   samples would corrupt a stream that is currently perfect. §6 below is the
-//   one that fails a buffer written from VoIP habit, and it is deliberately an
-//   IDENTITY check rather than a count: silence inserted in the right quantity
-//   passes a count.
-//
-// The wiring — that a call actually builds one of these and tears it down with
-// the modem — is not asserted here and cannot be: a buffer proved in isolation
-// says nothing about which sockets it was attached to. That lives with the
-// paths that own it, exactly as throttletest leaves the Pacer's wiring to
-// directtest §4c.
+// The link is TCP, so the properties are CONSERVATION (every sample out once,
+// in order) and NO INVENTION (nothing out that did not go in; §6 checks
+// identity, since silence in the right quantity passes a count). The wiring
+// into a call is not asserted here.
 
 const path = require('path');
 const { RxJitter, SR, BLOCK, TICK_MS, CATCHUP_FRAMES, MAX_EXCESS_FRAMES } =

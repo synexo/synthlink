@@ -4,24 +4,11 @@
 //     npm install --no-save playwright-core
 //     node tools/tests/atlastest.js
 //     PW_CHROMIUM=/path/to/chrome node tools/tests/atlastest.js
-//
-// WHAT IT IS ABOUT. A canvas backing store is a discardable resource. A mobile
-// browser may empty one while the page is in the background, and it does not
-// only do that to the canvas on screen: the glyph sheet and the tinted sheets
-// are canvases too, and they come back present, correctly sized, and entirely
-// transparent. Dropping the per-cell cache cannot repair that — every cell is
-// redrawn, every blit reads an empty atlas, and the terminal stays black while
-// the cursor, which is a fillRect and needs no atlas, still moves around it.
-//
-// The discard is simulated by clearing the sheets, which is what the browser
-// leaves behind. That is the only way to reach the state: there is no API to
-// make a browser drop a backing store on demand, and the devices that do it do
-// it under memory pressure a harness cannot create.
-//
-// It drives the Renderer directly rather than main.js — no sockets, no server,
-// so no WS-listener hang (CLAUDE.md). Both draw paths are covered, because they
-// hold their sheets in different places: the legacy tinted-pair cache and the
-// hybrid prescaled atlas plus its per-foreground tints.
+// A mobile browser may empty the glyph and tint canvases while the page is
+// hidden (sized, transparent), leaving the terminal black while the cursor
+// moves. The discard is simulated by clearing the sheets, since nothing can make
+// a browser drop a backing store. Drives the Renderer directly, both paths: the
+// legacy tinted-pair cache and the hybrid atlas with its per-fg tints.
 
 const BROWSER_PKG = (() => {
   for (const p of ['playwright', 'playwright-core']) {

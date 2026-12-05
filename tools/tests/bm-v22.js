@@ -8,14 +8,8 @@
 // DEVELOPMENT ONLY, and SKIPs cleanly — not counted as a pass — when the Rust
 // peer is not built (cargo build --release --manifest-path tools/bridge/Cargo.toml).
 //
-// SynthLink here is a whole ModemDSP — V.8, then the protocol — and BinModem is
-// its V.8 offering only the V.22/V.22bis bit, then V.22bis's §6.3.1.1 handshake.
-// The ANSWER role is synthmodem's, and hardware has seen it; the CALLING role is
-// this repo's, and until this harness only SynthLink had: its §6.3.1.1.1 procedure
-// did not exist (a "caller-lead" stand-in sent S1 on any carrier, inside the far
-// end's answer tone), so a real answerer settled at 1200 and the caller's
-// receiver, trained on that answer tone, decoded nothing.
-//
+// A whole ModemDSP against BinModem's V.8 (V.22/V.22bis bit only) and §6.3.1.1
+// handshake; the calling role's §6.3.1.1.1 procedure is checked only here.
 // Each section asserts a FLOOR: raise it, never lower it.
 
 const path = require('path');
@@ -62,12 +56,9 @@ async function main() {
        `we received BinModem's text exactly, first character included — ${JSON.stringify(res.slRx.toString('latin1').slice(0, 40))}`);
   }
 
-  // V.22 (1200 only, the separate V22 class). BinModem's text waits a second after
-  // it connects: at 1200 BinModem connects as soon as it has heard 270 ms of
-  // scrambled ones, skipping the 765 ms §6.3.1.2.1 d) and §6.3.1.2.2 c) put between
-  // that and data, so its first byte can reach a receiver that is, by the clause,
-  // not yet ready. That is BinModem's deviation, and the wait is what a conformant
-  // far end's timing would give.
+  // V.22 at 1200. BinModem connects after 270 ms of scrambled ones, skipping the
+  // 765 ms of §6.3.1.2.1 d) / §6.3.1.2.2 c), so its text waits a second, as a
+  // conformant far end's timing would give.
   for (const [label, role] of [['SynthLink calls, BinModem answers', 'originate'],
                                ['BinModem calls, SynthLink answers', 'answer']]) {
     console.log(`\n[V.22] ${label}`);
@@ -88,12 +79,9 @@ async function main() {
        `we received BinModem's text exactly — ${JSON.stringify(res.slRx.toString('latin1').slice(0, 40))}`);
   }
 
-  // 30 dB of loss on a 2-wire line, our end hearing its own transmit back 12 dB
-  // down (17 dB over the far end). BinModem's own echo is off: two BinModems
-  // under it do not cross 25 dB (bmbm `echo`), so that line is past the
-  // reference. Under it our caller read a JM that had lost its LAPM octet as
-  // identical to one that had it, since §7.4's comparison stopped at modn2;
-  // BinModem, told LAPM, skipped detection, and we fell to no error control.
+  // 30 dB loss on a 2-wire line, our own echo 12 dB down (17 over the far end;
+  // past bmbm's 25 dB reference with BinModem's echo off). Catches §7.4's JM
+  // comparison stopping at modn2 and losing LAPM.
   for (const proto of ['V22bis', 'V22']) for (const role of ['originate', 'answer']) {
     const bps = proto === 'V22bis' ? 2400 : 1200;
     console.log(`\n[${proto}, 30 dB under our own echo] ${role === 'originate' ? 'SynthLink calls' : 'BinModem calls'}`);

@@ -5,12 +5,9 @@
 // prints, Table 5/V.32 and Table 4/V.32bis, the four rate-signal tables at their
 // literal cells, and §5.3.1's detection rule in both directions.
 //
-// Same job as v34-phase3-check: hold the transcription where a mis-transcription
-// fails as a test rather than as a link that works only against itself. The
-// tables here were read from the ITU PDFs' text layer; the two constellation
-// figures were read from the page images and cross-checked against the tables,
-// which is the method PROTOIMPROVE.md sets out and the reason the figure half is
-// asserted against the table half below rather than trusted on its own.
+// Same job as v34-phase3-check: a mis-transcription fails here rather than as a
+// link that works only against itself. Tables come from the PDFs' text layer;
+// the figures, read from page images, are asserted against the tables.
 //
 //   node tools/tests/v32-startup-check.js
 
@@ -105,13 +102,9 @@ ok(SBAR.every((p, k) => p === V32S.ROT[k % 2 ? V32S.D : V32S.C]), 'S̄ alternate
 for (let k = 0; k < 2; k++) {
   ok(SBAR[k].i === -S[k].i && SBAR[k].q === -S[k].q, `S̄[${k}] is S[${k}] reversed`);
 }
-// S's two states are a quarter turn apart and the ORDERED pair (A, B) turns
-// counter-clockwise, which is what lets a receiver resolve which of the two its
-// even-indexed samples landed on. Get that wrong and the four references come out
-// reflected rather than rotated — see the last section.
-//
-// Note it is the ordered pair, not the step direction: S alternates A B A B, so
-// the steps themselves alternate +90° and −90° and carry no such information.
+// S's ORDERED pair (A, B) turns counter-clockwise, which lets a receiver resolve
+// its sample parity; wrong, the references come out reflected (last section).
+// The steps themselves alternate ±90° and carry no such information.
 const cross = (p, n) => p.i * n.q - p.q * n.i;
 ok(cross(S[0], S[1]) > 0, '(A, B) is a counter-clockwise quarter turn');
 ok(cross(S[1], S[0]) < 0, '(B, A) is the other way, which is what names the parity');

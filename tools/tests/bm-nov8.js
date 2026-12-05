@@ -6,22 +6,13 @@
 //   ONLY=V22bis,V32 node tools/tests/bm-nov8.js
 //
 // DEVELOPMENT ONLY, and SKIPs cleanly — not counted as a pass — when the Rust
-// peer is not built (cargo build --release --manifest-path tools/bridge/Cargo.toml).
-//
-// Our side is a whole ModemDSP with enableV8 false (and V.42 on or off), the call
-// config/site.json's webSkipV8Protocols / webSkipV42Protocols make in a browser.
-// BinModem keeps its own V.8, as a modern automode modem does, so this is the
-// meeting V.8 itself provides for: calling, it hears our plain ANS and goes on
-// without negotiating (8.1.1/V.8); answering, its ANSam runs out with no CM and
-// it does the same (8.2.2/V.8). Status NoNegotiation in both. V.32 and V.32bis
-// are also run against bmpeer with no V.8 at all (its V.32 pump on its own), a
-// far end that never had it. V.23 has no BinModem counterpart; Bell 103 never
-// runs V.8 (bm-fsk).
-//
-// Asserted: BinModem went the no-V.8 way (never "V.8 agreed"), both ends connect
-// at the protocol's top rate, V.42 is LAPM where both ends run it and NONE where
-// ours does not (BinModem then finds no V.42 by its detection phase, as it
-// would on a modem with error control off), text exact both ways.
+// Our side is a whole ModemDSP with enableV8 false (V.42 on or off), as the
+// site's webSkipV8Protocols / webSkipV42Protocols make it. BinModem keeps its
+// V.8: calling, it hears our plain ANS and goes on (8.1.1/V.8); answering, its
+// ANSam runs out with no CM (8.2.2/V.8). V.32/V.32bis also run against bmpeer
+// with no V.8 at all. Asserted: BinModem took the no-V.8 way, both ends at the
+// top rate, V.42 LAPM where both run it and NONE where ours does not, text
+// exact both ways.
 
 const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');

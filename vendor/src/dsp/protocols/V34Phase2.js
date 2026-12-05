@@ -1,80 +1,21 @@
 'use strict';
 
 /**
- * V34Phase2 — the Phase 2 signals of ITU-T V.34 (02/98) §10.1.2: tones A and B
- * with their 180° phase reversals, the INFO sequences and their 600 bit/s binary
- * DPSK modulation, and the L1 / L2 line probing signals of Table 17.
+ * V.34 (02/98) §10.1.2's Phase 2 signals: tones A and B with their reversals, the
+ * INFO sequences and their 600 bit/s DPSK, and the L1/L2 probe (Table 17). The
+ * procedure (§11.2) stays in the protocol class; V.90 §9.2 runs these in its own
+ * order.
  *
- * Same division as V34Phase3.js: the SIGNALS live here, built to the clauses and
- * asserted at load; §11.2's procedure — who transmits what, and which signal each
- * end waits for before it does — stays in the protocol class. V.90 §9.2 runs the
- * same signals in a different order for a different pair of modems, which is
- * backlog item 3 and is why nothing here knows about roles beyond naming which
- * modem sends which carrier.
- *
- * ── §10.1.2 — power ─────────────────────────────────────────────────────────
- * "During Phase 2, all signals except L1 shall be transmitted at the nominal
- * transmit power level." L1 is 6 dB above it (§10.1.2.4); tone A is 1 dB below it
- * with its guard tone AT nominal (§10.1.2.1); an answer modem's INFO is 1 dB below
- * with a guard 7 dB below (§10.1.2.3.1). Those are the four exceptions and they are
- * the whole of the level structure, so they are held as amplitude factors here
- * rather than restated at each call site.
- *
- * ── §10.1.2.1 / §10.1.2.2 — tones A and B ───────────────────────────────────
- * "Tone A is a 2400 Hz tone transmitted by the answer modem. Transitions between A
- * and Ā, and similarly between Ā and A, are 180 degree phase reversals in the
- * 2400 Hz tone. During the transmission of A and Ā, the answer modem sends a
- * 1800 Hz guard tone without any phase reversals."
- *
- * "Tone B is a 1200 Hz tone transmitted by the call modem", with the same 180°
- * reversals and no guard tone.
- *
- * The reversals are not decoration: §11.2.1.1.4 and §11.2.1.2.4 measure the round
- * trip delay from them, and that is a measurement this transport can actually
- * make — unlike the line-probing analysis, which is why RTD is computed for real
- * below and the probing results are not.
- *
- * ── §10.1.2.3.1 — INFO modulation ───────────────────────────────────────────
- * "All INFO sequences are transmitted using binary DPSK modulation at 600 bit/s.
- * The transmit point is rotated 180 degrees from the previous point if the transmit
- * bit is a 1, and the transmit point is rotated 0 degrees from the previous point
- * if the transmit bit is a 0. Each INFO sequence is preceded by a point at an
- * arbitrary carrier phase. When multiple INFO sequences are transmitted as a group,
- * only the first sequence is preceded by a point at an arbitrary carrier phase."
- *
- * "INFO sequences are transmitted by the answer modem with a carrier frequency of
- * 2400 Hz, at 1 dB below the nominal transmit power, plus a 1800 Hz guard tone 7 dB
- * below the nominal transmit power. INFO sequences are transmitted by the call
- * modem with a carrier frequency of 1200 Hz at the nominal transmit power."
- *
- * Differential, so the arbitrary leading point costs a receiver nothing — which is
- * the same property that lets V34Phase3's JDecoder read J without having seen the
- * TRN symbol its encoder started from.
- *
- * ── §10.1.2.4 — line probing ────────────────────────────────────────────────
- * "L1 is a periodic signal with a repetition rate of 150 Hz which consists of a set
- * of tones (cosines) spaced 150 Hz apart at frequencies from 150 Hz to 3750 Hz.
- * Tones at 900 Hz, 1200 Hz, 1800 Hz, and 2400 Hz are omitted. The initial phase of
- * each cosine is given in Table 17. L1 is transmitted for 160 ms (24 repetitions)
- * at 6 dB above the nominal power level. L2 is the same as L1 but is transmitted
- * for no longer than 550 ms plus a round trip delay at the nominal power level."
- *
- * The four omitted tones are the carrier frequencies the data mode uses, which is
- * why they are omitted and why the omission is asserted rather than hard-coded as a
- * list of twenty-one numbers with no reason attached.
- *
- * ── What this does not do ───────────────────────────────────────────────────
- * L1 and L2 are transmitted faithfully and nothing is measured from them. This
- * transport has no amplitude distortion, no group delay and no noise, so a probing
- * analysis would be measuring a flat channel and reporting what the modem can
- * already run — so INFO1's probing-result fields are filled from the modem's own
- * capability rather than from a measurement, and say so. That is the same division
- * V90Phase3 makes for DIL, and it leaves a later interop receiver ADDING a
- * measurement behind a transmitter that is already the Recommendation's.
- *
- * The round trip delay is the exception: §11.2.1.1.4's and §11.2.1.2.4's estimates
- * come from the tone reversals and are genuinely measurable here, so they are
- * genuinely measured.
+ * Levels (§10.1.2): all at nominal except L1 (+6 dB, §10.1.2.4), tone A (−1 dB,
+ * guard at nominal, §10.1.2.1) and an answer modem's INFO (−1 dB, guard −7 dB,
+ * §10.1.2.3.1), held as amplitude factors below. Tone A is 2400 Hz from the answer
+ * modem with an 1800 Hz guard, B 1200 Hz from the call modem; their 180°
+ * reversals time the round trip delay (§11.2.1.x.4). INFO: a 1 rotates 180°, a 0
+ * does not, after one point at arbitrary phase per group; differential, so that
+ * point costs a receiver nothing. L1/L2: cosines every 150 Hz from 150 to 3750
+ * Hz, Table 17's phases, without 900, 1200, 1800 and 2400 (the data carriers);
+ * L1 for 160 ms, L2 at nominal for up to 550 ms plus the round trip. Nothing
+ * analyses them: INFO1's probing fields come from the modem's capability.
  */
 
 const { putUInt, getUInt, crc16, crcCoverage, crcOf } = require('./BitFrame');
@@ -114,15 +55,9 @@ function infoCarrierOf(role) {
 const INFO_BIT_RATE = 600;
 
 /**
- * The absolute phase of each transmitted point, in half-turns, for one INFO
- * sequence. Entry 0 is §10.1.2.3.1's "point at an arbitrary carrier phase" that
- * precedes the sequence; `start` carries it in so that a group of sequences can
- * continue one chain, which is the clause's "only the first sequence is preceded by
- * a point at an arbitrary carrier phase".
- *
- * Returned in half-turns rather than radians so the transcription reads as the
- * clause does — 1 is its "rotated 180 degrees", 0 its "rotated 0 degrees" — and so
- * that a test can compare exactly.
+ * Each point's absolute phase in half-turns (1 = rotated 180°, so tests compare
+ * exactly). Entry 0 is the arbitrary leading point; `start` continues a group's
+ * chain from the sequence before.
  */
 function dpskPhases(bits, start = 0) {
   const out = new Array(bits.length + 1);
@@ -290,25 +225,12 @@ const L1_MS = 160, L1_REPETITIONS = 24;
 const L2_MAX_MS = 550;               // "no longer than 550 ms plus a round trip delay"
 
 /**
- * The probing signal, evaluated at ABSOLUTE sample indices.
- *
- * Not a period buffer that the caller tiles: the repetition rate is 150 Hz and a
- * sample rate need not be a multiple of it — 8000/150 is 53.33 — so tiling a
- * rounded period walks the phase of every tone. Evaluating cos(2πft + φ) at
- * n/sr is exact at any rate and costs 21 cosines a sample, which for L1's 160 ms
- * is nothing.
- *
- * L1 and L2 are the same waveform at different levels and for different durations,
- * which is exactly what §10.1.2.4 says, so there is one builder and the caller
- * passes LEVEL.L1 or LEVEL.L2.
+ * The probe at absolute sample indices: 8000/150 is 53.33, so tiling a rounded
+ * period would walk every tone's phase. One builder for L1 and L2 (LEVEL.L1 or
+ * LEVEL.L2), as §10.1.2.4 makes them one waveform.
  */
-// The peak of the sum over one continuous 150 Hz period, so that `level` is the
-// amplitude the caller means rather than the sum of 21 unit cosines. Scanned finely
-// in continuous time, which makes it independent of any sample rate — and that scan
-// is 420 000 cosines, which is a fifth of a V.21 call's whole CPU budget spent at
-// module load by every protocol, none of which has a probe. Computed on first use
-// instead, from the same scan: the value is identical, it is simply not paid for by
-// a call that never reaches Phase 2, nor by the page while it is still loading.
+// The sum's peak over one period, so `level` is an amplitude. Its fine scan is
+// 420 000 cosines, so it runs on first use, not at module load.
 let _probePeak = 0;
 function probePeak() {
   if (_probePeak) return _probePeak;
@@ -333,18 +255,9 @@ function probePeak() {
 }
 
 /**
- * The probe's exact period as a sample table, cached per rate.
- *
- * Every tone is a multiple of 150 Hz, so the SAMPLED sequence repeats after
- * sr / gcd(sr, 150) samples — 160 at 8 kHz, where one 150 Hz period is 53.33
- * samples and three of them are 160 exactly. The table is therefore not an
- * approximation of the waveform: it is the whole of it, and indexing it modulo its
- * length gives bit-identical samples to evaluating the 21 cosines directly.
- *
- * That matters for more than tidiness. Summing 21 cosines per sample, at 8000
- * samples a second, is heavy enough that a real-time audio pump falls behind and
- * the start-up appears to hang — which is exactly what it did before this table
- * existed, while every synchronous test passed.
+ * The probe's exact sampled period, sr / gcd(sr, 150) samples (160 at 8 kHz),
+ * cached per rate: bit-identical to the 21 cosines, which per sample were heavy
+ * enough to stall a real-time audio pump.
  */
 const _probeTables = new Map();
 function probeTable(sr) {

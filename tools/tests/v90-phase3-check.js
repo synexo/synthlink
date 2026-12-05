@@ -2,19 +2,10 @@
 /**
  * v90-phase3-check — Jd and the DIL descriptor against Tables 13 and 12/V.90.
  *
- * The counterpart of v90-phase4-check, and for the same reason it gives: a
- * self-consistent encoder/decoder pair will happily agree on a WRONG layout, so
- * the literal positions are asserted before anything is round-tripped. Assert
- * the frame sync, assert every start bit the table names is a 0 at exactly the
- * position given, assert the documented fields decode what was encoded, and
- * only then round-trip.
- *
- * Table 12 earns extra scrutiny because its layout is VARIABLE: SP and TP are
- * 1..128 bits carried in 16-bit instalments, so every position after them moves
- * with α = ⌈L_SP/16⌉×17 and β = α + ⌈L_TP/16⌉×17. A fixed-position check would
- * pass for one pattern length and silently mis-place every field for another,
- * so the α/β arithmetic is checked against the clause and the field positions
- * are checked at more than one pattern length.
+ * Literal positions before any round trip, as v90-phase4-check does. Table 12's
+ * layout is VARIABLE (SP and TP in 16-bit instalments shift everything by
+ * α = ⌈L_SP/16⌉×17 and β = α + ⌈L_TP/16⌉×17), so α/β are checked against the
+ * clause and fields at more than one pattern length.
  *
  * Run: node tools/tests/v90-phase3-check.js
  */

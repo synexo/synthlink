@@ -4,29 +4,10 @@
 //
 // public/gdrive.js — optional preference sync through the user's OWN Google Drive.
 //
-// THIS SERVER STORES NOTHING. There is no account record, no user table, no
-// session cookie and no database; the only server-side trace of this feature is
-// `googleClientId` in config/site.json, which is a public value substituted into
-// a served page. The browser talks to Google directly and writes one JSON file
-// into `appDataFolder` — a hidden per-application folder inside the visitor's
-// own Drive, which they cannot see in the Drive UI and no other application can
-// read. Revoking the app in their Google account deletes it, and the operator is
-// not in that loop and cannot be.
-//
-// The scope is `drive.appdata` and NOTHING else. No `email`, no `profile`, no
-// `openid`: the page never learns who the visitor is, because it has no reason
-// to and every scope asked for is one more thing to account for. That scope is
-// also classified NON-SENSITIVE by Google, which is what keeps the operator out
-// of app verification entirely. → GOOGLE-SYNC-SETUP.txt.
-//
-// THE GOOGLE SCRIPT IS LOADED ON DEMAND, not at page load. A visitor who never
-// presses the control is never contacted by Google on this site's behalf. There
-// is no One Tap and no auto-select — nothing happens without a deliberate press
-// — which is also what keeps the one thing stored locally (a flag saying the
-// user chose this) a strictly-necessary preference rather than tracking.
-//
-// Served as a classic script like rxjitter.js and xfer.js, and required off the
-// same file by tools/tests/gdrivetest.js.
+// The server stores nothing: the browser writes one JSON file to the visitor's
+// hidden `appDataFolder`, scope `drive.appdata` only (no identity, and
+// non-sensitive, so no app verification). The Google script loads only when
+// the control is pressed. A classic script, also required by gdrivetest.js.
 
 (function (root) {
 
@@ -44,20 +25,9 @@ function defaultStorage() {
 }
 
 /**
- * A thin promise over the Google Identity Services token client.
- *
- * The TOKEN model, not the code model. The code model is the one Google
- * recommends in general and it requires a backend to exchange the code with a
- * client secret — which would mean this server holding credentials and running
- * an OAuth endpoint, i.e. exactly the thing this design exists to avoid. The
- * token model is the supported flow for a page with no backend: no secret, no
- * redirect URI, an access token that lives about an hour.
- *
- * The token is kept in THIS TAB's sessionStorage until it expires, so a reload
- * inside the hour needs no trip to Google — GIS fetches tokens through a popup,
- * and one opened on page load, outside a click, is blocked by the browser. It
- * never leaves the browser, is gone when the tab closes, and its only power is
- * this app's hidden Drive folder.
+ * A promise over the GIS TOKEN client: the code model needs a backend holding
+ * a secret. The token stays in this tab's sessionStorage until it expires, so a
+ * reload needs no popup (one outside a click is blocked).
  */
 class GDrive {
   constructor(opts) {
@@ -67,9 +37,7 @@ class GDrive {
     this.tokenExp = 0;
     this._client = null;
     this._store = opts.storage !== undefined ? opts.storage : defaultStorage();
-    // Seams for the harness. Nothing below reaches for a global directly, so
-    // the whole of this file is drivable in Node with no browser and no
-    // network — which is the only way to test the merge rules at all.
+    // Seams, so the merge rules are testable in Node with no network.
     this._loadScript = opts.loadScript || defaultLoadScript;
     this._fetch = opts.fetch || ((...a) => root.fetch(...a));
     this._now = opts.now || (() => Date.now());
@@ -103,15 +71,7 @@ class GDrive {
     return gis;
   }
 
-  /**
-   * Ask for an access token.
-   *
-   * `interactive` false is the silent path taken on page load for somebody who
-   * has already opted in: Google returns a token with no UI when the grant is
-   * still current, and an error when it is not — at which point the control
-   * goes back to saying "sign in" rather than putting a dialog in front of
-   * somebody who did not ask for one.
-   */
+  /** Ask for a token; non-interactive on load fails quietly back to "sign in". */
   authorize(interactive) {
     return this._tokenClient().then((gis) => new Promise((resolve, reject) => {
       const client = gis.initTokenClient({
@@ -178,9 +138,7 @@ class GDrive {
           this._etag ? { 'If-Match': this._etag } : {})),
         body,
       });
-      // 412: another device wrote since we read. Not an error to report — the
-      // caller re-reads, re-merges and writes again, which is the whole of the
-      // conflict handling and is why the merge has to be a pure function.
+      // 412: another device wrote since we read; the caller re-reads and re-merges.
       if (r.status === 412) return { conflict: true };
       if (!r.ok) throw new Error(`Drive write failed (${r.status})`);
       this._etag = r.headers && r.headers.get ? r.headers.get('etag') : null;
@@ -217,29 +175,12 @@ function defaultLoadScript(src) {
   });
 }
 
-// ─── The merge ──────────────────────────────────────────────────────────────
-//
-// A pure function of three arguments, which is what lets it be tested properly
-// and re-run after a conflict without touching anything.
-//
-// `base` is the set of favourite keys as of the last successful sync, and it is
-// what turns an ambiguous two-way comparison into an unambiguous three-way one:
-//
-//   in local, not in base   → added here since the last sync    → keep
-//   in base, not in local   → deleted here since the last sync  → remove
-//   in remote, not in base  → another device added it           → keep
-//
-// Without a base, "absent from local" cannot be told apart from "never seen
-// here", and the only safe reading is the additive one — which is exactly what
-// happens when `base` is missing, so the SAFE behaviour is the failure mode
-// rather than the design. A cleared localStorage, a private window or a first
-// run all land there and nothing is ever lost; the cost is that a favourite
-// deleted on one device can come back, which is the behaviour a user can undo
-// and the opposite one is not.
-//
-// Scalar preferences are last-writer-wins on a timestamp, because two devices
-// disagreeing about the speaker toggle has one obvious answer and it is not
-// worth a vector clock.
+// ─── The merge ─────────────────────────────────────────────────────────────
+// Pure, so it can be re-run after a conflict. Favourites merge three-way
+// against `base`, the keys at the last sync: local-only and remote-only keys
+// are added since then and kept, base-but-not-local was deleted here. With no
+// base it is additive, so nothing is lost (a deletion may come back). Scalars
+// are last-writer-wins by timestamp.
 function mergePrefs(local, remote, baseKeys) {
   local = local || {}; remote = remote || {};
   const out = {};
@@ -259,9 +200,7 @@ function mergePrefs(local, remote, baseKeys) {
   for (const f of rf) merged.set(key(f), f);
   for (const f of lf) {
     const k = key(f);
-    // An entry present locally is kept whatever else is true: a favourite is
-    // never lost by syncing. Earliest `added` wins so "newly added" keeps
-    // meaning what it means.
+    // Never lose a local favourite; the earliest `added` wins.
     const have = merged.get(k);
     if (!have) merged.set(k, f);
     else if (f.added && (!have.added || f.added < have.added)) merged.set(k, Object.assign({}, have, { added: f.added }));

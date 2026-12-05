@@ -1,23 +1,11 @@
 'use strict';
 // phasetest — the handshake `phase` event, and the labels the status line shows.
 //
-// Two halves that fail for different reasons.
-//
-// The DSP half drives a real connect for each protocol and asserts the SEQUENCE
-// of reported signals. It is a behaviour test: `describe()` reads state the
-// transmitter already keeps, so a step list or a stage machine that is rewired
-// shows up here as a changed sequence rather than as a silent gap in the UI.
-//
-// The label half extracts HANDSHAKE_LABELS from public/main.js by name — main.js
-// runs against a live DOM and cannot be required, the same trick bustest and
-// attest use — and holds it against what the DSP actually emits. The two drift
-// apart in both directions and each is a real defect: a signal the DSP reports
-// with no label is a status line that goes quiet mid-handshake, and a label for
-// a signal nothing emits is a dead entry that will be believed later.
-//
-// Note the labels are deliberately a SUBSET. Several Phase 2 steps are 10-40 ms
-// and the waits are not signals, so they are not shown; the test asserts that
-// the subset is the intended one rather than that it is complete.
+// The DSP half drives a real connect per protocol and asserts the sequence of
+// reported signals. The label half extracts HANDSHAKE_LABELS from public/main.js
+// by name and holds it against what the DSP emits, both ways: an unlabelled
+// signal silences the status line, a label nothing emits is dead. The labels are
+// a deliberate subset (no 10-40 ms steps, no waits).
 //
 //   node tools/tests/phasetest.js
 const fs = require('fs');
@@ -117,11 +105,8 @@ function trace(proto, ms = 25000) {
       ok(!!LABELS[w], `${proto}'s ${w} has a status-line label`);
     }
 
-    // Phases only ever advance to data, and data is TERMINAL. Reporting it once
-    // and then reporting something else means the status line was overwritten
-    // after the terminal went live — and the way that happened before was a
-    // generic "training" in the gap between two bursts, which is not adjacent to
-    // the data reports it sits between and so is invisible to the repeat check.
+    // Data is terminal: nothing may be reported after it (a "training" between
+    // two bursts once was).
     const last = seen[seen.length - 1];
     ok(last && last.signal === 'data', `${proto} ends on data (got ${last && last.signal})`);
     const firstData = names.indexOf('data');
@@ -152,11 +137,9 @@ function trace(proto, ms = 25000) {
        `${proto} brings both ends up together (originate ${upA}s, answer ${upB}s)`);
   }
 
-  // ── Bell 103 is paced off the capture, not off a default ──────────────────
-  // tools/datasource/bell103-capture.wav: 2.51 s of answer tone, the originate
-  // carrier up as it ends, then exactly 1.00 s of mark idle before the first
-  // data bit — 3.50 s in total. A Bell 103 call that connects in 0.70 s, which
-  // is what the bare V.8 bypass did, is a modem noise nobody ever heard.
+  // ── Bell 103 is paced off the capture ──────────────────────────────────────
+  // bell103-capture.wav: 2.51 s of answer tone, then 1.00 s of mark idle before
+  // data, 3.50 s in all; not the bare bypass's 0.70 s.
   console.log('\nBell 103 pacing');
   {
     const r = await trace('Bell103');
@@ -164,13 +147,9 @@ function trace(proto, ms = 25000) {
        `a Bell 103 call takes about as long as the capture's 3.50 s (got ${r.upA}s)`);
   }
 
-  // ── signals too short for a real-time pump to be sure of ─────────────────
-  // The connects above are polled once per pump tick, and under load a tick can
-  // carry three blocks, so a 26 ms Phase 4 signal (MP′, which each end sends
-  // only until the other's arrives) is seen on some runs and not others. Whether
-  // a signal is reported at all is not a timing question, so it is also read from
-  // a lockstep V.34 pair stepped ten samples at a time, where nothing falls
-  // between two looks.
+  // ── Signals too short for a real-time pump ─────────────────────────────────
+  // A tick under load carries three blocks, so a 26 ms MP′ can fall between
+  // looks; read it from a lockstep V.34 pair stepped ten samples at a time.
   {
     const { V34 } = require('../../vendor/src/dsp/protocols/V34');
     const A = new V34('originate'), B = new V34('answer');

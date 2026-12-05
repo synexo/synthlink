@@ -147,20 +147,21 @@ nothing; confirmed on one device); `<synthlink-terminal>` embedding; a read-only
 pre-roll splash; strict config validation (any fault stops the server); DNS that
 prefers IPv4 (`lookupWithDeadline()`).
 
-**SIP.** Built, off by default (`sipEnabled`), passing on loopback, not
-yet on a real modem or provider: inbound callers answered by our modem with a
+**SIP.** Built, off by default (`sipEnabled`), passing on loopback and live:
+inbound callers answered by our modem with a
 plain-ASCII board menu, entering server.js's own session handler as a
 `VirtualSocket`; and boards reached by a SIP dial string
 (`sip:<number>@<server>;user=;pass=;domain=;proxy=;tcp`) from the page, `ATDT` or
 the SIP menu, with digest login, our modem calling. `tools/sip/dial.js` places one
-call to a real provider from the owner's machine. Real results: inbound on the LAN works (V.90 49 333); outbound to Netstalgia works at
-V.34 31 200; outbound V.90 to Netstalgia is tabled (its JM withholds PCM; V.90
-works against its library locally, `lv-v90`). A jitter buffer slaved to the far
+call to a real provider from the owner's machine. Real results: inbound on the LAN
+works (V.90 49 333); outbound to Netstalgia works from the page at V.90 (56 000,
+2026-12-05) and V.34 (31 200), and from dial.js at V.32bis and V.22bis with V.8 and
+without. A jitter buffer slaved to the far
 clock now sits on every SIP leg (`sipJitterBufferMs`, 60 ms): over a simulated
 internet line with jitter past Rtp's 3-packet reorder window (`lv-v90` §7, 200 ms)
 V.90 carries 32 kB with it with no packet late, where without it Rtp drops about a
 fifth of the packets and the call rarely connects; within the window (§6) both pass.
-Not yet tried live.
+Live on every Netstalgia call since.
 Our V.34 receiver (V.90's upstream too) rides out a lost packet: a run of one
 constant tiny value inside a burst is a dropout, held for up to 40 ms, teaching
 no loop and giving marks (`DROP_MIN` in V34.js); `bm-wan` v34-in at 1 % loss
@@ -172,15 +173,16 @@ the speed menu's modulation (`ModemLeg.callOffer`), checked through
 server.js (sip-server-check 2c), against answer.js (sip-loop-check `V32bis:menu`)
 and against BinModem with and without V.8 (bm-wan `menu-*`). A web caller on a SIP board hears the call
 until the board's CONNECT (the whole call on Listen): tagged binary frames.
-The directory panel builds a dial string from fields where the site takes web
-sip: dials. Neither is tried live yet. Saved accounts (`sipAccounts`, toll marked
+Heard live and working as intended, with the simulated dial before it. The
+directory panel builds a dial string from fields where the site takes web sip:
+dials; that is not tried live yet. Saved accounts (`sipAccounts`, toll marked
 on the account) serve curated.txt's `sip:…;account=<name>` boards only, with
 per-caller and per-board limits over 24 h; not yet tried with a real
 provider, and the sysop page does not show the record yet.
 
 **Test tools.** `npm test` is the release run (CLAUDE.md's release process; `--full`
-adds the four long real-time harnesses); it runs the SOLO set one at a time beside a pool
-for the rest (`TEST_JOBS=1` for all serial; `npm test -- v34 bm-` for some; `--list`),
+adds the four long real-time harnesses); it runs the SOLO set one at a time, the
+Playwright harnesses one at a time, and a pool for the rest (`TEST_JOBS=1` for all serial; `npm test -- v34 bm-` for some; `--list`),
 counting a skip as a skip. `tools/tests/` (98 files;
 `attest.js`, `dsptest2.js`, the `bm-*`
 bridge harnesses, Playwright UI harnesses), `tools/bridge/` (BinModem), `tools/sip/`
@@ -192,22 +194,7 @@ bridge harnesses, Playwright UI harnesses), `tools/bridge/` (BinModem), `tools/s
 
 Ordered by gain for the work, highest first. Each says roughly how big it is.
 
-**1. Shrink the test suite further** (small, no behaviour change). Done in m38:
-`npm test` went from about 28 min serial to about 17.7 min, then 14.0 min (91 of 91) with the
-four slowest solo harnesses cut (v8-skip-check one pool of four calls, 173 → 104 s;
-v34-phase2-recovery three calls at once, 144 → 48 s; lost-carrier-check's real-time
-FSK calls a process each, all at once, 131 → 38 s; sip-server-check's time-limit
-account 30 s instead of 60, 172 → 144 s), and the two scaffold checks of private
-copies (v34-shell, v34-trellis) gone, v34-map-check and v34-encoder-vector-check
-holding the shipped mapper. The SOLO lane is now the whole wait. Left: uitest
-(136 s), sip-loop-check (105 s), v32bistest (87 s), and whether some SOLO
-harnesses can share the pool. Folding the v34/v90 check families into one file
-is not worth it: they take seconds, and as files they share the pool.
-**Seen once, not reproduced:** v8-skip-check's "automode, answerer V22 without
-V.8" with neither end up in 30 s, during the first parallel run (72 runs alone and
-loaded after: all up in 9–15 s). If it comes back, keep the log.
-
-**2. Quick, and each closes a real gap**
+**1. Quick, and each closes a real gap**
 - **V.34 walks into data without the far MP** (medium). When `START_RETRAINS` is
   spent, `_startupTimeout` returns false and Phase 4 goes on through MP′ and E at our
   own rates; the Conexant hung up (degraded call 23, −10 dB with −50 dBm0 noise). A
@@ -243,7 +230,7 @@ loaded after: all up in 9–15 s). If it comes back, keep the log.
   three of five calls (watch): no slip followed, but a real clock that far off is
   unusual; see whether it recurs or costs a call.
 
-**3. Robustness** (medium each; the real modem already connects)
+**2. Robustness** (medium each; the real modem already connects)
 - **The data-mode resync for the other QAM protocols** (medium each). V.32bis's
   (Resync.js, BinModem's) caught the Conexant's clock slip; V.32 shares its receiver
   shape and is the easiest next, then V.34 (BinModem resyncs its own Phase 3/4
@@ -271,42 +258,52 @@ loaded after: all up in 9–15 s). If it comes back, keep the log.
   Conexant and BinModem connect, so compare its DIL analysis on our probe with
   BinModem's.
 
-**4. V.90 open items** (medium; V.90 already connects to the real modem)
+**3. V.90 open items** (medium; V.90 already connects to the real modem)
 - **Two SynthLinks with echo on the digital end do not connect** (the canceller
   finds no far echo); `block-budget-check` runs V.90 echo-free for that reason.
 - **Not done in §9.6**: CPs's silence form, and stepping down on its own.
 
-**5. Small checks** (low gain)
-- **Trim comments as files are touched** (CLAUDE.md rule 9: runtime at most 10%
-  comment, harnesses 20%; runtime was about half). Cut history and counterfactuals
-  to DEVLOG and restatements of the code; keep the one-line why and every ITU
-  citation. Stale on the way: `V34.js`'s header lists "no precoder", "no non-linear
-  warping" and "no Viterbi decoder" (all three exist); `V22.js`'s header calls a
-  pre-spandsp V.22bis class "TESTING / NOT KNOWN WORKING" (check what it still is);
-  three comments cite PROTOIMPROVE.md, which is gone (`V34.js` Figure 16 note,
-  `V32Startup.js`, `tools/tests/v32-startup-check.js`), and `vendor/config.js`'s B2BUA
-  note says "see PJSIP.md", which never existed (rebuild after); about a dozen cite HANDOFF.md
-  or PROTOCOLS.md, which rule 6 forbids.
+**4. Small checks** (low gain)
+- **Trim comments, the rest** (CLAUDE.md rule 9: runtime at most 10% comment,
+  harnesses 20%). m45 did vendor/: 39.9% → 25.4%, code identical (esbuild
+  minify-whitespace against the old tree), stale headers corrected, no repo-doc cites
+  left. The protocol files settle near 20-30% because the ITU citations stay
+  (V32Startup's transcribed rate tables keep it at 44%); 10% there would mean
+  dropping them. m46 did lib/ and server.js: about 40% → 24%. m47 did public/:
+  42% → 26% (main.js 41% → 27%, fonts/index.js 61% → 25%), no repo-doc cites left.
+  m48 did the harnesses: 24.5% → 19.9% (5873 → 4511 comment lines), code
+  identical, no repo-doc cites left in them. Left: a second main.js pass is what
+  stands between public/ (25.4%) and 20%, and runtime's 10% everywhere;
+  terminal.js's ANSIParser comments stay whole (its licence header says that class
+  is unmodified). v34-phase3-check stays at 41% because its header transcribes
+  §10.1.3's clauses. Keep run-tests.js's, v90-map-check's and probe.html's
+  user-visible strings as they are.
+  One for the owner: `V22Common.js`'s licensing note says the file is written from
+  the spec and not copied, while its V22Scrambler comment calls the class a
+  "direct port of spandsp's scramble()/descramble()"; left as written.
 - **Read Figures 2-1/2-2 of V.32bis for the training states' level.** BinModem's
   notes put A B C D at (−6,−2), (2,−6), (6,2), (−2,6), mean energy 40 against the data
   constellation's 41 at 14 400 and 42 at 12 000; `SU_GAIN` scales them to 41.
 - **V.32's NT/MT on a line with delay** (127/64 T on the zero-delay loopback,
   146/109 T against BinModem): `bm-v32` with delay should see both grow by the round
   trip.
+- **Watch: v8-skip-check's "automode, answerer V22 without V.8"** came up on
+  neither end in 30 s once, in the first parallel `npm test` (72 runs since, alone
+  and loaded: up in 9–15 s). If it comes back, keep the log.
 - **V.22 answering without V.8 on a 2-wire line** still hears its own guard tone in
   the anti-AA test, as a real automode answerer would need to filter.
 - **Parked, no far end has them**: V.32/V.32bis §8 rate change without a retrain;
   V.42 Break (8.13), multi-frame SREJ (8.4.5.2), T402/T403. **Vendor CONNECT
   strings** (`CONNECT 28800/ARQ/V34/LAPM/V42BIS`) are tabled by the owner.
 
-**6. Confirmations only the owner can make** (no code until something fails)
+**5. Confirmations only the owner can make** (no code until something fails)
 - **A multi-file YMODEM batch** against a real board (single files are confirmed;
   `?xferdebug=1` if anything misbehaves).
 - **High-traffic mode under a real crowd**: the threshold path (N > 1) and a real
   spike are unmeasured, and nothing reports the CPU it saves.
 - Deferred UI: long-press / mouse-hold for the font picker on every board.
 
-**7. Later, and only by decision**
+**6. Later, and only by decision**
 - **A call that cannot retrain clears down** (small). A V.32/V.32bis retrain that
   stalls now steps down and tries again, and keeps trying while the far end still
   sends carrier; BinModem ends the call (NO CARRIER) once a start-up has gone a

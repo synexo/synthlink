@@ -2,15 +2,8 @@
 // Font registry + 9x14 glyph-data checks. Pure arithmetic over the shipped
 // modules — no DOM, no sockets, no browser. `node tools/tests/fonttest.js`.
 //
-// Why this exists: the 9x14 font is the first 9-pixel-wide font in the repo, so
-// it is the first one whose glyph rows do not fit in a byte. That introduced a
-// per-font stride, and a stride is exactly the kind of thing that can be wrong
-// in a way which still *renders* — off-by-one interleaving produces plausible
-// garbage, not an exception. So the glyphs are asserted against known bitmaps
-// rather than merely against a length.
-//
-// fonts/index.js is an ES module and this harness is CommonJS like its
-// neighbours, hence the dynamic import.
+// A wrong 2-byte stride renders plausible garbage, so glyphs are checked
+// against known bitmaps, not just lengths. Dynamic import: ES modules.
 
 let pass = 0, fail = 0;
 function eq(a, e, what) {
@@ -45,11 +38,7 @@ function glyphRows(font, code) {
 
   console.log('fonttest — font registry + 9x14 glyph data\n');
 
-  // Everything in this file is about GLYPH BYTES — strides, bitmaps, ink rows.
-  // An outline font has none of those: its glyphs are curves in a file, and
-  // fontStride() throws for it rather than inventing a number. So the bitmap
-  // invariants below run over the bitmap fonts, and the outline entries get
-  // their own parallel assertions in tools/tests/ttftest.js.
+  // Bitmap fonts only: an outline font has no glyph bytes (ttftest covers it).
   const BITMAP = FONTS.filter((f) => !isTTF(f));
 
   // ── Registry invariants ──────────────────────────────────────────────────

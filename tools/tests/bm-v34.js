@@ -4,16 +4,9 @@
 //
 //   node tools/tests/bm-v34.js
 //
-// DEVELOPMENT ONLY, and SKIPs cleanly — not counted as a pass — when the Rust
-// peer is not built (cargo build --release --manifest-path tools/bridge/Cargo.toml).
-//
-// The peer is not ours. BinModem's V.34 has connected to real modems, so every
-// assertion here is one a loopback cannot make: a transcription error both of our
-// ends share fails here and nowhere else.
-//
-// What is asserted is how far a call gets, and it is a FLOOR: everything below it
-// works against an independent receiver today. Raise it as the start-up is fixed;
-// never lower it. Where the call stops is printed after the assertions.
+// DEVELOPMENT ONLY; SKIPs (not a pass) when the Rust peer is not built. The peer
+// is not ours, so a transcription error both our ends share fails here. Each
+// assertion is a FLOOR of how far a call gets: raise it, never lower it.
 
 const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
@@ -80,11 +73,8 @@ async function main() {
   ok(slPhases(res).includes(3), "SynthLink accepted BinModem's INFO0c, probe and INFO1c and left Phase 2");
   phase34(res, bm, PAYLOAD);
 
-  // ── Every 3429 ladder rate, both roles, in ONE process ──────────────────
-  // The rate is per call now (V34Mapper's ladder, framing from §8.2's rules), and
-  // a rate's state must not leak into the next call: descending order reuses
-  // configurations an earlier call cached, which is how a per-rate scale baked at
-  // the wrong level once put 24 000 two decibels hot and garbled it.
+  // ── Every 3429 ladder rate, both roles, in ONE process, descending: a rate's
+  // cached state must not leak into the next call.
   console.log('\n[3] Configured below 33 600 — every 3429 rate, both roles');
   const cfgMod = require(path.join(ROOT, 'vendor', 'config'));
   const saved = cfgMod.modem.native.v34Rate;
@@ -100,14 +90,10 @@ async function main() {
     }
   }
 
-  // ── Every symbol rate: INFO1 chooses it per call now ─────────────────────
-  // The configured key is a ceiling in both halves: INFO0/INFO1 offer no symbol
-  // rate above it, and INFO1's choice becomes this call's front end. 3200 needs
-  // the carrier INFO1a names to be the one our front end runs (Table 16 bit 23);
-  // 2400's Phase 4 needs the S hunt to step past BinModem's start-up transient.
-  // And the RATE is the ceiling: each receiver measures a clean path here. 2400's
-  // answer modem settled at 16 800 until its matched filter's span went from 10 to
-  // 24 — a truncated filter it read as noise.
+  // ── Every symbol rate, chosen per call by INFO1 ────────────────────────────
+  // The configured rate is a ceiling for INFO0/INFO1. 3200 needs INFO1a's
+  // carrier (Table 16 bit 23); 2400 needs the S hunt to pass BinModem's start-up
+  // transient, and a matched-filter span of 24.
   console.log('\n[4] Configured at 3200 and 2400 baud — both roles');
   for (const [key, S, top] of [['31200/3200', 3200, 31200], ['19200/2400', 2400, 19200]]) {
     for (const role of ['originate', 'answer']) {
@@ -122,11 +108,8 @@ async function main() {
   }
   cfgMod.modem.native.v34Rate = saved;
 
-  // A far clock with its own crystal: ±100 ppm through the bridge's resampler, at
-  // each symbol rate, both roles. Before the receiver tracked (V34.js, TRK_*), no
-  // call connected at all: 0.2 Hz of carrier offset turned Phase 3's four points
-  // out of their decision regions before J, and the symbol instant walked a sample
-  // a second. Both ends must still reach the symbol rate's ceiling.
+  // A far clock at ±100 ppm, each symbol rate, both roles: both ends must still
+  // reach the symbol rate's ceiling (the receiver tracks, V34.js TRK_*).
   console.log('\n[5] Far clock ±100 ppm — each symbol rate, both roles');
   for (const [key, S, top] of [[null, 3429, 33600], ['31200/3200', 3200, 31200], ['19200/2400', 2400, 19200]]) {
     for (const ppm of [100, -100]) {
@@ -144,11 +127,8 @@ async function main() {
     }
   }
 
-  // Line noise (the bridge's lineDirection, 50 dB under a full-scale sine). It
-  // takes BinModem's view of our signal under ours, so ITS MP offers less than
-  // ours. Both directions run one rate, the lowest of the four MP maxima. We once
-  // took only the field for the direction we receive and ran 33 600 against
-  // BinModem's 28 800, which is garbage both ways.
+  // Line noise 50 dB down: BinModem's MP offers less than ours, and both
+  // directions must run the lowest of the four MP maxima.
   console.log('\n[6] A noisy line — the far end offers less than we do');
   for (const role of ['originate', 'answer']) {
     const m = fresh(role);
@@ -180,13 +160,9 @@ async function main() {
     }
   }
 
-  // A dispersive line (peer.js lineFilter), 10 dB loss, noise at 60 dB, with
-  // BinModem at a modem's −10 dBm0 (bmOutDb), as we are. Each end must reach at
-  // least the rate tools/bridge/bmbm.js gives BinModem against itself on the same
-  // line at the same SNR (both at −10 dBm0 is noise at 47 dB there, since bmbm
-  // runs both at +3), and carry the text exactly. At BinModem's own +3 this
-  // section hid two faults: a ±4 equaliser that read the 12/2 line 10 dB under
-  // BinModem, and a Phase 3 S hunt that, started early, never caught up with S.
+  // A dispersive line, 10 dB loss, noise at 60 dB, BinModem at −10 dBm0 like
+  // us: each end must reach the rate bmbm gives BinModem against itself there
+  // (noise 47 dB in bmbm's +3 terms) and carry the text exactly.
   console.log('\n[8] A dispersive line, at a modem\'s level');
   // The first line has no filter at all: the bridge's band (150–3800 Hz), on even
   // at 0 dB of tilt, is what costs BinModem against itself 33 600 there.
@@ -203,18 +179,12 @@ async function main() {
     }
   }
 
-  // §11.5's retrain, at a modem's level. Each case has text cross after it both
-  // ways. BinModem's own receiver has no clamp, so what it decodes of our 70 ms of
-  // silence reaches its terminal; ours is clamped (circuit 104), so the far end's
-  // silence before its tone does not reach ours. Before §11.5 we never answered
-  // BinModem's tone: it ran its Phase 2 against our data and never came back.
+  // §11.5's retrain at a modem's level, text both ways after each. Ours clamps
+  // circuit 104 through the far end's silence; BinModem's receiver does not.
   console.log('\n[9] Retrain (§11.5)');
   const AFTER_BM = 'AFTER RETRAIN\r\n', AFTER_SL = 'SYNTHLINK AFTER\r\n';
-  // Every time below is from the call's start. Phase 3's TRN and Phase 4's are
-  // each 2 s (V34.js, TRN_S), so the link comes up later than these were set for, and
-  // an event at 7 s landed before a call we placed was up: each moves on by LATER.
-  // Not bmAfter: bmpeer's --send-again counts from its own connect. What follows a
-  // retrain waits AGAIN as long, for the retrain's own Phase 4 TRN.
+  // Times are from the call's start, moved on by LATER for the 2 s Phase 3/4 TRNs
+  // and by AGAIN after a retrain (bmpeer's --send-again counts from its connect).
   const LATER = 5, AGAIN = 2;
   const slRx = (c) => +((c.conns.slice(-1)[0] || '').match(/transmit: (\d+)/) || [0, 0])[1];
   const rtCall = async (role, o0) => {
@@ -305,11 +275,8 @@ async function main() {
   }
   cfgMod.modem.native.v34Rate = saved;
 
-  // ── Asymmetric rates (MP bit 50, both ends) ──────────────────────────────
-  // Noise at our receiver only, from the start: the direction we receive comes up
-  // lower and the clean one stays at the top, each end agreeing which is which.
-  // Then BinModem asks to receive no faster than 4800 (its renegotiate(), as a far
-  // receiver that rated us low would): our transmitter follows it down, alone.
+  // ── Asymmetric rates (MP bit 50): noise at our receiver only, so each
+  // direction settles its own rate; then BinModem asks for ≤ 4800 and ours follows.
   console.log('\n[12] Asymmetric rates');
   for (const role of ['originate', 'answer']) {
     const who = role === 'originate' ? 'calls' : 'answers';

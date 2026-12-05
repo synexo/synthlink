@@ -1,24 +1,12 @@
 'use strict';
 
 /**
- * ClockPair.js — this end's two sample clocks, paired.
- *
- * A modem's transmit and receive run on one crystal: receive sample n arrives
- * as transmit sample n leaves. Its echo canceller depends on that, to know which
- * of its own samples any echo came from. ModemDSP's real-time pump does not give
- * it: transmit is paced by the wall clock in bursts and receive by packet arrival,
- * so receive can run ahead of transmit. This puts the pairing back. Receive sample
- * n is held until transmit sample n exists, and both counts are re-based when a
- * protocol takes the line, so its own sample k is the same instant both ways.
- *
- * In the loop on every call: it is how a modem's clocks are, on any line, over
- * any transport, to any far end. What a line does to the signal is TwoWire.js's,
- * applied outside the modem, and only in 2-wire mode (which reuses this hold,
- * with its echo and loss as `line`).
- *
- * Without the hold the pump's bursts delivered the far end ahead of our own
- * transmit. The canceller, revisiting those samples once their transmit existed
- * (its training replays, its far-run search), trained to 8 dB where 39 was right.
+ * This end's two sample clocks, paired as on one crystal: receive sample n arrives
+ * as transmit sample n leaves, which the echo canceller depends on. The real-time
+ * pump paces transmit by the wall clock and receive by packet arrival, so receive
+ * sample n is held until transmit sample n exists, and both counts re-base when a
+ * protocol takes the line. On every call, any line. Without it the canceller's
+ * replays trained to 8 dB where 39 was right.
  */
 
 const RING = 16384;            // 2 s of transmit history, ample for any round trip
@@ -37,12 +25,9 @@ class ClockPair {
   }
 
   /**
-   * A protocol takes the line: its next transmit sample is sample 0, and so is
-   * the receive sample that arrives at that same instant. One origin both ways,
-   * not one per direction: receive can be behind transmit when it happens (the far
-   * end's audio still in flight), and counting receive from its own next sample
-   * would skew every echo by that much. Received samples from before the origin
-   * belong to the old frame and are dropped as they come.
+   * A protocol takes the line: its next transmit sample and the receive sample
+   * arriving then are both 0. One origin, not one per direction, or every echo
+   * skews by the audio in flight. Receive samples from before it are dropped.
    */
   rebase() { this._rebase = true; }
 

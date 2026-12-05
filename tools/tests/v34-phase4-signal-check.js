@@ -3,16 +3,11 @@
 /**
  * v34-phase4-signal-check — §11.4's procedure, on the wire.
  *
- * v34-phase4-check holds Table 20's bit layout and §10.1.3.9's two modulations as
- * standalone blocks. This asserts that a real V.34 call puts MP out through that
- * modulation, in §11.4's order, instead of packing it into bytes and sending it over
- * the established link — which is what it did until the backlog's item 0.
- *
- * The stage order and the TRN that MP's differential encoder is initialised from are
- * read off the transmitter's own machine; the acknowledge bit is read off the far
- * end, because "MP′ arrived" is the only thing that can distinguish a Phase 4
- * exchange from a Phase 4 transmission. The two modems' tails are different
- * sequences (§11.4.1.1 against §11.4.1.2), and each is held to its own.
+ * A real V.34 call must send MP through §10.1.3.9's modulation in §11.4's order,
+ * not as bytes over the link. Stage order and the TRN that initialises MP's
+ * encoder come from the transmitter's machine; the acknowledge bit from the far
+ * end, since only "MP′ arrived" proves an exchange. Each modem's tail is held to
+ * its own sequence (§11.4.1.1, §11.4.1.2).
  *
  * Run: node tools/tests/v34-phase4-signal-check.js
  */

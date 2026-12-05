@@ -9,59 +9,10 @@
  *   Forward channel (1200 bps): mark = 1300 Hz, space = 2100 Hz
  *   Backward channel (75 bps):  mark =  390 Hz, space =  450 Hz
  *
- * Historical use is asymmetric — Minitel, Prestel, BBSes-as-host —
- * with one side (the host) sending the high-speed forward channel
- * and the other side (the terminal) replying on the slow backward
- * channel. We follow the convention that the answering modem is the
- * host, so:
- *
- *   role === 'answer'   →  TX forward (1200), RX backward (75)
- *   role === 'originate' → TX backward (75),  RX forward  (1200)
- *
- * Internally V.23 uses two completely independent FSK transceivers,
- * one for each channel direction. Both use:
- *
- *   - `FskModulator`           for TX (sub-sample-accurate baud
- *                                     timing via fractional carry)
- *   - `CoherentFskDemodulator` for RX (quadrature matched-filter
- *                                     correlator; see FskCommon.js)
- *
- * Why coherent demod for V.23 (and not for V.21 / Bell 103):
- *
- *   - At 1200 baud / 8 kHz there are only ~6.7 samples per symbol.
- *     A bandpass-envelope detector cannot follow this fast cleanly,
- *     and adjacent-symbol energy bleeds into each decision. The
- *     coherent matched-filter approach correlates against pure
- *     reference tones over exactly one symbol period and is the
- *     textbook answer for short-symbol FSK.
- *
- *   - At 75 baud, mark and space are only 60 Hz apart (390 vs 450).
- *     Practical-Q bandpass filters have overlapping passbands at
- *     that separation. Coherent correlation against pure tones
- *     discriminates cleanly because orthogonal frequencies are
- *     uncorrelated over one full symbol period.
- *
- * The previous V.23 implementation (extracted from V32bis.js in
- * cleanup-phase-2) had several bugs that produced massive garbage
- * characters against real V.23 peers:
- *
- *   - Modulator used `Math.round(SR/baud)` for the symbol period,
- *     producing 7 samples/symbol at 1200 baud → actual baud rate
- *     1142.86 (-4.8% error). V.23 spec allows ±0.01%; no real
- *     receiver could decode this.
- *   - Demodulator used the same `Math.round` for symbol timing in
- *     RX, so even when receiving from a baud-accurate transmitter
- *     it would slip bit boundaries over time.
- *   - Demodulator was incoherent BPF + envelope (marginal at these
- *     parameters), had no carrier-detect (so noise during silence
- *     produced phantom bytes), and the framer had no central-bit
- *     stability check.
- *   - TX amplitude was 0.4 (~+12 dB above the V.21/Bell103 value
- *     used by working protocols on the same path).
- *
- * The new implementation in this file inherits sub-sample-accurate
- * baud timing, the spandsp-style robust framer, and -10 dBm0-class
- * TX amplitude from `FskCommon.js`.
+ * The answering modem is the host, as in Minitel or Prestel: it sends forward and
+ * hears backward; the originating modem the reverse. Two independent FSK
+ * transceivers, FskModulator out and CoherentFskDemodulator in (see FskCommon.js
+ * for why coherent).
  */
 
 const { EventEmitter }                                = require('events');

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // petscii-derive.js — pick the design grid for the BESCII PETSCII face by
-// MEASURING it, which is what FONTS.md 11.3 step 5 asks for and what settled
-// Topaz at 15x36 rather than 10x24.
+// MEASURING it, as settled Topaz at 15x36 rather than 10x24.
 //
 //     npm install --no-save playwright-core
 //     node tools/petscii-derive.js
@@ -139,7 +138,7 @@ const metrics = (cellW) => {
       }
       return bits;
     }
-    // Sample the 8x8 source grid at each block's centre — FONTS.md 11.3 step 5.
+    // Sample the 8x8 source grid at each block's centre.
     const sample = (bits, W, H) => {
       const out = [];
       for (let py = 0; py < 8; py++) {

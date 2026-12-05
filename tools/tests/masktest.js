@@ -1,27 +1,11 @@
 #!/usr/bin/env node
 // Sharpening mask — the tuning table and the kernel behind it.
 //
-// Two things are being protected here, and they fail in different ways:
-//
-//   1. THE KERNEL, unsharpAlpha() in public/fonts/index.js. Its properties are
-//      what make it safe to run over an atlas at all, and every one of them is
-//      the kind of thing that still produces a plausible-looking terminal when
-//      broken. The cell-clamp especially: taps that reach past a cell edge
-//      smear one glyph's ink into its neighbour, which is invisible on most
-//      character pairs and wrong on a few, so it cannot be found by looking.
-//
-//   2. THE TABLE, public/fontmask.js. It is hand-edited during tuning, so it is
-//      asserted to be total (a typo resolves to "off", never to a throw) and
-//      its keys are checked against the real registry — a mistyped font id
-//      would otherwise be a knob that silently does nothing while appearing to
-//      be set.
-//
-// Deliberately no canvas and no font file: the kernel takes a bare alpha plane
-// precisely so this harness is pure arithmetic. Same reason inkGammaLUT()
-// returns a table.
-//
-// Both modules are ES modules and this harness is CommonJS like its neighbours,
-// hence the dynamic import.
+// THE KERNEL, unsharpAlpha(): its properties, above all the cell clamp (a tap
+// past the edge smears ink into the neighbour, invisible on most pairs).
+// THE TABLE, public/fontmask.js: hand-edited, so total (a typo is "off") and
+// keyed by real registry ids. Pure arithmetic, no canvas; dynamic import because
+// both are ES modules.
 //
 //   node tools/tests/masktest.js
 
@@ -78,11 +62,8 @@ function plane(rows) {
     MASK.vga8x16 = saved;
   }
 
-  // ── The gamma curve next door ────────────────────────────────────────────
-  // Pass 4 shares its read-back with pass 3, runs after it, and is the second
-  // curve over the same channel — so this is the harness that has both in hand
-  // and the one that owns the properties FONTS.md §5.5 leans on. They were
-  // documented as asserted and were not, anywhere.
+  // ── The gamma curve next door (pass 3), whose properties the inkGamma
+  // comment relies on ──────────────────────────────────────────────────────
   console.log('\ninkGammaLUT() — the pass-3 curve');
   {
     const { inkGammaLUT } = F;

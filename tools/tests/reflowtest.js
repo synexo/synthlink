@@ -2,13 +2,8 @@
 // Terminal.reflow() — the 80 ⇄ 40 column re-wrap. Pure model, no DOM, no
 // sockets. `node tools/tests/reflowtest.js`.
 //
-// This is the failure mode the harness exists for: a re-flow that loses or
-// duplicates a line still LOOKS like a terminal afterwards. Nothing throws, the
-// screen is full of plausible text, and the damage is only visible if you knew
-// what was there before. So every case here writes known content, re-flows, and
-// reads the text back out.
-//
-// terminal.js is an ES module; this harness is CommonJS like its neighbours.
+// A lost or duplicated line still looks like a terminal, so every case writes
+// known content, re-flows, and reads the text back.
 
 let pass = 0, fail = 0;
 function eq(a, e, what) {
@@ -184,12 +179,8 @@ function eq(a, e, what) {
 
   // ── The ambiguous case, pinned so the rule stays deliberate ──────────────
   {
-    // The worry with the "a full row continues" rule is a line that ends flush
-    // with the margin and is then hard-broken: is it a wrap or not? In THIS
-    // terminal the question mostly answers itself. putChar wraps eagerly — a
-    // character landing in the last column moves the cursor to column 0 of the
-    // next row immediately — so a following CRLF feeds again and leaves a blank
-    // row behind. That blank is the evidence, and the re-flow keeps the break.
+    // A line flush with the margin then hard-broken: putChar wraps eagerly, so
+    // the CRLF leaves a blank row, and the re-flow keeps the break.
     const t = mk(10, 5);
     write(t, 'ABCDEFGHIJ');    // exactly fills the row
     write(t, '\r\nNEXT');      // ...then a hard break
@@ -205,18 +196,8 @@ function eq(a, e, what) {
     t.reflow(20, 5);
     eq(screen(t), ['ABCDEFGHIJKLMN'], 'naturally wrapped text is rejoined');
   }
-  // ── The wrap point lands inside a run of SPACES ───────────────────────────
-  //
-  // THE BUG THIS FILE DID NOT CATCH, reported from a real board. The old rule
-  // was "a row with no trailing blank is a continuation", read off the row
-  // AFTER trimming — so a wrap falling in the gap between two columns of an
-  // aligned layout looked like the end of a line, and the second half was
-  // stranded at column 0 of a row of its own. Every line that DID survive was
-  // one whose wrap point happened to land on a printing character, which is
-  // what made the damage look arbitrary on screen.
-  //
-  // Column-aligned art is mostly spaces, so in a BBS this is the common case,
-  // not the edge case.
+  // ── The wrap point lands inside a run of SPACES: trimming before the
+  // continuation test stranded the second half of aligned layouts at column 0.
   {
     const t = mk(40, 10);
     // 51 characters: the break at 40 falls in the middle of the gap.

@@ -1,41 +1,17 @@
 'use strict';
 /**
- * §8.2 and §9.2/V.90 — Phase 2's INFO sequences, and what makes them V.90's.
+ * V.90 Phase 2's INFO sequences. Its signals are V.34's (§8.2: tones A and B,
+ * probing, DPSK, levels and CRC all by reference), from V34Phase2.js. §9.2's
+ * procedure is §11.2/V.34's with the digital modem as the call modem (INFO0d,
+ * tone B) and the analogue as the answer modem, every duration and recovery bound
+ * the same, so V.34's step machine runs it.
  *
- * The SIGNALS of V.90's Phase 2 are not V.90's. §8.2.1 defines tone A as
- * "10.1.2.1/V.34", §8.2.2 tone B as "10.1.2.2/V.34", §8.2.4 the probing signals as
- * "10.1.2.4/V.34", and §8.2.3.1's DPSK modulator, its 600 bit/s, its carriers and
- * its levels are §10.1.2.3.1/V.34 word for word — so every one of them comes from
- * `V34Phase2.js` here rather than being written again. §8.2.3.2's CRC is
- * "10.1.2.3.2/V.34" likewise.
- *
- * §9.2's PROCEDURE is also §11.2/V.34's, clause for clause, with the two modems
- * renamed: the digital modem plays the part V.34 gives the call modem (INFO0d,
- * tone B) and the analogue modem the part V.34 gives the answer modem (INFO0a,
- * tone A). Every duration matches — 75 ± 5 ms of silence, ≥ 50 ms of tone A,
- * 40 ± 1 ms turnarounds with 10 ms after each reversal, L1's 160 ms, L2's ≤ 500 ms
- * received and ≤ 550 ms transmitted — and so does every recovery bound in §9.2.1.2
- * and §9.2.2.2: 2000 ms, 900 ms + RTD, 650 ms + RTD, 700 ms + RTD, 600 ms + RTD,
- * 2000 ms + 2 RTD. That is why V.34's step machine runs this procedure and this
- * file adds no second one.
- *
- * What IS V.90's, and all this module holds:
- *   Table 7  — INFO0d, the digital modem's INFO0. Twelve bits longer than any V.34
- *              INFO0: it declares transmit power, which codec law is in use, and
- *              whether 3429 is available upstream.
- *   Table 8  — INFO0a. Laid out exactly as Table 14/V.34's INFO0, and asserted
- *              against it below rather than restated.
- *   Table 9  — INFO1d. "The bit definitions are identical to those of INFO1c in
- *              Recommendation V.34", and asserted against Table 15/V.34 likewise.
- *   Table 10 — INFO1a when V.90 is selected. This one is V.90's own: it carries
- *              UINFO, the upstream symbol rate, and the integer 6 in bits 37:39
- *              that chooses V.90 over V.34.
- *
- * The mode field is the hinge of the whole Recommendation. §9.2.1.1.8: bits 37:39
- * of INFO1a indicating 6 sends the digital modem to V.90's Phase 3; an integer
- * between 0 and 5 sends it to §11.3.1.1/V.34 "assuming the role of a call modem",
- * and that integer is then a V.34 symbol rate rather than a mode — which is why
- * Table 10 and Table 11 are two tables and not one with a flag.
+ * V.90's own: Table 7 INFO0d (twelve bits more: transmit power, codec law, 3429
+ * upstream), Table 8 INFO0a (Table 14/V.34's INFO0, asserted against it), Table 9
+ * INFO1d (INFO1c's bits, asserted), Table 10 INFO1a with UINFO, the upstream
+ * symbol rate and bits 37:39. Those bits are the hinge (§9.2.1.1.8): 6 means
+ * V.90's Phase 3; 0-5 sends the digital modem to §11.3.1.1/V.34 as call modem,
+ * the integer then a symbol rate, which is why Tables 10 and 11 are separate.
  */
 const P2 = require('./V34Phase2');
 

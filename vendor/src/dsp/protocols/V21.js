@@ -1,27 +1,10 @@
 'use strict';
 
 /**
- * V.21 — 300 bps full-duplex FSK, per ITU-T Recommendation V.21.
- *
- * Spec frequencies (V.21 §2):
- *   Channel 1 (originating/call modem):   Mark = 980 Hz, Space = 1180 Hz
- *   Channel 2 (answering modem):          Mark = 1650 Hz, Space = 1850 Hz
- *
- * UART framing: start (0) + 8 data LSB-first + stop (1) — also the
- * format used by V.8 §5 for CI/CM/JM octets on the V.21(L) channel.
- *
- * The modulation, demodulation, carrier-detect, and UART framing are
- * shared with Bell 103 (and V.23's forward channel). All of that
- * lives in FskCommon.js. This file is a thin wrapper supplying the
- * V.21-specific frequencies and the conventional class names that
- * the rest of the codebase imports.
- *
- * History note: this file used to contain a near-line-for-line copy
- * of Bell103.js (or vice-versa). The shared base classes were
- * extracted in April 2026 along with two demodulator improvements
- * (majority-of-3 mid-bit and stop-bit sampling) targeted at the
- * "very occasional garbage characters" failure mode users had
- * observed under noisy line conditions.
+ * V.21, 300 bit/s full-duplex FSK (§2): channel 1 (calling) mark 980 / space
+ * 1180 Hz, channel 2 (answering) 1650 / 1850 Hz. Start-stop framing, also V.8's
+ * octet format. The FSK machinery is FskCommon.js's; this supplies the
+ * frequencies and the class names.
  */
 
 const { EventEmitter }                  = require('events');
@@ -35,12 +18,10 @@ const V21_CH2_SPACE = 1850;
 
 const V21_BAUD = 300;
 
-// The far end's line at idle mark, before this end calls the link up: mark energy
-// dominating both the space tone and a V.25 answer tone (2100 Hz, which the high
-// channel's space filter at 1850 Hz otherwise reads as carrier) for 200 ms. A
-// V.21 answerer may send a V.25 answer tone before its mark — some do so even
-// after V.8 — and a caller that took the tone for carrier would start sending into
-// it. Twenty-millisecond Goertzel windows, ten of them.
+// The far end's idle mark before the link comes up: mark dominating its space
+// tone and 2100 Hz (which the 1850 Hz space filter reads as carrier) for 200 ms,
+// ten 20 ms Goertzel windows. A V.21 answerer may send a V.25 answer tone before
+// its mark, some even after V.8.
 const MARK_WIN = 160, MARK_WINDOWS = 10, MARK_RATIO = 3;
 
 class V21Modulator extends FskModulator {
@@ -125,12 +106,7 @@ class V21 extends EventEmitter {
   /** Circuit 109 in data mode, for the lost-carrier hangup. */
   get carrierOn()          { return this.demodulator.carrierDetected; }
 
-  /**
-   * Read-only, for the status line. Like Bell 103, V.21 has NO training
-   * sequence — 300 baud on two tones has nothing to equalise — so both ends
-   * simply bring up their carrier and idle mark. The generic fallback reported
-   * "training", which names a phase this protocol does not have.
-   */
+  /** For the status line: V.21 has no training, both ends just idle mark. */
   describe() {
     return { phase: 3, signal: 'mark' };
   }

@@ -1806,87 +1806,28 @@ var SynthModemDSP = (() => {
       var CAPTURE_AUDIO = false;
       var BOOT_LOG_PATH = "";
       module.exports = {
-        // ─────────────────────────────────────────────────────────────────────────────
-        // SIP SERVER
-        // ─────────────────────────────────────────────────────────────────────────────
         sip: {
-          // Interface to bind. '0.0.0.0' listens on all interfaces.
           host: HOST,
-          // UDP and TCP SIP port (standard is 5060)
           port: SIP_PORT,
-          // IP advertised in SIP Via/Contact and SDP `c=` lines. The caller
-          // sends RTP to whatever IP appears in our SDP, so this must be
-          // reachable FROM THE CALLER (not just locally bound).
-          //
-          // Default: empty string ('') — auto-resolved per call:
-          //   1. Per-call subnet match: pick the local interface whose IPv4
-          //      subnet contains the caller's source IP. Correct in nearly
-          //      every multi-NIC LAN deployment.
-          //   2. First non-loopback IPv4: when no interface matches, use
-          //      the first non-internal IPv4 (sorted by interface name for
-          //      determinism). Logged at WARN per call so the operator
-          //      knows the heuristic kicked in.
-          //   3. 127.0.0.1: only when no non-loopback IPv4 exists at all.
-          //      Logged at WARN; works for loopback testing only.
-          //
-          // Set this to a specific IP string to bypass auto-resolution —
-          // useful behind NAT or an SBC where the externally-visible IP
-          // doesn't match any local interface. See PublicHostResolver for
-          // implementation details.
           publicHost: PUBLIC_HOST,
-          // Domain used in From/To headers for generated responses
           domain: "synthmodem.local",
-          // SIP User-Agent string sent in responses
           userAgent: "SynthModem/1.0",
-          // How long (ms) to wait for ACK after sending 200 OK before giving up
           ackTimeoutMs: 5e3,
-          // How long (ms) of silence on RTP before considering the call dead
           rtpTimeoutMs: 3e4,
-          // Re-INVITE / re-negotiation: accept or reject
           acceptReInvite: true,
-          // SIP OPTIONS keepalive: respond to OPTIONS pings
           respondToOptions: true,
-          // Maximum simultaneous SIP dialogs tracked (even if only one is active)
           maxDialogs: 8
         },
-        // ─────────────────────────────────────────────────────────────────────────────
-        // RTP
-        // ─────────────────────────────────────────────────────────────────────────────
         rtp: {
-          // UDP port range for RTP sessions (even ports used, RTCP on port+1)
           portMin: 1e4,
           portMax: 10100,
-          // Audio sample rate. G.711 is always 8000 Hz.
           sampleRate: 8e3,
-          // RTP packetisation interval in milliseconds (20ms = 160 samples at 8kHz)
           packetIntervalMs: 20,
-          // Jitter buffer size in packets (each packet = packetIntervalMs)
-          // Applies only to the legacy adaptive 'buffered' mode.
           jitterBufferPackets: 4,
-          // Jitter buffer max size before packets are dropped (legacy 'buffered' mode)
           jitterBufferMaxPackets: 16,
-          // ── Fixed-buffered mode parameters (mode === 'fixed-buffered') ──
-          //
-          // These control the D-Modem-style fixed-depth jitter buffer. The
-          // goal is to absorb network jitter with a deep queue rather than
-          // adapt the buffer's size dynamically (which would inject or drop
-          // samples — fatal for modems).
-          // Number of packets to buffer before starting playout. D-Modem
-          // uses 40 (800ms at 20ms pkt-time). Higher = more tolerance for
-          // burst loss and bad jitter, but more added latency. Modems don't
-          // care about latency, so erring high is safe.
           jitterBufferInitDepth: 40,
-          // Hard cap on buffer depth. If packets arrive faster than we drain,
-          // we drop the oldest beyond this. D-Modem uses 500 (10s). We also
-          // default to 500; well above anything a sane network should produce.
           jitterBufferMaxDepth: 500,
-          // How many consecutive missed ticks before we give up on the
-          // current expected seq and jump to the nearest future seq held in
-          // the buffer. Without this the buffer could stall forever if a
-          // packet was truly lost in transit. 50 ticks = 1 second at 20ms.
           jitterBufferMissSkipTicks: 50,
-          // Payload types to offer in SDP (96+ are dynamic; 0=PCMU, 8=PCMA)
-          // Listed in preference order
           preferredCodecs: [
             { name: "PCMU", payloadType: 0, clockRate: 8e3 },
             // G.711 µ-law
@@ -1895,196 +1836,32 @@ var SynthModemDSP = (() => {
             { name: "L16", payloadType: 11, clockRate: 8e3 }
             // Linear 16-bit (testing)
           ],
-          // Drop RTP packets with sequence number gap larger than this
           maxSeqGap: 64,
-          // SSRC for outgoing RTP stream (0 = random)
           outboundSsrc: 0,
-          // Playout mode — controls how incoming RTP packets reach the DSP.
-          //
-          //   'buffered'  — adaptive jitter buffer (legacy). Packets go into
-          //                 a jitter buffer and are released at
-          //                 packetIntervalMs intervals. If a packet is missing
-          //                 at tick time, a zero-filled concealment frame is
-          //                 emitted to keep a steady cadence. Good for voice;
-          //                 the 40-80ms added latency is imperceptible and
-          //                 the concealment masks brief network jitter. BAD
-          //                 for modems: silence frames break the DSP PLL lock
-          //                 and cause NO CARRIER.
-          //
-          //   'immediate' — skip the jitter buffer and concealment. Emit
-          //                 'audio' synchronously the moment a packet is
-          //                 decoded. No concealment ever. Originally used
-          //                 as a modem workaround. Trade-off: no reorder
-          //                 tolerance and duplicate packets slip through.
-          //                 On Windows, setInterval(20) drifts enough that
-          //                 buffered mode can consume faster than packets
-          //                 arrive — which immediate mode side-steps entirely.
-          //
-          //   'fixed-buffered' — D-Modem-style fixed-depth queue. Packets
-          //                 accumulate until jitterBufferInitDepth are held;
-          //                 then playback starts at 20ms cadence. On miss,
-          //                 we SKIP THE TICK instead of emitting silence
-          //                 (so the modem DSP never sees fake samples). On
-          //                 severe underrun we re-sync to the next available
-          //                 seq. On overflow we drop oldest. This is the
-          //                 approach that makes D-Modem connections last
-          //                 days instead of minutes. Recommended for modem
-          //                 use; cost is a fixed ~800ms of added latency.
-          //
-          // The slmodemd backend forces 'fixed-buffered' by default (see
-          // CallSession), overriding this setting. Native-DSP mode respects
-          // this config.
           playoutMode: "fixed-buffered"
         },
-        // ─────────────────────────────────────────────────────────────────────────────
-        // MODEM DSP ENGINE
-        // ─────────────────────────────────────────────────────────────────────────────
         modem: {
-          // ─────────────────────────────────────────────────────────────────
-          // Backend selection (and shared options that apply to both backends)
-          // ─────────────────────────────────────────────────────────────────
-          // Which modem engine to use. EXPLICIT — no auto-detection.
-          //
-          //   'native'          built-in pure-JS modem backend, in-process.
-          //                     Active protocols: V.21 / V.22 / Bell 103.
-          //                     V.22bis and V.23 also live in the registry as
-          //                     TESTING (operators must opt them in via
-          //                     `protocolPreference` / `v8ModulationModes` —
-          //                     they are not currently known to train against
-          //                     real hardware modems and are kept as the basis
-          //                     for future fix work). Native answer-side V.8
-          //                     and answer-tone signaling come from this
-          //                     config section's `native:` subtree below.
-          //                     Works on Linux, macOS, and Windows; no native
-          //                     addon, no toolchain prerequisite as of
-          //                     cleanup-phase-2.
-          //
-          //   'slmodemd-pjsip'  slmodemd DSP under QEMU, with PJSIP handling
-          //                     SIP and RTP inside the VM (via vendored
-          //                     d-modem.c). SynthModem acts as a SIP B2BUA
-          //                     bridging the external caller's SIP/RTP leg
-          //                     to an internal SIP leg terminated by PJSIP +
-          //                     d-modem inside the guest. All of D-Modem's
-          //                     media optimizations apply — software clock,
-          //                     fixed jitter buffer, PLC/VAD/EC off, PCMU
-          //                     priority, direct socketpair coupling — giving
-          //                     robust handshake reliability for V.32bis
-          //                     through V.34/V.90. slmodemd's own
-          //                     internal V.8 stack handles negotiation; the
-          //                     `native:` keys below have no effect for this
-          //                     backend. Requires the bundled QEMU + VM image
-          //                     (`make -C vm`).
-          //
-          //   'auto'            Combines both. Calls start in slmodemd-pjsip
-          //                     b2bua mode so V.8-capable callers reach the
-          //                     full V.34/V.32bis range. If slmodemd's V.8
-          //                     negotiation times out without seeing CM (the
-          //                     deterministic ~12-second NO CARRIER pattern
-          //                     that vintage non-V.8 callers produce — see
-          //                     boot logs captured 2026-04-30 19:44-19:46),
-          //                     the VM is recycled, the local RTP socket is
-          //                     adopted by an in-process RtpSession, and the
-          //                     native backend takes over with V.8 and ANSam
-          //                     skipped (the caller has already heard ANSam
-          //                     from PJSIP and is sitting in V.25 "answer-
-          //                     tone-heard, awaiting training" state). The
-          //                     native legacy automode probe chain
-          //                     (V.22bis → V.21 → Bell103) handles the rest.
-          //                     Capture in this mode covers only the post-
-          //                     swap (native) portion — the b2bua portion
-          //                     before the swap is currently not captured.
-          //
-          // If 'slmodemd-pjsip' is selected but the VM image or QEMU is
-          // missing, synthmodem will fail at start with a clear message.
           backend: BACKEND,
-          // Role: 'answer'    — SynthModem is the answering modem (server use).
-          //       'originate' — SynthModem dials out (test client use).
           role: ROLE,
-          // Per-call WAV capture for offline analysis.
-          //
-          // Today this works ONLY for backend === 'native' (where Node owns
-          // the decoded PCM stream end-to-end). For 'slmodemd-pjsip' the
-          // option is a no-op at runtime: Node only sees raw PCMU bytes
-          // moving through RtpBridge, never the decoded audio, so there's
-          // no PCM stream to write to a WAV.
-          //
-          // Future work (Phase 4-5): implement direction-tagged capture for
-          // 'slmodemd-pjsip' by snooping RtpBridge._forward, which is the
-          // single chokepoint where every RTP packet (both directions)
-          // passes through Node. Outputs would be a per-direction WAV with
-          // PCMU codec (RFC 7656; WAV mu-law format code 7) and/or a .pcap
-          // of the RTP datagrams for replay through the actual stack. The
-          // hook is small (~10 lines) but the format and on-disk layout
-          // need design — deferred until then.
-          //
-          // For now, leave true and rely on it for native-backend debugging;
-          // the runtime logs "captureAudio requested but ignored in b2bua
-          // mode" once per call when slmodemd-pjsip is selected, so it's
-          // benign.
           captureAudio: CAPTURE_AUDIO,
           captureDir: "./captures",
-          // TX-timing diagnostic trace. When true and captureAudio is also
-          // true, the per-call capture will include a `<base>_tx_timing.txt`
-          // file containing a high-resolution timestamp + RTP sequence number
-          // for every outbound RTP packet, to characterize inter-packet jitter
-          // relative to the ideal 20 ms cadence. NOTE: the reader this was written
-          // for lives in synthmodem and was never carried over here; the trace is
-          // still written, but nothing in this repo parses it.
-          //
-          // Off by default — minimal but nonzero overhead per send (one
-          // hrtime call + one typed-array store), which is fine for
-          // diagnostic runs but unnecessary in production.
           traceTxTiming: false,
-          // ─────────────────────────────────────────────────────────────────
-          // native — options for backend === 'native'
-          // ─────────────────────────────────────────────────────────────────
-          //
-          // These keys are silently ignored when backend === 'slmodemd-pjsip'
-          // (slmodemd's own DSP handles signaling and protocol selection
-          // internally over its AT command set; see the `slmodemd-pjsip:`
-          // section below for that path's atInit hook).
           native: {
-            // ── Protocol selection ────────────────────────────────────────
-            // Protocol negotiation order, highest preference first. SynthModem
-            // tries these during V.8 handshake when neither `forceProtocol`
-            // nor `advertiseProtocol` overrides selection.
-            //
-            // Active native protocols (validated end-to-end against real
-            // hardware modems over SIP/RTP, April 2026):
-            //   'V22bis'   — 2400 bps 16-QAM (V.22bis-spandsp port)
-            //   'V22'      — 1200 bps DPSK
-            //   'V23'      — 1200/75 bps split-speed FSK
-            //   'V21'      — 300 bps FSK
-            //   'Bell103'  — 300 bps FSK (US legacy)
-            //
-            // V.32bis and V.34 were removed in cleanup-phase-2 along with
-            // the spandsp dependency. The slmodemd-pjsip backend covers
-            // those high-speed paths via its proprietary DSP.
+            // Highest preference first; set per call before the DSP is built.
             protocolPreference: ["V22bis", "V22", "V23", "V21", "Bell103"],
-            // V.8 menu — list of modulation modes to advertise in CM. Subset
-            // of protocolPreference. Advertising a protocol here that we
-            // can't actually train will cause the caller to attempt training
-            // and fail; only advertise what we can complete.
+            // What V.8's CM/JM advertises; a subset of protocolPreference.
             v8ModulationModes: ["V22bis", "V22", "V23", "V21", "Bell103"],
-            // Force a specific protocol regardless of negotiation. null =
-            // negotiate via V.8 / per protocolPreference. Bypasses V.8 entirely.
-            // Example: 'V22'
+            // A protocol to start without negotiating (null: negotiate).
             forceProtocol: null,
-            // V.42 error control (vendor/src/ec), as a real modem runs it once its data
-            // mode begins: the detection phase, XID, LAPM, and compression if both ends
-            // offer it. Over the protocols whose data pump carries a synchronous bit
-            // stream; the rest stay start-stop. A far end without V.42 is found by the
-            // detection phase and the call goes on without it. compression: 'both'
+            // V.42 once data mode begins, over the pumps that carry a synchronous stream;
+            // a far end without it is found by the detection phase. compression: 'both'
             // (V.44 where the far end has it, else V.42bis), 'v44', 'v42bis' or 'none'.
             errorControl: {
               enabled: true,
               compression: "both"
             },
-            // 2-wire mode (TwoWire.js): the line only. Each end hears its own echo, as a
-            // real local loop returns it, and the far end's signal with the line's loss.
-            // Off: the WebSocket transport is a 4-wire line, with no echo and no loss.
-            // The modems run the same either way, cancellers and all, as real ones do;
-            // only what they hear changes. Losses are in dB, delays in ms.
+            // 2-wire mode (TwoWire.js): what the modems hear, never how they run. Off is a
+            // 4-wire line. Losses in dB, delays in ms.
             twoWire: {
               enabled: false,
               nearLossDb: -12,
@@ -2097,134 +1874,21 @@ var SynthModemDSP = (() => {
               lineLossDb: -10
               // what the line does to the far end's signal
             },
-            // Originate-side: advertise only this protocol in our V.8 CM.
-            // Useful from the test client to make the answering side select
-            // a specific protocol via legitimate V.8 negotiation rather than
-            // forceProtocol's bypass. null = advertise the full
-            // protocolPreference.
-            // Example: 'V22' — answer side will select V22 because we only
-            // advertise V22.
+            // Originate side: advertise only this protocol in CM (null: the whole list).
             advertiseProtocol: null,
-            // ── Answer tone (ITU-T V.25) ──────────────────────────────────
-            // Delay between call connect and the start of ANS/ANSam tone, in ms.
             answerToneDelayMs: 1e3,
-            // Duration of 2100 Hz ANS tone, in ms. ITU spec: 2.6–4 s,
-            // 3.3 s typical.
+            // V.25: 2.6–4 s.
             answerToneDurationMs: 3300,
-            // ANSam (phase-reversal) tone instead of plain ANS:
-            //   true  — V.8-capable signaling (modern caller modems expect this)
-            //   false — legacy V.25 ANS only
             useANSam: true,
-            // Phase reversal interval for ANSam, in ms. ITU spec: 450 ms.
             answerTonePhaseReversalMs: 450,
-            // ── V.8 handshake ─────────────────────────────────────────────
-            // Whether to use V.8 CM/JM call-menu exchange before training.
-            // true  — emit V.8 (works with V.8-capable callers; legacy V.25
-            //         callers will time out our CM wait and we fall through
-            //         to direct training).
-            // false — skip V.8 and go straight to the protocol's own start-up
-            //         (v8ModulationModes[0]): the answerer sends V.25's plain ANS
-            //         first, or for V.32/V.32bis the protocol sends its own. Read
-            //         by Handshake.start(), so both ends set it per call (server.js
-            //         and public/main.js, from config/site.json's
-            //         webSkipV8Protocols). V.34 and V.90 keep V.8 either way: it is
-            //         the first phase of their start-up.
+            // false: the protocol's own start-up, after V.25's plain ANS (V.32/V.32bis send
+            // their own). Read at Handshake.start(), so both ends set it per call. V.34 and
+            // V.90 keep V.8 either way: it is the first phase of their start-up.
             enableV8: true,
-            // ── Post-training idle hold ("V.42 Penalty Box") ──────────────
-            //
-            // After modem training completes, we must transmit continuous
-            // mark-idle (scrambled binary 1s) for some seconds before sending
-            // any real payload. This is NOT optional for modern modems. Two
-            // reasons:
-            //
-            //   1. V.22/V.22bis spec-mandated idle: ITU-T V.22bis §6.3.1.2.2
-            //      requires the answerer to transmit scrambled binary 1s for
-            //      765 ms so the caller's descrambler can lock and the caller
-            //      can assert its own Carrier Detect. spandsp's TIMED_S11
-            //      stage handles this internally before firing
-            //      TRAINING_SUCCEEDED, so by the time we see the 'connected'
-            //      event this requirement is already met.
-            //
-            //   2. V.42 / LAPM detection window: modern modems default to
-            //      V.42 error correction. After physical-layer training they
-            //      spend up to 8-10 seconds transmitting V.42 ODP (Originator
-            //      Detection Pattern) XID-like frames trying to initiate
-            //      LAPM. synthmodem does not implement V.42; we cannot
-            //      respond to ODP with an ADP or negotiate LAPM. So we must
-            //      simply wait it out. The caller's V.42 state machine will
-            //      eventually notice nothing is responding, drop into
-            //      Normal/Direct mode, and finally assert DCD to its DTE.
-            //
-            // During the hold, TWO things must be true:
-            //
-            //   A. We must NOT transmit payload bytes. To the caller, any
-            //      ASCII data arriving during V.42 ODP is line corruption,
-            //      and strict modems will drop the call. Our binding's
-            //      get_bit callback naturally outputs continuous mark-idle
-            //      (all 1s, scrambled by spandsp) when the byte queue is
-            //      empty — exactly what the caller needs. Implemented by
-            //      deferring the TelnetProxy attach until after the hold.
-            //
-            //   B. We must DISCARD received bytes. During the hold the
-            //      caller fires V.42 XID frames at us; they descramble to
-            //      arbitrary bytes that must not reach the TelnetProxy (the
-            //      menu would interpret them as user input and try to open
-            //      TCP connections to garbage hostnames). Implemented by
-            //      deferring the normal _dsp.on('data') → telnet.receive
-            //      hookup until after the hold.
-            //
-            // HOLD STRATEGY — two-phase:
-            //
-            //   Phase 1 (MIN HOLD): unconditional `postTrainIdleMs` wait.
-            //   Covers the V.22 §6.3.1.2.2 tail and the shortest V.42 timers.
-            //
-            //   Phase 2 (QUIESCENCE WAIT): after the min hold, keep attaching
-            //   TelnetProxy deferred AS LONG AS the RX byte stream keeps
-            //   flowing. The caller finishes V.42 and drops into mark idle,
-            //   which our binding suppresses as 0xFF → no bytes emitted. So
-            //   when the byte stream goes quiet for `postTrainQuiescenceMs`,
-            //   we attach.
-            //
-            // This adapts automatically to different modems:
-            //   - AT&Q0 (V.42 disabled): no bytes during hold, immediate
-            //     attach after postTrainIdleMs elapses.
-            //   - Modern modems with 2-3 s V.42 timers: bytes flow 2-3 s
-            //     then stop; attach fires ~500 ms after that.
-            //   - Pathological modems with 8-9 s V.42 timers: bytes flow
-            //     for the full window; attach fires ~500 ms after they stop.
-            //   - Something pathological that never stops:
-            //     `postTrainAttachMaxMs` cap fires so we never wait forever.
-            //
-            // Default values are tuned against real modem observations:
-            //
-            //   - 6000 ms min hold: empirically confirmed sufficient to let
-            //     a default-config consumer modem (V.42-enabled) complete
-            //     its ODP detection and fall back to Normal/Direct mode.
-            //     4000 ms was NOT sufficient on the same modem. 3000 ms
-            //     fires the banner mid-V.42, which some modems tolerate and
-            //     some don't.
-            //
-            //   - 500 ms quiescence: after V.42 finishes, the caller drops
-            //     into scrambled mark idle (0xFF through our binding,
-            //     suppressed), so the RX byte stream goes silent. 500 ms
-            //     comfortably beats worst-case inter-frame gaps in active
-            //     V.42 ODP transmission.
-            //
-            //   - 15000 ms hard cap: for pathological modems that never
-            //     quiesce. We attach anyway after this; better to leak some
-            //     bytes than hang indefinitely.
             postTrainIdleMs: 6e3,
-            // Minimum hold duration (ms)
             postTrainQuiescenceMs: 500,
-            // Time without RX bytes to declare V.42 done (ms)
             postTrainAttachMaxMs: 15e3,
-            // Hard cap on total wait (ms)
-            // ── Per-protocol training sequence duration (ms) ──────────────
-            // These are MINIMUMS. Most actual training runs are longer.
-            // V22bis and V23 entries are kept because their classes still
-            // exist in the registry as TESTING — operators who opt them in
-            // need a training duration. V.32bis and V.34 entries were dropped
-            // when those protocols left in cleanup-phase-2.
+            // Minimums, per protocol.
             trainingDurationMs: {
               V21: 0,
               // FSK — no training needed
@@ -2232,310 +1896,77 @@ var SynthModemDSP = (() => {
               // FSK — no training needed
               V22: 600,
               V22bis: 600,
-              // TESTING
               V23: 0
-              // TESTING
             },
-            // ── DSP internals ─────────────────────────────────────────────
-            // Internal processing block size in samples.
             blockSizeSamples: 160,
-            // Tolerance (Hz) for slightly mis-tuned carriers.
             carrierToleranceHz: 10,
-            // ── Phase-2 note on dropped DSP knobs ─────────────────────────
-            //
-            // The following keys were removed in cleanup-phase-2 along with
-            // the QAM protocols that consumed them:
-            //
-            //   agcEnabled, agcTargetLevel, agcAttackAlpha, agcDecayAlpha
-            //     — AGC class still lives in Primitives.js (retained for any
-            //       future native-V.22bis fix work) but no active protocol
-            //       uses it; ModemDSP no longer instantiates it.
-            //
-            //   equalizer.{taps, stepSize, pretrainSymbols}
-            //     — LMSEqualizer class retained in Primitives.js for the
-            //       same reason; not currently consumed anywhere.
-            //
-            //   timingRecovery.{loopGain, maxOffsetFraction}
-            //     — GardnerTiming class retained in Primitives.js, same
-            //       reason.
-            //
-            //   scramblerPolynomial
-            //     — V.34 / V.32bis self-sync scrambler config; the V.22
-            //       PUREJS implementation has its own internal V22Scrambler
-            //       class so this top-level key was unused by any surviving
-            //       protocol.
-            //
-            // If a future phase fixes V.22bis or revisits a native QAM
-            // protocol, restore the keys it actually needs at that time.
-            // Signal below this RMS is treated as silence.
+            // Below this RMS is silence.
             silenceThreshold: 1e-3,
-            // Hangup detection: consecutive silent packets before declaring
-            // call lost. 750 × 20ms = 15 seconds. Increase if your BBS has
-            // long pauses between screens.
+            // 750 × 20 ms = 15 s of silence ends the call.
             silenceHangupPackets: 750,
             // A modem's S10: in data mode, the far end's carrier gone this long ends
             // the call ("lost carrier"). Read from protocols that expose carrierOn.
             carrierLossMs: 1400,
-            // Per-protocol carrier frequencies (Hz). These match ITU-T specs
-            // but can be tweaked for gateway quirks.
-            // V22bis and V23 entries kept for the TESTING-status classes;
-            // V32bis and V34 entries dropped with those protocols.
             carriers: {
               V21: {
-                // Channel 1 (originating modem)
                 ch1Mark: 1280,
                 ch1Space: 1080,
-                // Channel 2 (answering modem)
                 ch2Mark: 2100,
                 ch2Space: 1750
               },
               V22: {
-                // Both use 1200 Hz carrier, DPSK
                 origCarrier: 1200,
                 answerCarrier: 2400
               },
               V22bis: {
-                // TESTING
                 origCarrier: 1200,
                 answerCarrier: 2400
               },
               V23: {
-                // TESTING
-                // Forward channel: 1200 bps
                 forwardMark: 1300,
                 forwardSpace: 2100,
-                // Backward channel: 75 bps
                 backwardMark: 390,
                 backwardSpace: 450
               }
             }
           },
-          // ─────────────────────────────────────────────────────────────────
-          // slmodemd-pjsip — options for backend === 'slmodemd-pjsip'
-          // ─────────────────────────────────────────────────────────────────
-          //
-          // Silently ignored when backend === 'native'.
-          //
-          // The slmodemd-pjsip backend boots a minimal QEMU i386 VM running
-          // (in order, inside the guest):
-          //   * slmodemd       (the DSP)
-          //   * d-modem        (PJSIP pjmedia_port subclass that bridges
-          //                    PJSIP audio frames to slmodemd's socketpair)
-          //   * modemd-tunnel  (UDP-over-TCP transport for SIP/RTP between
-          //                    Node and the guest)
-          //   * modemd-ctrl    (PTY ↔ control-channel bridge so Node can
-          //                    drive AT commands and exchange data-mode
-          //                    bytes with slmodemd)
-          //
-          // Node terminates the external SIP/RTP leg, then INVITEs d-modem
-          // inside the VM as a B2BUA — see PJSIP.md for the design
-          // rationale and slmodemd-pjsip.md for the implementation manual.
           "slmodemd-pjsip": {
-            // ── QEMU launch ──────────────────────────────────────────────
             qemu: {
-              // Path to qemu-system-i386. If null, falls back to QEMU_SYSTEM_I386
-              // env var, then a PATH lookup at spawn.
-              // Windows: typical install path. Linux/macOS: usually just leave
-              // null and put qemu-system-i386 on PATH.
               qemuPath: QEMU_PATH,
-              // Kernel image (bzImage). Absolute or relative to repo root.
               kernelPath: "./vm/images/bzImage",
-              // Initramfs. NOTE: src/index.js currently hardcodes the
-              // slmodemd-pjsip rootfs path for the runtime launch, so this
-              // key is unused at runtime. Retained for any future caller
-              // that wants to override.
               initrdPath: "./vm/images/rootfs-slmodemd-pjsip.cpio.gz",
-              // Guest RAM in MB. 256 is generous; slmodemd itself needs much
-              // less, but PJSIP's pool allocators want headroom.
               vmMemoryMb: 256,
-              // Accelerator: 'kvm' (Linux), 'hvf' (macOS), 'whpx' (Windows),
-              // 'tcg' (everywhere, software emulation). null = autodetect.
-              // Forcing 'tcg' is useful in CI sandboxes without
-              // virtualization access.
               vmAccel: VM_ACCEL,
-              // Extra tokens appended to the kernel cmdline. Mainly for
-              // debug — the VM's init script doesn't read these, but they
-              // show up in /proc/cmdline.
               vmAppendExtra: null
             },
-            // ── Guest-side TCP transport (UDP-over-TCP tunnel) ───────────
-            //
-            // The VM talks to Node over two TCP loopback connections — one
-            // carrying audio (RTP) datagrams, one carrying control messages
-            // (AT commands, modem status, CONNECT/NO CARRIER lines). Node
-            // listens; QEMU's chardev attaches outbound.
-            //
-            // Earlier iterations used Unix sockets on Linux and named pipes
-            // on Windows; both caused platform-specific jitter / buffering
-            // issues, especially on Windows where libuv suffered back-to-back
-            // small-write corruption and tight kernel buffers. TCP loopback
-            // is battle-tested in libuv and QEMU, has generous default
-            // buffers (64-128 KB vs pipe ~4 KB), and with TCP_NODELAY set
-            // on both ends has no coalescing gotchas.
-            //
-            // Defaults sit in a quiet zone between the well-known ports and
-            // the OS ephemeral ranges (Linux 32768+, Windows 49152+), so
-            // there's no risk of the OS pre-allocating them to unrelated
-            // outbound sockets. Override only for local port conflicts,
-            // running multiple synthmodem instances, or isolating a test run.
-            //
-            // Both ports must be 1024-65535 and different from each other.
             transport: {
               audioPort: AUDIO_PORT,
               controlPort: CONTROL_PORT,
-              // Host interface to bind. Loopback-only by default — the VM
-              // runs on the same machine as Node; there's no reason to
-              // expose these ports to the network.
               bindHost: "127.0.0.1"
             },
-            // ── Diagnostics ──────────────────────────────────────────────
-            // Log level for processes inside the guest. Propagated via the
-            // kernel cmdline (synthmodem_log=<level>) to S99modem-pjsip,
-            // which exports it as SYNTHMODEM_LOG_LEVEL for d-modem and
-            // modemd-ctrl to read.
-            //   'error' — only errors (default; quiet startup)
-            //   'info'  — connect/HELLO/AT-received traces
-            //   'debug' — per-frame debug, including AT content
             logLevel: GUEST_LOG_LEVEL,
-            // Where to put the ephemeral Unix sockets used by the qemu
-            // chardev wiring. null = os.tmpdir().
             socketDir: null,
-            // If set to a path, every byte QEMU emits on its combined
-            // stdout+stderr (guest kernel console + guest userspace +
-            // QEMU itself) is appended there. Useful for retroactive boot
-            // diagnosis. null = no persistent log. The file is created in
-            // append mode; rotate externally if it grows too large.
             bootLogPath: BOOT_LOG_PATH,
-            // If set to a directory, when the VM exits uncleanly (non-zero
-            // status or unexpected mid-session exit), the last 256 KB of the
-            // boot log plus a small metadata sidecar are dumped there. Each
-            // dump gets a timestamped filename. Runs even when bootLogPath
-            // is null — the in-memory ring buffer is always available.
             crashDumpDir: null,
-            // If true, log every wire frame crossing the Node ↔ guest
-            // boundary (both directions) at trace level. VERY verbose — a
-            // 60-second call emits tens of thousands of audio frames. Use
-            // only for protocol-level debugging. Runs host-side; the guest
-            // is unaware and unaffected.
             traceWireFrames: false,
-            // ── Pre-ATA AT command sequence ──────────────────────────────
-            //
-            // Array of raw AT commands sent to slmodemd in order BEFORE the
-            // automatic ATA. Leave empty (`atInit: []`) for normal operation
-            // — slmodemd's defaults run a full V.8 handshake that virtually
-            // every modern modem negotiates cleanly (V.34, V.90, V.92 over
-            // V.8, with fallback to V.32bis / V.22bis / V.22 / V.21 as
-            // needed).
-            //
-            // Use this only when you have a specific caller configuration
-            // that needs an explicit modulation or rate bound. Each entry
-            // is passed to slmodemd verbatim and must be a valid AT command
-            // as accepted by slmodemd's command interpreter. slmodemd's
-            // responses (OK / ERROR) are logged but do not halt the
-            // sequence.
-            //
-            // Useful commands (see slmodemd's modem_at.c for the
-            // authoritative list, and the D-Modem README for real-world
-            // examples):
-            //
-            //   AT+MS=<modulation>[,<automode>[,<minrate>[,<maxrate>]]]
-            //     Select modulation family and rate window.
-            //     modulation: 11=V.21, 22=V.22, 24=V.22bis, 32=V.32,
-            //                 132=V.32bis, 138=V.34, 56=K56flex, 90=V.90,
-            //                 92=V.92
-            //     automode:   0 = disable V.8 (use this modulation directly);
-            //                 1 = allow V.8 to pick among capable modulations
-            //     Examples:
-            //       'AT+MS=132,0,4800,9600'  — V.32bis only, 4800-9600 bps
-            //       'AT+MS=138,1,9600,33600' — V.34 preferred via V.8, up to 33.6k
-            //       'AT+MS=24,0,1200,2400'   — V.22bis only, 1200-2400 bps
-            //
-            //   ATS<reg>=<value>
-            //     Set an S-register. Most useful:
-            //       S7  = wait-for-carrier timeout (seconds)
-            //       S10 = carrier-loss disconnect threshold
-            //       S38 = V.42 ODP timeout
-            //
-            //   AT&K<n>   flow control     (0=none, 3=RTS/CTS, 4=XON/XOFF)
-            //   AT\N<n>   error correction (0=normal, 3=V.42/MNP, 5=V.42/MNP required)
-            //   AT%C<n>   compression      (0=disabled, 3=V.42bis/MNP5)
-            //   ATS0=<n>  rings before auto-answer (we already answer via
-            //             ATA, so usually irrelevant)
-            //
-            // Example (V.32bis, 4800-9600 bps only, no error correction):
-            //   atInit: ['AT&K3', 'AT+MS=132,0,4800,9600']
-            //
-            // Example (force V.22 for a V.22-locked caller):
-            //   atInit: ['AT+MS=22,0,1200,1200']
-            //
-            // Errors on any command are logged but do NOT stop the
-            // sequence, because some slmodemd builds emit ERROR on command
-            // forms that still had the intended side-effect, and we'd
-            // rather try ATA than abandon the call at init time.
             atInit: AT_INIT
           }
         },
-        // ─────────────────────────────────────────────────────────────────────────────
-        // TELNET PROXY
-        // ─────────────────────────────────────────────────────────────────────────────
         telnet: {
-          // TCP connect timeout (ms)
           connectTimeoutMs: 1e4,
-          // Idle timeout — close connection after this many ms of no data (0 = disabled)
           idleTimeoutMs: 3e5,
           // 5 minutes
-          // Buffer size for proxy chunks (bytes)
           bufferSize: 4096,
-          // Send IAC WILL ECHO / DO SUPPRESS-GO-AHEAD during telnet negotiation
           negotiateOptions: true,
-          // Terminal type to advertise during TTYPE negotiation
           terminalType: "VT100",
-          // Terminal dimensions to advertise via NAWS
           terminalCols: 80,
           terminalRows: 24,
-          // Allowed hosts (CIDR or hostname patterns). Empty array = allow all.
-          // Example: ['192.168.0.0/16', '*.example.com']
           allowedHosts: [],
-          // Blocked hosts
           blockedHosts: ["169.254.169.254"],
-          // block AWS metadata etc.
-          // DNS resolve timeout (ms)
           dnsTimeoutMs: 5e3,
-          // CONNECT> menu-idle UART heartbeat. When the user is sitting at the
-          // CONNECT> prompt and no data is flowing in either direction, send a
-          // single CR (0x0D) every this many ms to keep the receiving modem's
-          // UART framer (and indirectly its descrambler) resynced. CR is
-          // visually inert on the user's terminal — it just moves the cursor
-          // to column 0. Set to 0 to disable. See TelnetProxy._scheduleMenuHeartbeat
-          // for the full rationale; in short, pure V.22 scrambled-marking idle
-          // looks like random bits to a hardware modem's UART, which can
-          // misframe and produce visible-but-bogus characters on the terminal
-          // until something resyncs it. The heartbeat does NOT run during a
-          // proxied BBS session — real BBS data already exercises the UART.
           menuIdleHeartbeatMs: 0
         },
-        // ─────────────────────────────────────────────────────────────────────────────
-        // TERMINAL UI (the menu shown to connected modem users)
-        // ─────────────────────────────────────────────────────────────────────────────
         terminal: {
-          // Greeting banner (shown after modem connect, before the prompt).
-          //
-          // Supports placeholders that are substituted at attach time using
-          // the connection details reported by the modem backend:
-          //   {{protocol}}  e.g. 'V32bis', 'V22bis', 'Bell103', 'V34'
-          //   {{bps}}       e.g. '14400', '2400', '300', '19200'
-          //
-          // Example using placeholders:
-          //   banner: [
-          //     '',
-          //     '  CONNECT {{bps}} ({{protocol}})',
-          //     '  Welcome to SynthModem',
-          //     '',
-          //   ].join('\r\n'),
-          //
-          // If a placeholder appears but the connect info is unavailable
-          // for some reason, it renders as 'unknown' / '0' rather than
-          // leaving the literal `{{protocol}}` visible.
           banner: [
             "",
             "+-----------------------------------+",
@@ -2550,72 +1981,36 @@ var SynthModemDSP = (() => {
             "",
             ""
           ].join("\r\n"),
-          // banner: [ 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' ],
-          // Prompt string
           prompt: "CONNECT> ",
-          // Default telnet port if none specified
           defaultPort: 23,
-          // Echo typed characters back to user
           localEcho: true,
-          // Line ending to send to modem client (\r\n for modems, \n for unix)
           lineEnding: "\r\n",
-          // Maximum input line length
           maxInputLength: 256
         },
-        // ─────────────────────────────────────────────────────────────────────────────
-        // LOGGING
-        // ─────────────────────────────────────────────────────────────────────────────
         logging: {
-          // Log levels: 'error', 'warn', 'info', 'debug', 'trace'
           level: LOG_LEVEL,
-          // Log SIP message bodies (can be verbose)
           logSipMessages: true,
-          // Log RTP packet events (very verbose — only for low-level debugging)
           logRtpPackets: false,
-          // Log DSP state transitions
           logDspState: true,
-          // Log raw modem data bytes (hex)
+          // Raw modem data bytes, in hex.
           logModemData: false,
-          // Timestamp format: 'iso', 'unix', 'relative'
           timestampFormat: "iso",
-          // Colour output (disable if piping to file)
           colorize: true
         },
-        // ─────────────────────────────────────────────────────────────────────────────
-        // TEST CLIENT
-        // ─────────────────────────────────────────────────────────────────────────────
         testClient: {
-          // SIP server to call
           serverHost: "127.0.0.1",
           serverPort: 5060,
           serverTransport: "udp",
           // 'udp' or 'tcp'
-          // From URI for the outbound call
           fromUser: "testmodem",
           fromDomain: "testclient.local",
-          // Number/URI to dial
           toUser: "modem",
           toDomain: "127.0.0.1",
-          // Local SIP port for the test client UAC
           localSipPort: 5061,
-          // Local RTP port for the test client
           localRtpPort: 2e4,
-          // Which modem protocol to originate with
-          // 'auto' = use V.8 negotiation, or specify e.g. 'V22'
           originateProtocol: "auto",
-          // Local speaker playback was removed from the test client in
-          // cleanup-phase-2 (the underlying `speaker` npm package had a
-          // security advisory and was the last reason the test client
-          // pulled in a native build dependency). The audioOutput,
-          // audioOutputDevice, and audioOutputVolume keys that previously
-          // lived here are gone with it.
-          // After connect: automatically send this string as if typed
-          // (useful for scripted testing). null = interactive mode.
           autoConnect: null,
-          // e.g. 'bbs.example.com:23'
-          // Timeout waiting for CONNECT from answering modem (ms)
           connectTimeoutMs: 6e4,
-          // Display raw modem state transitions in the test client
           verbose: true
         }
       };
@@ -4207,11 +3602,8 @@ var SynthModemDSP = (() => {
           this._voteCount = 0;
           this._voteOnes = 0;
         }
-        /** Schedule the next bit-sampling point at the canonical mid-bit. We
-         *  collect three (mark>space) votes at timer = 1, 0, -1 (one sample
-         *  before, at, and one sample after center) and majority-vote them.
-         *  Centering on the original target keeps clean-signal behavior
-         *  identical to single-sample decoding (all three votes agree). */
+        /** Next vote point at the mid-bit; three votes at one sample before, at and
+         *  after it, which on a clean signal all agree. */
         _scheduleNextBit(initialOffset) {
           if (initialOffset != null) {
             this._bitPhase += this._samplesPerSym / 2 + this._samplesPerSym - initialOffset;
@@ -4477,16 +3869,7 @@ var SynthModemDSP = (() => {
           }
           this._winPtr = winPtr;
         }
-        /**
-         * Per-sample UART character framer.
-         *
-         * After spandsp fsk.c's FSK_FRAME_MODE_FRAMED case, read at bit centres.
-         *
-         * Sub-sample accuracy is preserved by subtracting (not zeroing)
-         * the SR threshold at each bit boundary, carrying the fractional
-         * remainder into the next bit. Over many bits the actual symbol
-         * period is exactly SR/baud samples on average.
-         */
+        /** Per-sample UART framer, spandsp's FSK_FRAME_MODE_FRAMED at bit centres. */
         _processFrameBit(baudstate) {
           if (this._framePos === -2) {
             if (baudstate === 0) {
@@ -4643,12 +4026,7 @@ var SynthModemDSP = (() => {
         get carrierOn() {
           return this.demodulator.carrierDetected;
         }
-        /**
-         * Read-only, for the status line. Like Bell 103, V.21 has NO training
-         * sequence — 300 baud on two tones has nothing to equalise — so both ends
-         * simply bring up their carrier and idle mark. The generic fallback reported
-         * "training", which names a phase this protocol does not have.
-         */
+        /** For the status line: V.21 has no training, both ends just idle mark. */
         describe() {
           return { phase: 3, signal: "mark" };
         }
@@ -5246,24 +4624,10 @@ var SynthModemDSP = (() => {
           };
         }
         /**
-         * The two categories V.90 §9.1.1 requires alongside modn0 b5: "This also
-         * indicates that at least one bit shall be set in the V.90 availability
-         * category", and "a modem that indicates V.90 capability shall indicate its
-         * PSTN access type using a bit in the PSTN access category".
-         *
-         * WHICH bit of the availability category is what establishes the pair, and
-         * the assignment is not a guess: §9.1.1's own tie-break is "the call modem
-         * shall become the analogue modem and the answer modem shall become the
-         * digital modem", which is the role split V90.js already makes. So the
-         * originate side declares analogue availability on an analogue access and
-         * the answer side digital availability on a digital one — the advertisement
-         * now states what the link was already doing.
-         *
-         * The V.34 bit rides along because V.8 §6.3 requires it: "If either bit b5
-         * or b6 in octet pcm0 is set, the V.34 availability bit in the modulation
-         * category shall also be set." That is honest here rather than merely
-         * obligatory — V.90's upstream IS V.34 (§6/V.90), so a V.90-capable modem
-         * is by construction a V.34 modem.
+         * V.90 §9.1.1 requires, with modn0 b5, a bit in the V.90 availability category
+         * and the PSTN access type. Its tie-break makes the call modem analogue and the
+         * answer modem digital, so each side declares that half. §6.3 then requires the
+         * V.34 bit, which is true anyway: V.90's upstream is V.34.
          */
         _v90Categories(advertised) {
           if (!advertised.includes("V90")) return {};
@@ -5401,13 +4765,7 @@ var SynthModemDSP = (() => {
         get carrierOn() {
           return this.demodulator.carrierDetected;
         }
-        /**
-         * Read-only, for the status line. Bell 103 has NO training sequence — there is
-         * nothing to equalise at 300 baud on two tones — so both ends simply bring up
-         * their carrier and idle mark until there is something to send. Reporting
-         * "training" here, which is what the generic fallback did, names a phase this
-         * protocol does not have.
-         */
+        /** For the status line: Bell 103 has no training, both ends just idle mark. */
         describe() {
           return { phase: 3, signal: "mark" };
         }
@@ -5744,12 +5102,8 @@ var SynthModemDSP = (() => {
           bitsPerSymbol = 2,
           bitRate = 1200,
           // 1200 (V.22) or 2400 (V.22bis); affects S1 detection.
-          // When 2400, the demod actively listens for an S1
-          // pattern from the remote and can promote
-          // _negotiatedBitRate to 2400 internally. When 1200,
-          // S1 detection is suppressed and the demod stays
-          // committed to 1200 — the right behaviour for plain
-          // V.22.
+          // 2400 listens for S1 and may promote to 2400;
+          // 1200 (plain V.22) stays committed to 1200.
           enableCarrierGate = true,
           debugSink = null
         }) {
@@ -5832,13 +5186,8 @@ var SynthModemDSP = (() => {
         get totalSamples() {
           return this._totalSamples;
         }
-        /** Smoothed RMS-ish magnitude of the post-RRC complex carrier signal,
-         *  in normalized-audio units. Calibrated to match the prior demodulator's
-         *  `symbolMag` scale (~0.05-0.15 on real V.22 signal); the V22 protocol
-         *  module's carrier-detection threshold (V22_REMOTE_MAG_THRESHOLD = 0.02)
-         *  is set against this scale. Independent of the demodulator's own
-         *  carrier-presence gate and training state machine — it gives the V22
-         *  protocol layer a separate handshake-time signal-quality estimate. */
+        /** Smoothed post-RRC carrier magnitude in input units (0.057 for a far end at
+         *  −10.9 dBm0), independent of this demodulator's gate and training. */
         get symbolMag() {
           return this._symbolMagSmoothed;
         }
@@ -5938,17 +5287,7 @@ var SynthModemDSP = (() => {
           this._eqCoeffRe[EQUALIZER_PRE_LEN] = 3;
           this._eqDelta = EQUALIZER_DELTA / EQUALIZER_LEN;
         }
-        // ─────────────────────────────────────────────────────────────────────
-        // Equalizer get / tune
-        //
-        // The buffer is a circular dot-product: for each tap k, the buffer
-        // position is (eqStep + k) % EQUALIZER_LEN. spandsp's
-        // cvec_circular_dot_prodf does the same.
-        //
-        // For tune, the LMS update is:
-        //   coeff[k] += eq_delta * conj(buf[k]) * err
-        // where err = target - z. spandsp's cvec_circular_lmsf.
-        // ─────────────────────────────────────────────────────────────────────
+        // ─── Equaliser: circular dot product and LMS, coeff += δ·conj(buf)·err ────
         _equalizerGet() {
           let zRe = 0, zIm = 0;
           let p = this._eqStep;
@@ -5972,24 +5311,13 @@ var SynthModemDSP = (() => {
             if (++p >= EQUALIZER_LEN) p = 0;
           }
         }
-        // ─────────────────────────────────────────────────────────────────────
-        // Carrier tracking PI loop. spandsp track_carrier (lines 266-304).
-        //   error = z.im * target.re - z.re * target.im
-        //   carrier_phase_rate += track_i * error
-        //   carrier_phase      += track_p * error
-        // ─────────────────────────────────────────────────────────────────────
+        // ─── Carrier tracking PI loop (spandsp track_carrier) ─────────────────────
         _trackCarrier(zRe, zIm, tRe, tIm) {
           const error = zIm * tRe - zRe * tIm;
           this._carrierPhaseRate += this._carrierTrackI * error;
           this._carrierPhase += this._carrierTrackP * error;
         }
-        // ─────────────────────────────────────────────────────────────────────
-        // Symbol synchronization (Gardner). spandsp symbol_sync (lines 381-457).
-        //   Look at the 3 most recent equalizer-buffer entries (newest, mid,
-        //   oldest). For 4-way decisions, rotate by 45° to maximize Gardner
-        //   sensitivity. Compute Gardner error metric and integrate.
-        //   When |integrate| ≥ THRESHOLD, kick eq_put_step.
-        // ─────────────────────────────────────────────────────────────────────
+        // ─── Gardner symbol sync (spandsp symbol_sync), rotated 45° for 4-way ─────
         _symbolSync() {
           let aa = [0, 0, 0];
           let j = this._eqStep;
@@ -6029,13 +5357,8 @@ var SynthModemDSP = (() => {
             }
           }
         }
-        // ─────────────────────────────────────────────────────────────────────
-        // Slicer + descrambler. Two flavours, matching spandsp:
-        //   decode_baud:  emits bits via put_bit (i.e. user-facing). Used in
-        //                 NORMAL_OPERATION only.
-        //   decode_baudx: returns bitstream as a 4-bit int, no put_bit.
-        //                 Used in training stages for state-machine bookkeeping.
-        // ─────────────────────────────────────────────────────────────────────
+        // ─── Slicer + descrambler: decode_baud emits bits (NORMAL_OPERATION only);
+        // decode_baudx only returns them, for training bookkeeping ────────────────
         _decodeBaud(nearest) {
           const rawBits = PHASE_STEPS_RX[(nearest >> 2) - (this._constellationState >> 2) & 3];
           this._constellationState = nearest;
@@ -6058,11 +5381,7 @@ var SynthModemDSP = (() => {
           }
           return { rawBits, outBits };
         }
-        // ─────────────────────────────────────────────────────────────────────
-        // Per-half-baud processing. spandsp process_half_baud (lines 459-824).
-        // Called once per T/2 (every other call inserts into eqBuf only; the
-        // second of each pair triggers full symbol decision and state machine).
-        // ─────────────────────────────────────────────────────────────────────
+        // ─── Per half baud (spandsp process_half_baud) ─────────────────────────────
         _processHalfBaud(sampleRe, sampleIm) {
           this._eqBufRe[this._eqStep] = sampleRe;
           this._eqBufIm[this._eqStep] = sampleIm;
@@ -6345,31 +5664,12 @@ var SynthModemDSP = (() => {
             }
           }
         }
-        // Soft-reset on carrier-drop edge.
-        //
-        // Spandsp's v22bis_rx_restart zeros the rrc filter buffer and power
-        // meter on every signal-loss event. That works on clean phone lines,
-        // where signal-loss is genuine end-of-call. In our environment, our
-        // own TX guard tone (1800 Hz) leaks into the RX path with energy
-        // ~400× the actual caller's 1200 Hz signal during early ramp-up.
-        // The 1200 Hz bandpass filter rejects 1800 Hz at -36 to -44 dB,
-        // but small leak-through pulses cross the carrier-on threshold and
-        // dip below it cyclically. If we zero the buffer + power meter on
-        // every dip, we then need ~27 samples to refill and re-acquire,
-        // creating a self-sustaining ~85 Hz flap during early-call ramp-up.
-        //
-        // Deliberate deviation from spandsp: keep the rrc buffer and power
-        // meter intact across transient down-edges. Reset only the higher-
-        // level state (training, equalizer, descrambler, UART). On a real
-        // end-of-call, the buffer drains naturally over the next ~27 samples
-        // as new (silent) input flushes the old signal samples. On a
-        // transient dip, the buffer stays primed and the power meter
-        // doesn't need to re-ramp from zero.
-        //
-        // This is the only architectural deviation from spandsp's RX. The
-        // motivation is documented; behavior on clean phone lines (no
-        // guard-tone leakage) is unchanged because the gate doesn't flap
-        // there in the first place.
+        // Carrier-drop edge: the one deviation from spandsp, which zeros the RRC
+        // buffer and power meter. Early in a call this end's own 1800 Hz guard tone
+        // leaks in at up to ~400× the caller's signal; leak pulses flap the gate, and
+        // re-acquiring from zero each time made a self-sustaining ~85 Hz flap. Only
+        // the training, equaliser, descrambler and UART state reset; at a real end of
+        // call the buffer drains in ~27 samples anyway.
         _softCarrierDownReset() {
           if (this._signalPresent) {
             this.emit("carrierDown");
@@ -6402,19 +5702,7 @@ var SynthModemDSP = (() => {
           this._uartCount = 0;
           this._equalizerCoefficientReset();
         }
-        // ─────────────────────────────────────────────────────────────────────
-        // UART framer + byte gate.
-        //
-        // Bits arrive via _putBit (called from _decodeBaud). 1 start bit (0),
-        // 8 data bits (LSB first), 1 stop bit (1). We preserve the phase-1
-        // resync improvement: emit the byte regardless of stop-bit value,
-        // rather than dropping the whole byte on a single stop-bit error.
-        //
-        // Byte emission gate: only emit while signal_present AND not in
-        // training (i.e. NORMAL_OPERATION). The latter is guaranteed by the
-        // decode_baud-only-in-NORMAL_OPERATION discipline above, but we keep
-        // a defensive check here too.
-        // ─────────────────────────────────────────────────────────────────────
+        // ─── UART framer: start, 8 data LSB first, stop; only in NORMAL_OPERATION ─
         _putBit(bit) {
           if (this._link) {
             if ((!this._enableCarrierGate || this._signalPresent) && this._training === RX_TRAINING.NORMAL_OPERATION) this._link.feedBit(bit);
@@ -6675,12 +5963,7 @@ var SynthModemDSP = (() => {
             this._symbols.shift();
           }
         }
-        /**
-         * Generate numSamples of TX audio. The symbol/RRC state is persistent
-         * across calls, so a symbol boundary that falls between blocks is
-         * handled transparently — the same SRRC-shaped output comes out
-         * regardless of how the caller chunks the request.
-         */
+        /** Generate numSamples of TX audio; output does not depend on how calls chunk it. */
         generate(numSamples) {
           const out = new Float32Array(numSamples);
           for (let n = 0; n < numSamples; n++) {
@@ -6772,49 +6055,9 @@ var SynthModemDSP = (() => {
           this.modulator = new QAMModulator({
             carrier: txCarrier,
             bitsPerSymbol: 2,
-            // Guard tone at 1800 Hz is required by V.22bis §2.2 in the
-            // high-channel TX (the answerer's TX, which is what we emit
-            // here). It is a continuous CW signal that the calling modem's
-            // RX uses as a stable AGC and timing reference, distinct from
-            // the data carrier.
-            //
-            // Earlier this was set to `false` with a comment claiming it
-            // was "optional" and "may confuse non-strict receivers" — that
-            // analysis was wrong on multiple counts:
-            //
-            //   1. V.22bis spec REQUIRES the guard tone in the high
-            //      channel. Optional under V.22 (non-bis), required for
-            //      V.22bis interop.
-            //   2. The 1800 Hz tone sits OUTSIDE the calling modem's
-            //      data-band RX matched filter (centered at 1200 Hz with
-            //      ±300 Hz sidebands at 600 baud). Spandsp's 1200 Hz RX
-            //      RRC measured -36 dB rejection at 1800 Hz. The guard
-            //      tone is by design well outside the data band.
-            //   3. The guard tone's purpose is precisely to provide a
-            //      continuous CW reference that the calling modem's
-            //      AGC/PLL/equalizer can lock onto — particularly during
-            //      long idle periods when the data carrier alone (QAM
-            //      with random phase changes from the scrambler) gives
-            //      the receiver insufficient reference.
-            //
-            // Symptom of having this disabled: long pure-marking idle
-            // periods (e.g. CONNECT> prompt) produced visible terminal
-            // garbage on the calling modem's terminal because its
-            // descrambler/UART couldn't track stably without the guard-
-            // tone reference. BBS data flows look fine because frequent
-            // UART start bits provide localized resync points.
-            //
-            // The slmodemd-pjsip backend doesn't show this issue because
-            // its (closed-source) DSP follows the spec and emits the
-            // guard tone — that was the user-observation that nailed the
-            // root cause.
-            // Per V.22bis §2.2 the 1800 Hz guard tone belongs to the HIGH
-            // channel — the ANSWERER's TX only. The caller (originate, low
-            // channel) must NOT emit it. This class was historically only ever
-            // instantiated as the answerer, so this was hard-coded true; making
-            // it role-aware is required for the originate side to interoperate
-            // (otherwise both ends emit a guard tone and each end's carrier
-            // detector is defeated by the other's).
+            // §2.2: the guard tone is the high channel's, the answerer's only; a caller
+            // sending it defeats the answerer's carrier detector. Without it, a hardware
+            // caller's idle periods (a long CONNECT prompt) came out garbled.
             guardTone: isAnswer
           });
           this.demodulator = new QAMDemodulator({
@@ -7129,16 +6372,10 @@ var SynthModemDSP = (() => {
         // the 2400-path or the 1200-fallback path:
         TIMED_S11_2400: 656,
         // 756 - 100 = 656; total elapsed time
-        // from U0011 start is 756 ms when this
-        // ends. (Spandsp uses
-        // `training_count = ms_to_symbols(756 - (600 - 100))`
-        // which preloads the 756 ms timer to land
-        // 656 ms after U0011 ends.)
+        // from U0011's start, 600 ms after circuit 112
         TIMED_S11_1200: 765,
         // §6.3.1.2.2(c): 765 ± 10 ms
-        // for V.22 fallback. Used when the demod
-        // never sees S1 and times out into 1200
-        // committed.
+        // the V.22 fallback
         S1111: 200,
         // 200 ± 10 ms
         // §6.3.1.1.1, the calling modem.
@@ -7179,21 +6416,14 @@ var SynthModemDSP = (() => {
             carrier: txCarrier,
             bitsPerSymbol: 2,
             // start at V.22 rate during handshake
-            // Guard tone: per V.22bis §2.2 the 1800 Hz guard tone is emitted by
-            // the HIGH channel — the ANSWERER only. As caller (low channel) we
-            // must not emit it, or the answerer's carrier detector is defeated
-            // (concentrated 1800 Hz CW vs spread DPSK). See the V22 class for the
-            // full analysis. Historically hard-coded true because this class only
-            // ever ran as the answerer.
+            // §2.2: the guard tone is the answerer's only (see V22).
             guardTone: isAnswer
           });
           this.demodulator = new QAMDemodulator({
             carrier: rxCarrier,
             bitsPerSymbol: 2,
-            // CRITICAL: bitRate=2400 enables the demodulator's own S1
-            // detector. Without this, the demod stays committed to 1200
-            // even if the caller sends S1 — the V.22 class doesn't pass
-            // this so it gets the default 1200 and behaves as plain V.22.
+            // 2400 arms the demodulator's own S1 detector and 2400 branch; V22 leaves
+            // the default 1200.
             bitRate: 2400
           });
           this.demodulator.on("negotiated-rate-change", (evt) => {
@@ -7283,14 +6513,7 @@ var SynthModemDSP = (() => {
             if ((this._lossSamples += n) >= ms(RT_LOSS_MS)) this._sendRetrain(true);
           } else this._lossSamples = 0;
         }
-        /**
-         * Called when S1 has been detected (either by the demod's symbol-
-         * based detector via 'negotiated-rate-change', or by our spectral
-         * detector via _runS1Detector). Advances TX to U0011 and pushes
-         * the demod into 2400 mode.
-         *
-         * @param {string} source 'demod' or 'spectral' — for logging.
-         */
+        /** S1 heard ('demod' or 'spectral'): transmitter to U0011, demodulator to 2400. */
         _onS1Detected(source) {
           if (this._s1Detected) return;
           if (this._role !== "answer" && (this._phase === HS_PHASE.CALL_S11 || this._phase === HS_PHASE.U0011)) {
@@ -7534,19 +6757,7 @@ var SynthModemDSP = (() => {
           const mag = Math.sqrt(s1 * s1 + s2 * s2 - c * s1 * s2) / samples.length;
           this._ghostEnergy = (this._ghostEnergy || 0) * 0.8 + mag * 0.2;
         }
-        /**
-         * Goertzel at 1270 Hz (Bell103 caller mark). When V.22bis is used as
-         * a legacy automode probe and the actual caller is a Bell103 modem,
-         * the caller's 1270 Hz mark idle leaks into our 1200 Hz carrier bin
-         * (the bin is centered at 1200 with ~50 Hz resolution at typical
-         * block sizes). An explicit 1270 Hz Goertzel lets us measure the
-         * leak source and reject the false detection in _trackRxDetection.
-         * We also implicitly cover V.21 (1180 Hz space, 75 Hz away from
-         * 1200) — the 1270 Hz Goertzel response at 1180 Hz is small but
-         * non-zero, and any real V.21 caller would also leak into 1200 too
-         * so the symmetry holds; in practice the spectral-shape test
-         * already rejects V.21 at the magnitude level.
-         */
+        /** Goertzel at 1270 Hz, Bell 103's mark, for _trackRxDetection's rejection. */
         _goertzelFskMark(samples) {
           const k = 2 * Math.PI * 1270 / SR;
           const c = 2 * Math.cos(k);
@@ -7559,17 +6770,7 @@ var SynthModemDSP = (() => {
           const mag = Math.sqrt(s1 * s1 + s2 * s2 - c * s1 * s2) / samples.length;
           this._fskMarkEnergy = (this._fskMarkEnergy || 0) * 0.8 + mag * 0.2;
         }
-        /**
-         * Spectral S1 detector. Accumulates RX samples into non-overlapping
-         * 20 ms windows; for each completed window, runs Goertzels at the
-         * four bins of interest and computes the peaks-vs-valleys ratio.
-         * Counts consecutive windows above threshold and fires
-         * _onS1Detected('spectral') when the run length reaches
-         * V22BIS_S1_DETECTOR_RUN_LEN.
-         *
-         * Active only during HS_PHASE.U11 — once we've moved past U11 (either
-         * via S1 detection or via 1200 fallback) the detector is disabled.
-         */
+        /** Spectral S1 detector; see V22BIS_S1_DETECTOR_*. */
         _runS1Detector(samples) {
           const callerListening = this._role !== "answer" && (this._phase === HS_PHASE.U0011 || this._phase === HS_PHASE.CALL_S11);
           if (this._phase !== HS_PHASE.U11 && !callerListening) return;
@@ -8358,12 +7559,9 @@ var SynthModemDSP = (() => {
           this.txAt = (m) => m >= 0 && m < this.T && m > this.T - RING ? this.ring[m % RING] : 0;
         }
         /**
-         * A protocol takes the line: its next transmit sample is sample 0, and so is
-         * the receive sample that arrives at that same instant. One origin both ways,
-         * not one per direction: receive can be behind transmit when it happens (the far
-         * end's audio still in flight), and counting receive from its own next sample
-         * would skew every echo by that much. Received samples from before the origin
-         * belong to the old frame and are dropped as they come.
+         * A protocol takes the line: its next transmit sample and the receive sample
+         * arriving then are both 0. One origin, not one per direction, or every echo
+         * skews by the audio in flight. Receive samples from before it are dropped.
          */
         rebase() {
           this._rebase = true;
@@ -12731,11 +11929,10 @@ var SynthModemDSP = (() => {
           return e;
         }
         /**
-         * The search: the lag beyond the near run where what the near taps LEFT
-         * correlates best with what we sent. Squared and normalised, so it reads 1 for a
-         * lone copy. What is left, not what arrived (BinModem's finder does the same):
-         * a near echo of a periodic signal correlates again a period later, and V.34's
-         * PP repeats every 112 samples, which placed a far run at 96 on a line with none.
+         * The lag past the near run where what the near taps LEFT correlates best with
+         * what we sent (squared, normalised: 1 for a lone copy). What is left, not what
+         * arrived: V.34's PP repeats every 112 samples, so a near echo of it correlated
+         * again and placed a far run at 96 on a line with none.
          */
         *_placeFar(f) {
           const N = f.rx.length, n0 = f.n[0];
@@ -12826,12 +12023,9 @@ var SynthModemDSP = (() => {
           return !!this._job;
         }
         /**
-         * Begin a training segment: adapt, search, and count what the settled part
-         * removes. The search takes samples from receive sample `searchFrom` on (a
-         * number, or a function returning one once it is known, null until then), so a
-         * caller whose segment opens on a periodic signal (V.34's PP) can keep it out:
-         * a periodic echo correlates again a period later, however well the near run is
-         * doing.
+         * Begin training: adapt, search, measure. The search starts at receive sample
+         * searchFrom (a number, or a function returning one, null until known), so a
+         * caller can keep a periodic opening (V.34's PP) out of it.
          */
         beginTraining(searchFrom = -Infinity) {
           this._finish();
@@ -12845,12 +12039,9 @@ var SynthModemDSP = (() => {
           if (this.find && this.runs.length === 1) this._found = { rx: [], e: [], n: [], from: searchFrom };
         }
         /**
-         * End it. Keeps the taps only if the settled part of training (SETTLE_SAMPLES
-         * after the last run was placed) removed more than
-         * KEEP_DB of what was heard; otherwise they modelled nothing but noise and are
-         * cleared. The replays and that measure run as a job over the samples that follow
-         * (BUDGET); `kept` and `trainedDb` are set when it ends, and `busy` reads true
-         * until then.
+         * End it: keep the taps only if the settled part (SETTLE_SAMPLES after the last
+         * run was placed) removed more than KEEP_DB. The replays run as a job; `kept`
+         * and `trainedDb` are set when it ends, `busy` true until then.
          */
         endTraining() {
           this.adapting = false;
@@ -15657,21 +14848,13 @@ var SynthModemDSP = (() => {
           this._dataSyms = 0;
         }
         /**
-         * §5.4's two roles, as a script of bursts. Each step waits for its own gap and,
-         * where it carries `gate`, for a SIGNAL as well.
-         *
-         * §5.4.2's answer modem transmits the receiver conditioning signal and R1
-         * unprompted, ceases on detecting the call modem's S, and transmits a second
-         * conditioning signal and R3 on detecting R2. §5.4.1's call modem transmits
-         * NOTHING until it "detects an incoming S sequence ... and then seek[s] to detect
-         * at least two consecutive identical 16-bit rate sequences" — so its first
-         * transmission is gated on R1, which is what replaced ORIG_LEAD's fixed 0.60 s.
-         *
-         * Before any of that, the half-duplex opening: the answer modem's AC/CA and the
-         * call modem's AA/CC, with their phase reversals and the NT/MT counts. It is one
-         * 'preface' burst per role, driven symbol by symbol by V32Preface.js; it ends in
-         * a cease, and the call modem's NT becomes the S it sends ahead of its
-         * conditioning signal (§5.4.1: "an S sequence for a period NT").
+         * §5.4's two roles as a script of bursts; each step waits for its gap and,
+         * with `gate`, for a SIGNAL. The answer modem sends conditioning and R1
+         * unprompted, ceases on the call modem's S, and sends conditioning and R3 on R2.
+         * The call modem sends nothing until it has S and two identical rate sequences
+         * (§5.4.1), so its first transmission is gated on R1. Ahead of that, one
+         * 'preface' burst per role (V32Preface.js) ends in a cease; the call modem's NT
+         * becomes the S before its conditioning (§5.4.1).
          */
         _buildConnectScript(role) {
           if (role === "answer") {
@@ -15688,16 +14871,10 @@ var SynthModemDSP = (() => {
           ];
         }
         /**
-         * §5.2's receiver conditioning signal, built in one go because all three segments
-         * are fixed-length: S for 256T, S̄ for 16T, then TRN.
-         *
-         * §5.2.3 initialises the scrambler to all zeros HERE and not before — S and S̄
-         * carry no scrambled bits — and nothing in §5.3 re-initialises it, so the same
-         * register runs on through the rate signals, through E and into the data mode
-         * that follows. §8/V.32bis is the clause that does re-initialise it, and it does
-         * so only for rate renegotiation; that it says so there is why the start-up must
-         * not. The last TRN symbol is kept because §5.3 initialises the rate signal's
-         * differential encoder from it.
+         * §5.2's conditioning signal, all fixed-length: S 256T, S̄ 16T, TRN. §5.2.3
+         * initialises the scrambler here, and nothing in §5.3 does again, so it runs on
+         * through the rate signals, E and data (only §8/V.32bis's renegotiation resets
+         * it). The last TRN symbol seeds the rate signal's differential encoder (§5.3).
          */
         _buildConditioning(rateWhich, preS = 0) {
           const first = !this._condTagged;
@@ -15729,7 +14906,6 @@ var SynthModemDSP = (() => {
             lastRot
           };
         }
-        /** The 16 bits of one rate sequence, scrambled then differentially encoded. */
         /**
          * The start-up segment on the wire now, named as §§5.2-5.3 name it. Read-only.
          * The conditioning signal (S, S̄, TRN) is built as one burst with no per-segment
@@ -15751,6 +14927,7 @@ var SynthModemDSP = (() => {
           if (this.txState === "active") return { phase: 3, signal: "TRN" };
           return null;
         }
+        /** The 16 bits of one rate sequence, scrambled then differentially encoded. */
         _suSequence(bits) {
           const out = [];
           for (let k = 0; k < bits.length; k += 2) {
@@ -15808,14 +14985,9 @@ var SynthModemDSP = (() => {
           }
         }
         /**
-         * Table 6/V.32's 16 bits for one of the three rate signals.
-         *
-         * §5.4.1: "R2 shall exclude rates and operational modes not appearing in the
-         * previously received rate signal R1." §5.4.2: "The data rate ... selected by R3
-         * shall be within those indicated by R2." Both are honoured by intersecting with
-         * what the peer advertised; with one implemented rate the intersection is either
-         * that rate or empty, and an empty one is Table 6's call for a GSTN cleardown,
-         * which is recorded rather than sent as a lie.
+         * Table 6/V.32's 16 bits for one rate signal. R2 excludes what R1 lacked and R3
+         * stays within R2 (§5.4.1, §5.4.2): intersected with the peer's offer. An empty
+         * intersection is Table 6's GSTN cleardown, recorded rather than sent as a lie.
          */
         _rateWord(which) {
           let rates = this._rates;
@@ -15907,12 +15079,9 @@ var SynthModemDSP = (() => {
           return true;
         }
         /**
-         * §5.4's handover out of E. Data mode continues the SAME carrier and the SAME
-         * scrambler; only the number of bits per symbol changes. The differential
-         * quadrant state carries over from E's final symbol, which is the same rule §5.3
-         * states for the rate signal's own encoder ("initialized using the final symbol
-         * of the transmitted TRN segment") applied at the next segment boundary — and it
-         * costs the receiver nothing, since differential decoding needs no initial state.
+         * §5.4's handover out of E: same carrier, same scrambler, more bits per symbol.
+         * The differential state carries over from E's last symbol, as §5.3 has the rate
+         * signal's encoder start from TRN's.
          */
         _enterTxData() {
           this.txPrevY = QUAD_OF_ROT[this._su.lastRot];
@@ -16256,24 +15425,12 @@ var SynthModemDSP = (() => {
           else if (this._retrainAt == null && this._clockRx - this._r1At > R1_PATIENCE * SR) this._beginRetrain("no S after R1");
         }
         /**
-         * §5.2's conditioning signal, received.
-         *
-         * S and S̄ have the SAME differential signature — both alternate by a quarter turn,
-         * since C and D are A and B reversed — so a differential detector cannot separate
-         * them and the reference has to be ABSOLUTE. Two reference points taken from S
-         * give all four states, because A, B, C, D are one rotation orbit: C and D are the
-         * negations of A and B.
-         *
-         * WHICH of the two the even-indexed samples landed on is the question §10.1.3.7
-         * answers for V.34 and that V.32 answers differently: Table 1 makes A → B a +90°
-         * step, so the SIGN of the step inside S names the parity. Getting it wrong is not
-         * a harmless 90° error — it reflects the labelling rather than rotating it, which
-         * negates every differential decode and would leave the rate signal never
-         * conforming.
-         *
-         * The scan is forward-only (`_sRef.idx` only advances) for the reason V90's
-         * `_huntSd` gives: rescanning the buffer on every chunk is quadratic, and with a
-         * one-second answer tone in front of it that is slow enough to look like a hang.
+         * §5.2's conditioning signal, received. S and S̄ have the same differential
+         * signature, so the reference must be absolute: two points from S give all four
+         * states (C, D are −A, −B). Table 1 makes A → B +90°, so the sign of S's step
+         * names which state the even samples hit; wrong, it reflects the labels and every
+         * differential decode is negated. The scan only moves forward: rescanning per
+         * chunk is quadratic, and behind a one-second answer tone looks like a hang.
          */
         _huntStartup() {
           const CONFIRM = 16;
@@ -16411,14 +15568,10 @@ var SynthModemDSP = (() => {
           return this._eq.run((m, half) => this._sym(pos + (m + (half ? 0.5 : 0)) * SPS));
         }
         /**
-         * Confirm this really is S before adopting a reference from it, by what a
-         * linear line leaves of it: S repeats every two symbols, and its two states
-         * are distinct. And what separates it from §5.4's AC, which also alternates:
-         * S's two states are a quarter turn apart, so their mean (the carrier's own
-         * line) stands beside their half-difference (the 600/3000 Hz lines). AC's are
-         * a half turn apart and have no mean. The constant-modulus test this replaced
-         * failed on a tilted line, which weights those lines unequally. The symbols,
-         * or null.
+         * Is this really S? It repeats every two symbols with two distinct states, a
+         * quarter turn apart, so their mean (the carrier line) stands beside their
+         * half-difference; §5.4's AC alternates a half turn and has no mean. A
+         * constant-modulus test failed on a tilted line. The symbols, or null.
          */
         _confirmS(best, count) {
           const sIQ = [];
@@ -16441,20 +15594,11 @@ var SynthModemDSP = (() => {
           return sIQ;
         }
         /**
-         * One classified start-up symbol: track the S / S̄ alternation §5.4 gates on, and
-         * demodulate the differentially encoded bit stream the rate signals ride.
-         *
-         * S alternates between rotations 0 and 1 and S̄ between 2 and 3; TRN is scrambled
-         * and reaches neither for long, which is why an alternation of a minimum LENGTH is
-         * what separates a signal from training that happens to land on two values.
-         *
-         * The descrambler is fed from the differential decode throughout, including
-         * across S, S̄ and TRN's first 256 symbols where those bits are not the
-         * transmitter's scrambler output at all. That is sound and not sloppy: the
-         * descrambler is MULTIPLICATIVE, so 23 correct received bits is all it needs, and
-         * the last of those wrong bits is a thousand symbols before the first rate
-         * sequence. §5.2.3's first 256 states carry only the first bit of each dibit, so
-         * there is no other reading available.
+         * One classified start-up symbol: track the S / S̄ alternation (a minimum run
+         * length tells it from scrambled TRN) and decode the differential bits the rate
+         * signals ride. The descrambler is fed throughout, even across S, S̄ and early
+         * TRN, whose bits are not scrambler output: it is multiplicative, and needs only
+         * 23 right bits, a thousand symbols before the first rate sequence.
          */
         _suSymbol(rot) {
           const p = this._suRx;
@@ -16513,11 +15657,7 @@ var SynthModemDSP = (() => {
         }
         /**
          * §5.4's handover out of E, the mirror of _enterTxData. Nothing is re-acquired:
-         * the timing lock is S's, the channel estimate is S's state A as the channel
-         * presented it, and the descrambler has been running on correct bits since the
-         * first rate sequence. That is what makes the data burst's own preamble — 72
-         * invented symbols of alternating and constant corner points — unnecessary, and
-         * it is gone.
+         * timing, channel estimate and descrambler all carry on from start-up.
          */
         _enterRxData(lastRot, e) {
           const r = this._sRef;
@@ -16544,12 +15684,9 @@ var SynthModemDSP = (() => {
           this._rtWatch = new V32P.RetrainWatch(this.role, SPS);
         }
         /**
-         * §5.4.1: "On detecting an incoming 16-bit E sequence ... After a delay of 128
-         * symbol intervals, it shall apply an ON condition to circuit 109 ... [and] be
-         * ready to transmit data." Ready, and the transmitter's data with it, wait for
-         * that — counted from the FAR end's E. The call modem sends its own E first, so
-         * counting from that one put its first characters on the line while the answer
-         * modem was still in its own 128, which BinModem drops.
+         * §5.4.1: 128 T after the FAR end's E, circuit 109 on and ready to send. Counted
+         * from this end's own E, the call modem's first characters reached a far end
+         * still in its 128, and BinModem dropped them.
          */
         _rxDataSymbol() {
           if (this._rxOpen || ++this._rxDataSyms < E_TO_DATA_SYMBOLS) return;
@@ -16563,16 +15700,14 @@ var SynthModemDSP = (() => {
           this._ready = true;
           this.emit("ready", { bps: this.bps, remoteDetected: true });
         }
-        /**
-         * §5.5's "detection of unsatisfactory signal reception", one data symbol at a
-         * time; on a second of it, start a retrain, offering only the rates the error
-         * leaves room for (§5.4.1: R2 "should also take account of the likely receiver
-         * performance"). 4800 is never given up: it is the rate both ends must have.
-         * True when the retrain has begun and this symbol's processing must stop.
-         */
         _spacingNow() {
           return SPACING[this._dataTcm ? "tcm" : this._dataRate];
         }
+        /**
+         * §5.5's unsatisfactory reception, one data symbol at a time; after a second of
+         * it, retrain offering only the rates the error leaves room for (4800 always).
+         * True when the retrain has begun and this symbol must stop here.
+         */
         _unsatisfactory(xI, xQ, pts, dI, dQ) {
           let d = Math.hypot(xI - dI, xQ - dQ);
           if (pts) for (const q of pts) {
@@ -16589,17 +15724,15 @@ var SynthModemDSP = (() => {
           this._beginRetrain("unsatisfactory");
           return true;
         }
-        /**
-         * §5.5: a retrain. Circuits 107 and 109 stay ON (the note to §5.5.2), so this
-         * class stays ready and the bytes written meanwhile wait; everything the link
-         * learnt is learnt again. The call modem goes straight to AA and the answer
-         * modem to AC, each then proceeding "in accordance with § 5.4.x beginning with
-         * the third paragraph", which is where V32Preface's two machines start.
-         */
         /** The far end is moving through a retrain: its stall clock starts again. */
         _retrainProgress() {
           if (this._retrainAt != null) this._retrainAt = this._clockRx;
         }
+        /**
+         * §5.5: retrain. Circuits 107 and 109 stay ON (note to §5.5.2), so bytes
+         * written meanwhile wait. Call modem to AA, answer modem to AC, then §5.4.x
+         * "beginning with the third paragraph", where V32Preface's machines start.
+         */
         _beginRetrain(why) {
           this.retrains = (this.retrains || 0) + 1;
           this._retrainAt = this._clockRx;
@@ -17139,16 +16272,10 @@ var SynthModemDSP = (() => {
         };
       }
       var CONFIGS = {
-        // The four configurable top rates, written out as they always were and held
-        // against framingFor() below; RATE_CONFIGS has the whole ladder.
+        // The four top rates, held against framingFor(); RATE_CONFIGS has the ladder.
         "19200/2400": { sRate: 2400, bitRate: 19200, frameBits: 64, kShell: 28, mRings: 12 },
         "28800/3200": { sRate: 3200, bitRate: 28800, frameBits: 72, kShell: 28, mRings: 12 },
-        // 31200/3200: near drop-in on the proven 3200 front-end — larger 1280-pt
-        // constellation, still constant-b (all-high SWP), no frame switching.
         "31200/3200": { sRate: 3200, bitRate: 31200, frameBits: 78, kShell: 26, mRings: 10 },
-        // 33600/3429: the top V.34 rate. Needs the 3429 front-end (2.33 SPS, 1959 Hz)
-        // AND §8.2 frame switching (SWP=14A5 ⇒ mixed b/b−1 frames). b here is the HIGH
-        // frame bit count (79); low frames carry 78 via the §9.3.1 forced-0 shell bit.
         "33600/3429": { sRate: 3429, bitRate: 33600, frameBits: 79, kShell: 27, mRings: 11, swp: 5285 }
       };
       var RATE_CONFIGS = {};
@@ -17314,13 +16441,7 @@ var SynthModemDSP = (() => {
       }
       var NO_RINGS = [[0, 0], [0, 0], [0, 0], [0, 0]];
       var V34Coder = class {
-        /**
-         * @param {object} cfg  makeConfig's
-         * @param {object} [tx] what the far end's MP selected for this transmitter:
-         *   code 16|32|64, nonlinear (Θ = 0.3125), precoding [[re, im] ×3] in 2⁻¹⁴.
-         *   Expanded shaping is the config's own (makeConfig's `expanded`). With all at
-         *   their defaults the original §9 path runs unchanged.
-         */
+        /** tx: the far end's MP for this transmitter: code, nonlinear (Θ 0.3125), precoding (2⁻¹⁴). */
         constructor(cfg, tx = {}) {
           this.cfg = cfg;
           this.code = tx.code || 16;
@@ -17338,10 +16459,7 @@ var SynthModemDSP = (() => {
           }
           this.reset();
         }
-        // §10.1.3.1: "Prior to transmission of B1, the scrambler, trellis encoder,
-        // differential encoder, and the precoding filter tap delay line are initialized
-        // to zeroes" — and B1's first mapping frame is time index i = 0 (§8), which is
-        // what the 4D counter m = 4i + j counts from.
+        // §10.1.3.1: all zeroed before B1, whose first frame is i = 0 (§8).
         reset() {
           this.zPrev = 0;
           this.conv = 0;
@@ -17408,10 +16526,7 @@ var SynthModemDSP = (() => {
           }
           return pts;
         }
-        // high=true → b data bits (K shell bits); high=false → b−1 data bits, with a
-        // forced 0 inserted as the top shell bit (§9.3.1) so the shell mapper still sees
-        // K bits. `bits` therefore has length bitsForFrame(idx): K+4·groupBits (high) or
-        // (K−1)+4·groupBits (low). The I/Q parser and constellation are identical.
+        // A low frame (high=false) takes b−1 bits; the forced-0 top shell bit is added here.
         encodeFrame(bits, high = true) {
           if (!this.plain) return this._encodeFrameFull(bits, high);
           const cfg = this.cfg, K = cfg.kShell, q = cfg.qBits, RS = cfg.ringSize;
@@ -18493,9 +17608,7 @@ var SynthModemDSP = (() => {
       var P2 = require_V34Phase2();
       var config = require_config();
       var RF = {
-        // span 24, as 3200's: at 10 the truncated filter left 2400's receiver at ten times
-        // the training error of the other two rates against BinModem (10⁻³ against 10⁻⁴),
-        // which its rate rule then paid for at two rungs; a longer equaliser made it worse.
+        // span 24: at 10, 2400's training error against BinModem was ten times the others'.
         2400: { a: 1, c: 1, d: 3, e: 4, high: true, rolloff: 0.25, span: 24 },
         3200: { a: 4, c: 3, d: 3, e: 5, high: true, rolloff: 0.2, span: 24 },
         3429: { a: 10, c: 7, d: 4, e: 7, high: true, rolloff: 0.14, span: 32 }
@@ -19054,23 +18167,10 @@ var SynthModemDSP = (() => {
           this._resetRx();
         }
         /**
-         * Which of S's two points the timing lock landed on — and it matters, because the
-         * two answers are not related by a rotation.
-         *
-         * The reference is taken from S by parity: one mean is "the even-index symbol",
-         * the other "the odd-index one". Nothing in that says WHICH of S's two points is
-         * which, and the two hypotheses differ by a REFLECTION (label = 3 − true), not by
-         * a rotation. A reflection leaves S and S̄ perfectly recognisable — both are still
-         * alternations, which is why the detector that item 1 needed never noticed — but
-         * it NEGATES every differential decode, so J, J′ and Ja come out as In′ = −In and
-         * no frame sync is ever found.
-         *
-         * §10.1.3.7 supplies the disambiguator: "Signal S̄ shall begin with the
-         * transmission of point 0 rotated by 180 degrees." So the first symbol of a
-         * confirmed S̄ run is rotation 2 by definition. Its LABEL is therefore 2 if the
-         * lock was even and 1 if it was odd, and that single comparison settles the
-         * labelling for the rest of Phase 3. The decoder is restarted at the same moment,
-         * because everything it produced before this point was read off the wrong map.
+         * Which of S's two points the timing lock took. The two hypotheses differ by a
+         * reflection, which leaves S and S̄ recognisable but negates every differential
+         * decode (J never syncs). §10.1.3.7: S̄ begins with point 0 rotated 180°, so its
+         * first symbol's label settles it; the decoder restarts then.
          */
         _resolveP3Parity(p) {
           if (p.parityKnown) return;
@@ -19097,73 +18197,23 @@ var SynthModemDSP = (() => {
             dec: new P3.JDecoder(),
             des3: new Array(23).fill(0),
             bits: [],
-            // Total bits dropped off the FRONT of `bits`, by the cap below or by a
-            // consumer taking a sequence out of it. A hunt keeps an absolute cursor and
-            // subtracts this, so trimming the ring cannot make it skip a position.
+            // Bits dropped off the front, by the cap or a consumer.
             trimmed: 0
           };
         }
-        /**
-         * The echo canceller, and the receiver idling through this end's own training.
-         * ON by default, whatever the line: a real modem runs both on every call. The
-         * canceller needs receive sample n to have arrived as transmit sample n left; a
-         * lockstep line gives that, and in ModemDSP ClockPair.js does. Off only for a
-         * negative control.
-         */
+        /** The echo canceller and the receiver's idling through our training: on, as a real modem's. Off for negative controls. */
         setEchoCanceller(on) {
           this._ecOn = !!on;
         }
-        /**
-         * Handshake tells us a genuine V.8 exchange (ANSam/CM/JM/CJ) already ran.
-         * The answerer's ANSam has therefore been heard and this class must not emit
-         * its own 2100 Hz answer tone on top of it — a second tone lands during the
-         * peer's post-CJ training and trips its energy-onset acquisition.
-         */
+        /** V.8 ran, so no answer tone of ours: a second one trips the peer's acquisition after CJ. */
         setV8Complete(done) {
           if (!done) return;
           this._connectQ = this._connectQ.filter((step) => step.kind !== "tone");
         }
         /**
-         * Which side of §11.3's Phase 3 this modem plays, independently of its V.34 role.
-         *
-         * V.34 gives the leading part to the answer modem (§11.3.1.2.1) and the gated part
-         * to the call modem (§11.3.1.1.1). V.90 swaps it: §9.3.2.1 gives the ANALOGUE
-         * modem — which is V.90's originate side, and the side that runs this class — the
-         * same "silence for 70 ± 5 ms, signal S for 128T and signal S̄ for 16T" the V.34
-         * answer modem has. The digital modem is not a V.34 transmitter at all; it answers
-         * with Sd on the PCM side, so there is no S here for the analogue modem to wait
-         * for and a gated originate would sit out its whole timeout.
-         *
-         * Call before the first generateAudio(); it rebuilds the connect script.
-         */
-        /**
-         * Whether this instance runs a Phase 2 at all.
-         *
-         * Nothing in this build turns it off any more: V.90 used to, because §9.2 was a
-         * procedure this class did not have, and now it runs §9.2 here through
-         * `setPhase2Profile` instead. The switch stays because "start at Phase 3" is a
-         * real thing to ask of this class — it is what a retrain wants — and because
-         * turning it off is how the V.34 start-up was reached before Phase 2 existed.
-         * Call before the first generateAudio(); it rebuilds the connect script.
-         */
-        /**
-         * §11.2's two parts, named by the tone each transmits rather than by the role.
-         *
-         * The call modem transmits tone B and INFO0c; the answer modem transmits tone A
-         * and INFO0a. That is a property of the PART, not of who dialled — and §9.2/V.90
-         * hands the parts to the other pair of modems: its digital modem plays the part
-         * V.34 gives the call modem and its ANALOGUE modem, which is V.90's originate
-         * side, plays the answer modem's. Keying the step lists, the carriers and the
-         * peer's tone on the part rather than on `role` is what lets one machine run both
-         * procedures, which is honest rather than merely convenient: §9.2's clauses are
-         * §11.2's clauses with the two modems renamed, down to every duration and every
-         * recovery bound.
-         *
-         * `peerInfo0` and `peerInfo1` are the specs this modem RECEIVES. They are part of
-         * the profile because V.90's sequences are not V.34's — INFO0d is thirteen bits
-         * longer than INFO0a, and a V.90 INFO1a is Table 10's fields in Table 16's frame,
-         * so a receiver that hunted the wrong spec would get a passing CRC and wrong
-         * values rather than a failure.
+         * §11.2's two parts are named by the tone each sends, not by the role: V.90 (§9.2)
+         * gives its analogue modem, the caller, the answer modem's part. `peerInfo0/1` are
+         * what this modem receives (V.90's differ: a wrong spec passes its CRC with wrong values).
          */
         _defaultPhase2Profile(part) {
           const toneA = (part || (this.role === "answer" ? "toneA" : "toneB")) === "toneA";
@@ -19176,25 +18226,14 @@ var SynthModemDSP = (() => {
             settle: null
           };
         }
-        /**
-         * Run §9.2/V.90's Phase 2 on §11.2's machine, or any part of it.
-         *
-         * Given before the first generateAudio(). What a caller supplies is the part, the
-         * two sequences it transmits, the two it receives, and — because Table 10 carries
-         * fields Table 16 does not — what to do with the peer's INFO1 once it arrives.
-         */
+        /** §9.2/V.90's Phase 2 on §11.2's machine. Before the first generateAudio(). */
         setPhase2Profile(profile) {
           this._p2Profile = { ...this._defaultPhase2Profile(profile.part), ...profile };
           this._v90Up = true;
           this._p2 = this._newP2();
           this._noRetrain = true;
         }
-        /**
-         * This modem's own INFO0, for a caller that builds a longer one around it.
-         * Table 7/V.90's first fourteen capability fields are Table 14/V.34's, and they
-         * describe the V.34 mode this build would fall back to — so V90.js asks for them
-         * here rather than deciding them a second time.
-         */
+        /** Our INFO0 for V90.js: Table 7/V.90's first fourteen fields are Table 14/V.34's. */
         phase2Info0Bits() {
           return this._info0Bits();
         }
@@ -19202,50 +18241,21 @@ var SynthModemDSP = (() => {
         get phase2Complete() {
           return !!(this._p2 && this._p2.settled);
         }
-        /**
-         * Whether the procedure is running RIGHT NOW — begun and not yet settled.
-         *
-         * Not the same question as `!phase2Complete`, and the difference is load-bearing
-         * for V90.js: an instance that has never generated a sample has not completed
-         * Phase 2 either, and a caller that routes its received audio on the negation
-         * would starve a receiver that is only ever a receiver. `v90test`'s
-         * acquisition-from-every-phase section is exactly that receiver.
-         */
+        /** Begun and not settled. Not !phase2Complete: one never started has not completed either. */
         get phase2Active() {
           return !!(this._p2Started && this._p2 && !this._p2.settled);
         }
-        /**
-         * The signal this modem is transmitting right now, as the Recommendation names
-         * it. Read-only instrumentation for the UI: it inspects state the transmitter
-         * already keeps and never sets any, so it cannot perturb a procedure whose
-         * timing is load-sensitive. `null` means "nothing worth naming".
-         *
-         * The names are the clauses' own — 'INFO0a', 'L1', 'MP', 'E' — because the step
-         * list and the Phase 3 stage machine were written against those clauses. What
-         * they are called for a human is the caller's business, not this module's.
-         */
-        /**
-         * Whether data is crossing the line now: false from a retrain's start until the
-         * far end's B1 has been received again. V.42 suspends its timers through it.
-         */
+        /** Data crossing the line: false from a retrain's start to the far end's B1 (V.42 suspends its timers). */
         get carrying() {
           return this._ready && !this._retraining;
         }
-        /**
-         * Begin a retrain from data mode (§11.5.1.1, §11.5.2.1). False, and nothing
-         * done, outside data mode or on an instance that runs another Recommendation's
-         * Phase 2 (V.90's), whose retrain is that Recommendation's.
-         */
+        /** A retrain from data mode (§11.5.1.1, §11.5.2.1); false outside it or with V.90's Phase 2. */
         retrain() {
           if (!this._ready || this._retraining || this._noRetrain) return false;
           this._beginRetrain("asked");
           return true;
         }
-        /**
-         * Begin a rate renegotiation from data mode (§11.6.1.1), offering to receive at
-         * most `maxBps` (the configured rate if not given) and no more than this end's
-         * receiver now holds. False, and nothing done, where retrain() would be.
-         */
+        /** A renegotiation (§11.6.1.1) to receive at most `maxBps` and what our receiver holds. */
         renegotiate(maxBps) {
           if (!this._ready || this._retraining || this._noRetrain) return false;
           this._beginReneg(true, maxBps);
@@ -19253,10 +18263,7 @@ var SynthModemDSP = (() => {
           this._renegTx();
           return true;
         }
-        /**
-         * The fastest rate the data-mode error so far leaves room for (see _rxCap),
-         * with its error at most `margin` of the bound.
-         */
+        /** The fastest rate the data-mode error leaves room for, within `margin` of the bound. */
         _dataCap(margin = 1) {
           const cur = this._rxD;
           const eps = 2 * (this._rxErrSlow || 0) / (cur.meanE || 1);
@@ -19266,10 +18273,8 @@ var SynthModemDSP = (() => {
           return best;
         }
         /**
-         * §11.6: TRN, MP, MP′ and E again, from data mode, in the 4-point form; no
-         * Phase 2, no PP. Both ends send S for 128T and S̄ for 16T first — the initiator
-         * at once (§11.6.1.1.1), the responder on the initiator's S-to-S̄
-         * (§11.6.1.2.2) — and each enters data at the other's B1.
+         * §11.6: S, S̄, TRN, MP, MP′, E in the 4-point form, no Phase 2 or PP: the initiator
+         * at once (§11.6.1.1.1), the responder on its S-to-S̄ (§11.6.1.2.2).
          */
         _beginReneg(initiating, maxBps) {
           this.renegotiations = (this.renegotiations || 0) + 1;
@@ -19286,11 +18291,7 @@ var SynthModemDSP = (() => {
           this._mpScan = 0;
           this._rate = this._configuredRate;
         }
-        /**
-         * This end's S, S̄, TRN, MP: Phase 4's tail, taken up inside the data burst. The
-         * carrier and the symbol clock carry on: the far end's data receiver is what
-         * finds S, and a burst begun afresh would put both somewhere it has not tracked.
-         */
+        /** Our S, S̄, TRN, MP inside the data burst: carrier and symbol clock carry on. */
         _renegTx() {
           this._reneg.txStarted = true;
           if (this.txFrame && this.txFrame.length === 10) {
@@ -19316,10 +18317,7 @@ var SynthModemDSP = (() => {
           this._p3HeadRemaining = 0;
           this._p3Active = true;
         }
-        /**
-         * The far end's S, found inside data mode: the receiver takes it as Phase 4's
-         * burst, from the equaliser it has (the line is the one it was trained on).
-         */
+        /** The far end's S in data mode, taken as Phase 4's burst on the equaliser we have. */
         _renegRx() {
           this._reneg.rxStarted = true;
           this._ppTaps = Float64Array.from(this._eq.w);
@@ -19342,12 +18340,8 @@ var SynthModemDSP = (() => {
           this.rxOn = true;
         }
         /**
-         * §11.5: silence for 70 ms, then this modem's tone, and Phase 2 from §11.2.1.1.3
-         * (call modem) or §11.2.1.2.3 (answer modem), the INFO0s already exchanged. The
-         * initiating and responding clauses enter at the same step: the call modem's tone
-         * B waits for tone A's reversal either way, and the answer modem's tone A for
-         * tone B held 50 ms. Everything Phases 2 to 4 learnt is learnt again, the rate
-         * included; bytes written meanwhile wait.
+         * §11.5: 70 ms of silence, our tone, then Phase 2 from §11.2.1.1.3 / §11.2.1.2.3
+         * with the INFO0s kept. Everything after is learnt again; bytes written wait.
          */
         _beginRetrain(why) {
           this.retrains = (this.retrains || 0) + 1;
@@ -19403,11 +18397,8 @@ var SynthModemDSP = (() => {
           this._ecState = "before";
         }
         /**
-         * A start-up recovery bound expired, and §11.3.2 / §11.4.2 answer it with a
-         * retrain (§11.5.1.1, §11.5.2.1). Scheduled for the next block, not begun inside
-         * the symbol being built. Only once Phase 2 has run (its INFO0s are what a
-         * retrain keeps), and at most START_RETRAINS in a row; past that, and on an
-         * instance running another Recommendation's Phase 2, the call proceeds as it did.
+         * A start-up bound expired: §11.3.2 / §11.4.2 retrain, on the next block. Only after
+         * Phase 2 and at most START_RETRAINS in a row; else (and under V.90) go on.
          */
         _startupTimeout(what) {
           if (this._pendingRetrain) return true;
@@ -19425,6 +18416,7 @@ var SynthModemDSP = (() => {
           if (!this._rtw) this._rtw = retrainWatch(this.role === "answer" ? P2.TONE_B_HZ : P2.TONE_A_HZ);
           return this._rtw(x);
         }
+        /** The signal now being sent, by the clauses' names; read-only, for the UI. */
         describe() {
           if (this._p3Active) {
             const st = this._p3 && this._p3.stage;
@@ -19441,14 +18433,11 @@ var SynthModemDSP = (() => {
           if (this.txMode === "tone") return { phase: 1, signal: "ANS" };
           return null;
         }
-        /**
-         * The silence before Phase 2's own, in ms: V.8's post-CJ silence when the
-         * handshake hands this class the line at CJ so that its receiver hears the far
-         * end's INFO0 from there (§11.2.1.1.1, §11.2.1.2.1). Before the first burst.
-         */
+        /** V.8's post-CJ silence, in ms, when the line is ours from CJ (§11.2.1.1.1, §11.2.1.2.1). */
         setLeadSilence(ms) {
           this._leadSilence = Math.round(ms * SR / 1e3);
         }
+        /** Whether a Phase 2 runs (off: start at Phase 3). Rebuilds the connect script. */
         setPhase2Enabled(on) {
           this._phase2Enabled = !!on;
           if (!on) this._noRetrain = true;
@@ -19456,26 +18445,21 @@ var SynthModemDSP = (() => {
           this._connectQ = this._buildConnectScript(this.role);
           if (!hadTone) this._connectQ = this._connectQ.filter((s) => s.kind !== "tone");
         }
-        /** Transmit Phase 2 and then nothing. See _buildConnectScript. */
-        /**
-         * Choose the scrambler polynomials by NAME rather than by role. Clause 7 gives
-         * the call modem GPC and the answer modem GPA, which is what the constructor
-         * picks; V.90 assigns them by modem type instead (§5.3/V.90: the digital modem
-         * uses GPC; §6.5/V.90: the analogue modem uses GPA), and its analogue modem is
-         * the CALLER, so role and polynomial disagree there.
-         */
+        /** Scramblers by name: V.90 assigns them by modem type (§5.3, §6.5), not role. */
         setScramblers(tx, rx) {
           const TAP = { GPC: 17, GPA: 4 };
           if (!(tx in TAP) || !(rx in TAP)) throw new Error(`setScramblers: ${tx}/${rx}`);
           this._txTap = TAP[tx];
           this._rxTap = TAP[rx];
         }
+        /** Transmit Phase 2 and then nothing (V.90's digital modem). */
         setPhase2Only(on) {
           this._phase2Only = !!on;
           const hadTone = this._connectQ.some((s) => s.kind === "tone");
           this._connectQ = this._buildConnectScript(this.role);
           if (!hadTone) this._connectQ = this._connectQ.filter((s) => s.kind !== "tone");
         }
+        /** §9.3.2.1/V.90: the analogue modem takes the answer modem's Phase 3 lead. */
         setPhase3Lead(lead) {
           this._v90Lead = !!lead;
           const hadTone = this._connectQ.some((s) => s.kind === "tone");
@@ -19488,11 +18472,7 @@ var SynthModemDSP = (() => {
         get bps() {
           return this._rate;
         }
-        /**
-         * V.42 (vendor/src/ec): while a link is set, data-mode bits come from and go to
-         * it — the error-control stack's synchronous stream — in place of start-stop
-         * characters; null puts the characters back.
-         */
+        /** V.42's synchronous bit stream in place of start-stop characters; null puts them back. */
         setBitLink(link) {
           this._link = link || null;
         }
@@ -19533,17 +18513,10 @@ var SynthModemDSP = (() => {
           this.txFrameIdx = 0;
         }
         /**
-         * §11.3's and §11.4's two roles.
-         *
-         * The answer modem leads Phase 3 on a timer the Recommendation gives it (70 ± 5
-         * ms, §11.3.1.2.1), repeats J until the call modem's S-to-S̄ transition and falls
-         * silent (§11.3.1.2.4). Its Phase 4 is a second transmission, begun on the call
-         * modem's J: S for 128T, S̄ for 16T, TRN, MP, MP′, E (§11.4.1.2.1). The call modem
-         * is "initially silent" (§11.3.1.1.1) and transmits its Phase 3 only "after
-         * receiving J" (§11.3.1.1.3) — `gate: 'j'` — then carries on without a break into
-         * Phase 4: J until the answer modem's S followed by S̄, J′, TRN, MP, MP′, E
-         * (§11.4.1.1). Each end's data mode follows its E in the same transmission, B1
-         * first. Every gate is satisfied by the receiver, not by a sample count.
+         * §11.3/§11.4: the answer modem leads Phase 3 (§11.3.1.2.1), repeats J until the call
+         * modem's S-to-S̄, then sends Phase 4 on its J (§11.4.1.2.1). The call modem is
+         * silent until J (`gate: 'j'`, §11.3.1.1.3) and runs on into Phase 4 (§11.4.1.1).
+         * Every gate is the receiver's.
          */
         _buildConnectScript(role) {
           const p2 = this._phase2Enabled === false ? [] : [{ kind: "phase2", gap: 0 }];
@@ -19567,16 +18540,8 @@ var SynthModemDSP = (() => {
           ];
         }
         /**
-         * Phase 3 in §11.3's order: S, S̄, [MD, S, S̄], PP, TRN, J × n, J′.
-         *
-         * J′ sits at the tail because §11.4.1.1.1 is where it belongs — "the call modem
-         * shall stop sending J sequences, ... transmit one J′ sequence, and then transmit
-         * signal TRN" — so J′ is the handoff out of Phase 3 into the call modem's Phase 4.
-         *
-         * The scrambler is `scr3`, its own register. §10.1.3.8 requires it initialized to
-         * zero before TRN specifically, and the data path resets `scr` when data begins;
-         * sharing one register would make the data path's state depend on how many Phase
-         * 3 symbols happened to be sent. Same split, for the same reason, as V90.js.
+         * Phase 3 in §11.3's order: S, S̄, [MD, S, S̄], PP, TRN, J × n, J′ (§11.4.1.1.1).
+         * `scr3` is its own register, zeroed before TRN (§10.1.3.8).
          */
         _buildPhase3() {
           if (this._txEmph) this._txEmph.armed = true;
@@ -19619,13 +18584,9 @@ var SynthModemDSP = (() => {
           this._p3HeadRemaining = this.txSyms.length - headStart;
         }
         /**
-         * One symbol of Phase 3's signal-gated tail, or null when the tail is finished.
-         *
-         * Plain V.34 runs the `j` / `jprime` stages and stops. V.90's analogue modem
-         * replaces them through setPhase3Tail(): §8.3.1's Ja, then the S / S̄ / SCR
-         * placement §9.3.2.7 to §9.3.2.10 defines. Both drive the same encoder and the
-         * same scrambler, because §8.3.1 says Ja's modulation IS 10.1.3.3/V.34's and
-         * §8.3.5 says SCR's differential encoder is not reinitialised.
+         * One symbol of Phase 3's signal-gated tail, or null when it is done. V.90's analogue
+         * modem replaces the J stages (setPhase3Tail) on the same encoder and scrambler
+         * (§8.3.1, §8.3.5).
          */
         _p3Next() {
           const p3 = this._p3;
@@ -19666,31 +18627,17 @@ var SynthModemDSP = (() => {
             }
           }
         }
-        /**
-         * The tail's stage transitions. Returns false when the tail is over.
-         *
-         * Every gate here is a predicate the owner supplies, and each one names the
-         * clause it implements. Where a gate's signal does not come, a recovery
-         * deadline from the same clause ends the stage instead, because retrains are not
-         * implemented.
-         */
+        /** The tail's transitions; false when over. Each gate is a clause's signal, with its deadline behind it. */
         _p3Advance(p3, t) {
           switch (p3.stage) {
-            // ── Plain V.34, the answer modem: J until the call modem's S-to-S̄ ───────
-            // §11.3.1.2.4: "After transmitting signal TRN, the modem shall send sequence J
-            // and condition its receiver to detect signal S and the S-to-S̄ transition.
-            // After detecting the S-to-S̄ transition, the modem shall transmit silence."
+            // ── Plain V.34, answer modem: §11.3.1.2.4, J until the S-to-S̄ transition, then silence.
             case "j-answer":
               if (p3.reps >= P4_SEQ_MIN_REPS && (this.p3.sbarCount >= 1 || p3.reps >= this._jCap())) return false;
               p3.reps++;
               p3.bits = P3.jPattern(4);
               return true;
-            // ── Plain V.34, the call modem: J until the answer modem's Phase 4 S ──────
-            // §11.3.1.1.7: "After transmitting signal TRN, the modem shall send sequence J
-            // and condition its receiver to detect signal S." §11.4.1.1.1: "After detecting
-            // S followed by S̄, the call modem shall stop sending J sequences ..., transmit
-            // one J′ sequence, and then transmit signal TRN." The answer modem's Phase 3
-            // carried the first S-to-S̄ this receiver saw; its Phase 4 carries the second.
+            // ── Plain V.34, call modem: §11.3.1.1.7, J until the answer modem's Phase 4 S
+            // and S̄ (its second S-to-S̄), then J′ and TRN (§11.4.1.1.1).
             case "j":
               if (p3.reps >= P4_SEQ_MIN_REPS && (this.p3.sbarCount > this._ppSbar() || p3.reps >= this._jCap())) {
                 if (this.p3.sbarCount <= this._ppSbar() && this._startupTimeout("Phase 4 S")) {
@@ -19708,20 +18655,9 @@ var SynthModemDSP = (() => {
               p3.bits = P3.jPrimePattern();
               p3.stage = "p4-trn";
               return true;
-            // ── Phase 4 (§11.4), on §10.1.3.9's own modulation ──────────────────────
-            // MP used to be packed into bytes and carried by the DLE control channel on
-            // the established link, which put a start-up sequence inside data mode. It is
-            // the same bits; what moved is that they now ride the chain J rides — two
-            // scrambled bits per 2D symbol interval, differentially encoded, which is
-            // §10.1.3.9's 4-point form and is what this modem's J advertises.
-            //
-            // §11.4.1.1.1: "... transmit one J′ sequence, and then transmit signal TRN."
-            // §10.1.3.9 initialises the differential encoder from that TRN's final symbol,
-            // which is why the encoder is rebuilt here rather than carried over from J′.
-            // §10.1.3.8: TRN, MP, MP′ and E go "in a 4- or 16-point 2D constellation
-            // depending on the signal J" — the FAR end's J, which requests the size this
-            // end is to transmit them in (§10.1.3.3). "The scrambler is initialized to zero
-            // prior to transmission of the TRN signal."
+            // ── Phase 4 (§11.4) on §10.1.3.9's modulation. The encoder restarts from TRN's
+            // last symbol; the size is the far end's J's request (§10.1.3.8); the scrambler
+            // is zeroed before TRN.
             case "p4-trn": {
               if (!p3.reneg) this._p4Reached = true;
               p3.size16 = this._peerJ === 16 && !p3.reneg;
@@ -19751,10 +18687,8 @@ var SynthModemDSP = (() => {
               p3.mpReps = 0;
               return true;
             }
-            // §11.4.1.1.2 / §11.4.1.2.2: MP until the far end's MP has been received, then
-            // MP′ — "MP sequences with the acknowledge bit set" — and §11.4.1.1.3 /
-            // §11.4.1.2.3: MP′ until the far end's MP′ or E, then "a single 20-bit E
-            // sequence". After E comes B1 and data mode (§11.4.1.1.4).
+            // §11.4.1.1.2–.3 / §11.4.1.2.2–.3: MP until the far MP, MP′ until its MP′ or E,
+            // then one E, B1 and data (§11.4.1.1.4).
             case "p4-mp":
               if (p3.mpReps >= P4_SEQ_MIN_REPS && (this.peerMP || p3.mpReps >= this._p4Cap(this._mpBits(false).length))) {
                 if (!this.peerMP && this._startupTimeout("MP")) {
@@ -19788,11 +18722,8 @@ var SynthModemDSP = (() => {
               return true;
             case "b1":
               return ENTER_DATA;
-            // ── V.90 analogue modem, §9.4.2 ─────────────────────────────────────────
-            // §8.5.2 points CP at §10.1.3.9/V.34, so CP is this same chain carrying Table
-            // 14/V.90's bits instead of Table 20/V.34's. §9.4.2.1 sends CPt until the
-            // digital modem's R-to-R̄i transition, and §8.6.4's NOTE is why that gate is a
-            // POLARITY CHANGE rather than a sign pattern: R̄ inverts R at every position.
+            // ── V.90 analogue modem, §9.4.2: CP on §10.1.3.9's chain (§8.5.2). CPt until the
+            // R-to-R̄i transition, a polarity change (§8.6.4's NOTE).
             case "p4-cpt":
               if (this._p4.rbarSeen()) {
                 p3.stage = "p4-cp";
@@ -19801,9 +18732,7 @@ var SynthModemDSP = (() => {
               }
               p3.bits = this._p4.cptBits();
               return true;
-            // §9.4.2.3 — CP "after receiving the digital modem's MP sequence"; §9.4.2.4 —
-            // CP′ until an MP′ or an Ed comes back, then §8.5.3's E. Both are the far end's
-            // signals, with the cap behind them so a lost sequence degrades to a connect.
+            // §9.4.2.3–.4: CP after the far MP, CP′ until MP′ or Ed, then E (§8.5.3).
             case "p4-cp":
               if (p3.mpReps >= P4_SEQ_MIN_REPS && (this._p4.mpSeen() || p3.mpReps >= P4_MP_MAX_REPS)) {
                 p3.stage = "p4-cpprime";
@@ -19821,10 +18750,7 @@ var SynthModemDSP = (() => {
               p3.mpReps++;
               p3.bits = this._p4.cpBits(true);
               return true;
-            // ── V.90 analogue modem (§9.3.2) ────────────────────────────────────────
-            // §8.3.1: "Sequence Ja consists of repetitions of the DIL descriptor...
-            // Transmission of sequence Ja may be terminated without completing the final
-            // DIL descriptor." §9.3.2.4 terminates it on the Sd-to-S̄d transition.
+            // ── V.90 analogue modem (§9.3.2): Ja (§8.3.1) until the Sd-to-S̄d transition (§9.3.2.4).
             case "ja":
               if (t.sbarD()) {
                 p3.stage = "ja-silence";
@@ -19832,15 +18758,10 @@ var SynthModemDSP = (() => {
               }
               p3.bits = t.jaBits;
               return true;
-            // §9.3.2.4: "After detecting the Sd-to-S̄d transition, the analogue modem
-            // shall terminate Ja and transmit silence." The burst ends here and the
-            // owner restarts Phase 3 at the 's-hold' stage once Jd has been received —
-            // silence inside a continuous burst would be a gap the far end reads as the
-            // end of the signal, which on this transport it is.
+            // §9.3.2.4: silence. The burst ends; the owner restarts at 's-hold' once Jd is in.
             case "ja-silence":
               return false;
-            // §9.3.2.7: "After receiving Jd ... shall then begin transmitting signal S
-            // and condition its receiver to detect J′d." Open-ended: S until J′d.
+            // §9.3.2.7: S until J′d.
             case "s-hold":
               if (t.jprimeD()) {
                 p3.stage = "sbar-after-jprime";
@@ -19848,16 +18769,12 @@ var SynthModemDSP = (() => {
               }
               p3.run = P3.buildS(P3.S_SYMBOLS);
               return true;
-            // §9.3.2.8: "After detecting J′d, the analogue modem shall transmit S̄ for
-            // 16T." Then DIL is received, or Phase 4 if none was requested.
+            // §9.3.2.8: S̄ for 16T, then DIL (or Phase 4).
             case "sbar-after-jprime":
               p3.run = P3.buildSbar();
               p3.stage = t.dilRequested ? "scr" : "end";
               return true;
-            // §9.3.2.9: "During the reception of DIL the analogue modem shall transmit
-            // either silence or SCR at its discretion." SCR is taken — the NOTE under
-            // §8.3.1 recommends it ("to maintain line energy"), and silence here would
-            // drop the far end's carrier detect on a link whose only energy is ours.
+            // §9.3.2.9: SCR during DIL, as §8.3.1's NOTE recommends (line energy).
             case "scr":
               if (t.dilDone()) {
                 p3.stage = "s-terminate";
@@ -19865,16 +18782,12 @@ var SynthModemDSP = (() => {
               }
               p3.run = [P3.scrSymbol((b) => this._scramble3(b), p3.enc)];
               return true;
-            // §9.3.2.10: "the analogue modem shall again transmit signal S for 128T
-            // followed by S̄ for 16T. This indicates to the digital modem that the
-            // analogue modem has received enough of the DIL sequence."
+            // §9.3.2.10: S 128T and S̄ 16T: enough DIL received.
             case "s-terminate":
               p3.run = P3.buildS();
               p3.stage = "sbar-terminate";
               return true;
-            // §9.4.2.1 — Phase 4 follows the terminating S̄ directly; there is no TRN
-            // between them, so CP's differential encoder carries on from Phase 3's, which
-            // is what §8.3.5 already does for SCR.
+            // §9.4.2.1: Phase 4 follows directly, CP's encoder carrying on (as §8.3.5 for SCR).
             case "sbar-terminate":
               p3.run = P3.buildSbar();
               p3.stage = this._p4 ? "p4-cpt" : "end";
@@ -19891,20 +18804,12 @@ var SynthModemDSP = (() => {
         _jCap() {
           return Math.ceil((J_DEADLINE_S + this._rtdS()) * BAUD / (P3.J_BITS / 2));
         }
-        /**
-         * Repetitions of a Phase 4 sequence of `bits` bits that fit in §11.4.2's deadline
-         * for E — 2500 ms plus the round trips — at the size this end is transmitting.
-         */
+        /** Repetitions of a `bits`-long Phase 4 sequence inside §11.4.2's deadline for E. */
         _p4Cap(bits) {
           const perSym = this._p3 && this._p3.size16 ? 4 : 2;
           return Math.ceil((P4_DEADLINE_S + 3 * this._rtdS()) * BAUD / (bits / perSym));
         }
-        /**
-         * V.90's analogue modem replaces V.34's J tail with §8.3.1's Ja and the S / S̄ /
-         * SCR placement of §9.3.2.7 to §9.3.2.10. `first` names the stage a (re)started
-         * Phase 3 burst begins its tail at, because §9.3.2.4's silence genuinely divides
-         * the analogue modem's Phase 3 into two transmissions.
-         */
+        /** V.90's analogue Phase 3 tail (§8.3.1, §9.3.2.7–.10); `first` is a restarted burst's stage. */
         setPhase3Tail(tail) {
           this._p3Tail = tail;
           if (!tail || !tail.resumeAt) return;
@@ -19913,30 +18818,15 @@ var SynthModemDSP = (() => {
           if (at < 0) return;
           this._connectQ.splice(at + 1, 0, { kind: "phase3-resume", gap: 0, gate: "jd" });
         }
-        /**
-         * V.90's analogue modem replaces V.34's Phase 4 with §9.4.2's: CPt until the
-         * digital modem's R-to-R̄i transition, then CP, CP′ and E. §8.5.2 gives them
-         * §10.1.3.9/V.34's modulation, so they run on the same stage machine and the same
-         * encoder; only the bits differ. Setting this also silences this class's own MP
-         * hunt, because nothing upstream of an analogue modem sends V.34 MP.
-         */
+        /** V.90's analogue Phase 4 (§9.4.2) on the same machine (§8.5.2); silences our MP hunt. */
         setPhase4(spec) {
           this._p4 = spec;
         }
-        /**
-         * V.90's digital modem (§9.6.1.2.1): its upstream receiver watches data mode for
-         * the analogue modem's S, as §11.6's does, and takes S, S̄ and CP into the Phase 4
-         * bit stream the digital modem reads CP from. V.90's retrain is §9's, so none of
-         * §11.5's watches come with it, and V.90 keeps its own timeouts.
-         */
+        /** V.90's digital modem (§9.6.1.2.1): watch data mode for S and read CP; §9's retrain, not §11.5's. */
         setRenegInData(on) {
           this._renegInData = !!on;
         }
-        /**
-         * V.90's analogue modem in a rate renegotiation (§9.6.2.1.1–.3, §9.6.2.2.2): S for
-         * 128T and S̄ for 16T inside the data burst, then CP, CP′ and E as Phase 4's are
-         * (setPhase4), and B1 and data at the rate the digital modem's MP asks for.
-         */
+        /** V.90's analogue renegotiation (§9.6.2): S, S̄ in the burst, then CP, CP′, E, B1. */
         sendRenegV90() {
           if (this.txFrame && this.txFrame.length === 10) {
             let by = 0;
@@ -19962,14 +18852,7 @@ var SynthModemDSP = (() => {
           this._p3HeadRemaining = 0;
           this._p3Active = true;
         }
-        /**
-         * §10.1.3.5's MD. Its content is by definition manufacturer-defined, so what it
-         * carries is this implementation's choice and only its LENGTH is on the wire in
-         * INFO1. Scrambled ones through the Phase 3 scrambler, mapped exactly as TRN is,
-         * makes it a signal a far end can train an echo canceller on — which is what the
-         * clause says MD is for — without inventing a structure the Recommendation would
-         * have specified if it wanted one.
-         */
+        /** §10.1.3.5's MD: content ours (scrambled ones, mapped as TRN), only its length on the wire. */
         _buildMD(count) {
           const out = new Array(count);
           for (let n = 0; n < count; n++) out[n] = P3.trnSymbol(() => this._scramble3(1));
@@ -19977,38 +18860,11 @@ var SynthModemDSP = (() => {
         }
         // ─── Phase 2 (§11.2) ───────────────────────────────────────────────────────
         /**
-         * §11.2's procedure as an ordered list of steps. Each emits one signal and ends
-         * on a duration, on a SIGNAL, or on both — which is the shape of every clause in
-         * §11.2.1: the fixed intervals are the 40 ms turnarounds and the 10 ms tails,
-         * and everything else waits for what the peer sends.
-         *
-         * Reading the clauses rather than Figure 16, per CLAUDE.md's rule and
-         * PROTOIMPROVE.md's: Figure 16 interleaves the two modems' rows and its duration
-         * marks do not attach to a signal.
-         *
-         * §11.2.1.1 — call modem                    §11.2.1.2 — answer modem
-         *   silence 75 ms                             silence 75 ms
-         *   INFO0c (bit 28 = 0)                       INFO0a (bit 28 = 0)
-         *   tone B, until A's 1st reversal            tone A, ≥50 ms and until INFO0c + B
-         *   +40 ms, reverse B, +10 ms, silence        1st A reversal, until B's reversal
-         *   until A's 2nd reversal → RTDEc            → RTDEa, +40 ms, 2nd A reversal, +10 ms
-         *   receive L1, L2                            transmit L1, L2 until B
-         *   tone B, until A's 3rd reversal            tone A 50 ms, 3rd reversal, +10 ms
-         *   +40 ms, reverse B, +10 ms                 silence until B's 2nd reversal
-         *   transmit L1, L2 until A                   receive L1, L2
-         *   INFO1c                                    tone A, until INFO1c
-         *   silence, until INFO1a → Phase 3           INFO1a → Phase 3
-         *
-         * The one transport difference, stated rather than absorbed: §11.2.1.1.7 and
-         * §11.2.1.2.6 end L2 on "the local echo of L2", which a 4-wire-equivalent link
-         * does not produce. The peer's tone is what ends it here, with §10.1.2.4's
-         * 550 ms capping what is transmitted and §11.2.2's bound behind that — the same
-         * instant as on a line whose echo canceller has converged.
-         *
-         * Every step that can wait carries §11.2.2's own bound and, now, its own action:
-         * `recover` for what an expiry does and `interrupt` for what an arriving signal
-         * does. Recovery-only steps sit at the end of each list, are reached by a `goto`,
-         * and are stepped over by the error-free procedure.
+         * §11.2.1's procedure as steps, each ending on a duration, a signal or both; read
+         * from the clauses, not Figure 16. L2 ends on the peer's tone rather than "the local
+         * echo of L2", which a 4-wire link has none of. Each waiting step carries §11.2.2's
+         * bound and action (`recover`, `interrupt`); recovery-only steps sit at the end,
+         * reached by `goto`.
          */
         _buildPhase2() {
           const p2 = this._p2;
@@ -20025,8 +18881,7 @@ var SynthModemDSP = (() => {
             return [
               { name: "silence", emit: "silence", dur: P2_SILENCE },
               { id: "INFO0a", name: "INFO0a", emit: "info", bits: () => prof.info0() },
-              // §11.2.1.2.3 — "After Tone B is detected and Tone A has been transmitted
-              // for at least 50 ms".
+              // §11.2.1.2.3: tone B detected and tone A sent at least 50 ms.
               {
                 id: "A",
                 name: "A",
@@ -20035,18 +18890,8 @@ var SynthModemDSP = (() => {
                 until: () => p2.peerInfo0 && toneSeen(),
                 interrupt: (past) => lostInfo0(past) || staleInfo0() ? { goto: "INFO0a\xD7" } : null
               },
-              // §11.2.1.2.3/.4 — the reversal, then wait for the peer's; RTDEa is the
-              // interval between them less the 40 ms the peer holds off.
-              // §11.2.1.2.4 — "the time interval between sending the Tone A phase
-              // reversal at the line terminals and receiving the Tone B phase reversal at
-              // the line terminals minus 40 ms". Both instants are recorded, so this is a
-              // real measurement rather than a placeholder: on a link with no propagation
-              // delay it correctly comes out at zero.
-              // §11.2.2.2.2 — "condition its receiver to detect Tone B and then proceed
-              // according to 11.2.1.2.3", which is the step above: tone A again, and a
-              // fresh reversal once tone B is back. The reversal bookkeeping goes with
-              // it — RTDEa is measured from the reversal actually sent, not the abandoned
-              // one — which is what `resetRev` is.
+              // §11.2.1.2.4: RTDEa is reversal sent to reversal received, less 40 ms.
+              // §11.2.2.2.2 returns to §11.2.1.2.3 and a fresh reversal (`resetRev`).
               {
                 id: "\u0100",
                 name: "\u0100",
@@ -20063,14 +18908,11 @@ var SynthModemDSP = (() => {
                   p2.rtd = Math.max(0, p2.revAt[0] - p2.txRevAt[0] - P2_TURNAROUND);
                 }
               },
-              // §11.2.1.2.5 — delayed so the reversal appears 40 ms after receiving the
-              // peer's, then 10 ms more of tone.
+              // §11.2.1.2.5: 40 ms after the peer's reversal, then 10 ms.
               { name: "A(40)", emit: "tone", durFrom: () => p2.revAt[p2.revAt.length - 1] },
               { name: "\u0100(10)", emit: "tone", onEnter: rev, dur: P2_AFTER_REVERSAL },
               { name: "L1", emit: "probe", level: P2.LEVEL.L1, dur: P2_L1 },
-              // §11.2.2.2.3 — the wait for tone B outlives the probe: L2 stops at
-              // §10.1.2.4's 550 ms and the step goes on listening in silence until
-              // 600 ms plus a round trip, then goes back to §11.2.1.2.3.
+              // §11.2.2.2.3: L2 stops at 550 ms, the wait goes on to 600 ms plus a round trip.
               {
                 name: "L2",
                 emit: "probe",
@@ -20084,8 +18926,7 @@ var SynthModemDSP = (() => {
               // §11.2.1.2.6 — tone A for 50 ms, a reversal, 10 ms more, then silence.
               { name: "A(50)", emit: "tone", dur: P2_TONE_MIN },
               { name: "\u0100(10)", emit: "tone", onEnter: rev, dur: P2_AFTER_REVERSAL },
-              // No clause bounds this one; §11.2.2.2.2's 2000 ms is the nearest stated
-              // analogue and is what is used, rather than a number of this file's own.
+              // Unbounded in the clauses; §11.2.2.2.2's 2000 ms.
               {
                 name: "wait B\u0304",
                 emit: "silence",
@@ -20101,27 +18942,18 @@ var SynthModemDSP = (() => {
                 until: () => p2.peerInfo1,
                 bound: () => P2_BOUND_INFO1C + 2 * p2.rtd,
                 // §11.2.2.2.4
-                // §11.2.2.2.4 offers a retrain or INFOMARKSa. §11.5 does not exist here,
-                // so the alternative is taken — and it is the half that pairs with the
-                // call modem's §11.2.2.1.6, which answers INFOMARKSa by resending INFO1c.
+                // §11.2.2.2.4: INFOMARKSa, which pairs with the call modem's §11.2.2.1.6.
                 recover: () => ({ goto: "INFOMARKSa" })
               },
               { id: "INFO1a", name: "INFO1a", emit: "info", bits: () => prof.info1() },
-              // ── recovery-only steps: reached by a `goto` and skipped by the procedure ──
-              // §11.2.2.2.1 — "the modem shall repeatedly send INFO0a", back to back
-              // rather than alternating with the tone, and each one carries bit 28 as it
-              // stands when that sequence begins.
+              // ── recovery-only steps ──
+              // §11.2.2.2.1: INFO0a back to back, each with bit 28 as it stands.
               {
                 id: "INFO0a\xD7",
                 name: "INFO0a\xD7",
                 recovery: true,
                 next: "A",
-                // Entering the recovery CONSUMES the request that triggered it. Without
-                // that, `info0Repeats` is a count that only ever rises: the step exits at
-                // its sequence boundary, the interrupt sees the same old count and sends it
-                // straight back, and the two ends spend the whole of §11.2.1.2.3 doing
-                // 83 ms laps until the recovery cap stops them. A repetition that arrives
-                // while this step is running re-arms it, which is the peer still asking.
+                // Entering consumes the request, or the two ends lap 83 ms recoveries.
                 onEnter: () => {
                   p2.info0Repeats = 0;
                 },
@@ -20129,9 +18961,7 @@ var SynthModemDSP = (() => {
                 bits: () => prof.info0(),
                 repeatUntil: info0Done
               },
-              // §11.2.2.2.4 — "send INFOMARKSa until it receives INFO1c or detects
-              // Tone B". On INFO1c it proceeds per §11.2.1.2.9, which is INFO1a; on Tone B,
-              // §11.5.2.2: the call modem is retraining, and this one answers.
+              // §11.2.2.2.4: INFOMARKSa until INFO1c (→ INFO1a) or tone B (§11.5.2.2's retrain).
               {
                 id: "INFOMARKSa",
                 name: "INFOMARKSa",
@@ -20148,12 +18978,8 @@ var SynthModemDSP = (() => {
           return [
             { name: "silence", emit: "silence", dur: P2_SILENCE },
             { id: "INFO0c", name: "INFO0c", emit: "info", bits: () => prof.info0() },
-            // §11.2.1.1.2/.3 — after INFO0a, detect tone A and its reversal.
-            // §11.2.2.1.2: "continue transmitting Tone B until it does detect a Tone A
-            // phase reversal" — no bound, so only the backstop applies. §11.2.2.1.1 is
-            // the other thing that can be wrong here and is the one that fires: tone A
-            // is up and INFO0a never decoded, which this step alone could wait out for
-            // ever because its `until` needs both.
+            // §11.2.1.1.2/.3: tone B until tone A's reversal (§11.2.2.1.2: no bound); also
+            // ends on §11.2.2.1.1, tone A without INFO0a.
             {
               id: "B",
               name: "B",
@@ -20164,14 +18990,8 @@ var SynthModemDSP = (() => {
             },
             { name: "B(40)", emit: "tone", durFrom: () => p2.revAt[p2.revAt.length - 1] },
             { name: "B\u0304(10)", emit: "tone", onEnter: rev, dur: P2_AFTER_REVERSAL },
-            // §11.2.1.1.4 — RTDEc is measured from this modem's own reversal to the
-            // peer's second, less the 40 ms the peer holds off.
-            // §11.2.1.1.4 — "the time interval between the appearance of the Tone B phase
-            // reversal at the modem line terminals and receiving the second Tone A phase
-            // reversal at the line terminals minus 40 ms".
-            // §11.2.2.1.3 — "transmit silence and condition its receiver to detect
-            // Tone A. After detecting Tone A ... transmit Tone B ... and proceed in
-            // accordance with 11.2.1.1.3", which is the detour below and then step B.
+            // §11.2.1.1.4: RTDEc, our reversal to the peer's second, less 40 ms.
+            // §11.2.2.1.3: the detour below, then step B.
             {
               name: "wait \u01002",
               emit: "silence",
@@ -20185,11 +19005,7 @@ var SynthModemDSP = (() => {
               }
             },
             { name: "rx L1/L2", emit: "silence", dur: P2_L1, until: () => p2.probeEnded, max: P2_RX_PROBE },
-            // §11.2.2.1.4 — on expiry "the modem waits 40 ms, then transmits a Tone B
-            // phase reversal", which is the next two steps unchanged. The one thing that
-            // must not happen is B(40) computing its 40 ms from the last reversal it saw:
-            // there was none, that is why this fired, and the arithmetic would give it
-            // nothing. `fullTurnaround` is the clause's flat 40 ms.
+            // §11.2.2.1.4: a flat 40 ms (`fullTurnaround`): there is no reversal to time from.
             {
               name: "B",
               emit: "tone",
@@ -20207,8 +19023,7 @@ var SynthModemDSP = (() => {
             },
             { name: "B\u0304(10)", emit: "tone", onEnter: rev, dur: P2_AFTER_REVERSAL },
             { name: "L1", emit: "probe", level: P2.LEVEL.L1, dur: P2_L1 },
-            // §11.2.2.1.5: no tone A within 650 ms plus a round trip of L2's start is a
-            // retrain per §11.5.1.1.
+            // §11.2.2.1.5: no tone A within 650 ms plus a round trip is a retrain (§11.5.1.1).
             {
               name: "L2",
               emit: "probe",
@@ -20220,12 +19035,7 @@ var SynthModemDSP = (() => {
               recover: () => this._startupTimeout("tone A after L2") ? { stay: true } : null
             },
             { id: "INFO1c", name: "INFO1c", emit: "info", bits: () => prof.info1() },
-            // §11.2.2.1.6 — "condition its receiver to detect either Tone A or
-            // INFOMARKSa. Upon detection of INFOMARKSa, the call modem shall either
-            // initiate a retrain ... or send INFO1c and proceed in accordance with
-            // 11.2.1.1.8." The second alternative is taken, and it is what closes the
-            // loop with the answer modem's §11.2.2.2.4. Upon Tone A the clause asks for a
-            // retrain response (§11.5.1.2) and there is none, so that case advances.
+            // §11.2.2.1.6: on INFOMARKSa, send INFO1c (pairs with §11.2.2.2.4); tone A advances.
             {
               name: "wait INFO1a",
               emit: "silence",
@@ -20234,19 +19044,14 @@ var SynthModemDSP = (() => {
               // §11.2.2.1.6
               recover: () => p2.peerMarks ? { goto: "INFO1c" } : this._startupTimeout("INFO1a") ? { stay: true } : null
             },
-            // ── recovery-only steps ────────────────────────────────────────────────
-            // §11.2.2.1.1 — "the call modem shall repeatedly send INFO0c sequences".
+            // ── recovery-only steps ──
+            // §11.2.2.1.1: INFO0c repeatedly.
             {
               id: "INFO0c\xD7",
               name: "INFO0c\xD7",
               recovery: true,
               next: "B",
-              // Entering the recovery CONSUMES the request that triggered it. Without
-              // that, `info0Repeats` is a count that only ever rises: the step exits at
-              // its sequence boundary, the interrupt sees the same old count and sends it
-              // straight back, and the two ends spend the whole of §11.2.1.1.3 doing
-              // 83 ms laps until the recovery cap stops them. A repetition that arrives
-              // while this step is running re-arms it, which is the peer still asking.
+              // Entering consumes the request, or the two ends lap 83 ms recoveries.
               onEnter: () => {
                 p2.info0Repeats = 0;
               },
@@ -20254,8 +19059,7 @@ var SynthModemDSP = (() => {
               bits: () => prof.info0(),
               repeatUntil: info0Done
             },
-            // §11.2.2.1.3's first half: silence, listening for tone A, before returning
-            // to §11.2.1.1.3.
+            // §11.2.2.1.3's first half: silence, listening for tone A.
             {
               id: "rx A",
               name: "rx A",
@@ -20266,14 +19070,7 @@ var SynthModemDSP = (() => {
             }
           ];
         }
-        /**
-         * The step list, with the one structural property a `goto` depends on checked.
-         *
-         * Steps are addressed by `id` because `name` is not unique — the call modem
-         * transmits Tone B at §11.2.1.1.3 and again at §11.2.1.1.6 and both are "B",
-         * which is what `phase2TimedOut` should say. A duplicate `id` would make a
-         * recovery land on whichever came first, which is a cycle rather than an error.
-         */
+        /** The step list; ids are unique (names are not: "B" twice), or a goto cycles. */
         _phase2Steps() {
           const steps = this._buildPhase2();
           const seen = /* @__PURE__ */ new Set();
@@ -20289,25 +19086,14 @@ var SynthModemDSP = (() => {
           }
           return steps;
         }
-        /**
-         * Table 14/V.34's INFO0, filled from what this build can actually run.
-         *
-         * Every capability bit is the truth about this modem rather than a maximal
-         * advertisement: the rate bits name the symbol rates V34Mapper has configs for,
-         * and the carrier bits name the ones RF has front-ends for. Bit 28 is 0 because
-         * §11.2.1.1.1 and §11.2.1.2.1 both say so for the error-free procedure.
-         */
+        /** Table 14's INFO0, true to this build: rates V34Mapper has, carriers RF has; bit 28 0 (§11.2.1.1.1). */
         _info0Bits() {
           const have = new Set(Object.values(CONFIGS).map((c) => c.sRate).filter((r) => r <= this._symCeil));
           return P2.buildInfo(P2.INFO0, {
             rate2743: have.has(2743) ? 1 : 0,
             rate2800: have.has(2800) ? 1 : 0,
             rate3429: have.has(3429) ? 1 : 0,
-            // Which of Table 2's two carriers this build can run, per rate. RF names one
-            // per symbol rate and 3200's is the HIGH one ((d/e) = 3/5, 1920 Hz) — this
-            // declared the low one while transmitting the high, which costs nothing on a
-            // link where both ends read the same table and is a 91 Hz disagreement with
-            // a modem that believes it.
+            // RF's carriers: 3200's is the high one (1920 Hz).
             lowCarrier3000: 0,
             highCarrier3000: 0,
             // no 3000 front-end in RF
@@ -20323,27 +19109,12 @@ var SynthModemDSP = (() => {
             // V34Mapper's largest config is 1664 points
             txClockSource: 0,
             // internal
-            // §11.2.1.1.1 / §11.2.1.2.1 send the first one with bit 28 clear, and the
-            // NOTEs under §11.2.2.1.6 and §11.2.2.2.4 set it "after correctly receiving"
-            // the peer's INFO0 — so it is read off the receiver rather than fixed. This
-            // is what ends a §11.2.2.1.1 / §11.2.2.2.1 repetition: the peer stops asking
-            // when it sees the acknowledgement, which is why the two ends cannot sit
-            // repeating INFO0 at each other.
+            // Bit 28 once the peer's INFO0 is in (§11.2.2.1.6 / §11.2.2.2.4 NOTEs): it ends
+            // a §11.2.2.1.1 repetition.
             ackInfo0: this._p2 && this._p2.peerInfo0 ? 1 : 0
           });
         }
-        /**
-         * Table 15/V.34's INFO1c — the call modem's probing results.
-         *
-         * The probing RESULTS are not measured, and that is the honest half of this item:
-         * this transport has no amplitude distortion, no group delay and no noise, so an
-         * analysis of L1 and L2 would report a flat channel. Each rate the modem has a
-         * config for is therefore projected at the data rate that config actually
-         * achieves, and every rate it has no config for is reported as 0, which Table 15
-         * defines as "the symbol rate cannot be used". A later interop receiver replaces
-         * these numbers with measurements behind a transmitter that is already the
-         * Recommendation's.
-         */
+        /** Table 15's INFO1c: each rate projected from what its config achieves (not measured); 0 is "cannot be used". */
         _info1cBits() {
           const values = {
             minPowerReduction: 0,
@@ -20367,13 +19138,7 @@ var SynthModemDSP = (() => {
           this._p2.myMdLength = values.mdLength;
           return P2.buildInfo(P2.INFO1C, values);
         }
-        /**
-         * Table 16/V.34's INFO1a — the answer modem's selection.
-         *
-         * §11.2.1.2.9 sends this after INFO1c, so the choice is made from what the peer
-         * projected AND what this modem can run. Both directions get the same symbol
-         * rate: this link is symmetric, which is also why INFO0's maxRateDifference is 0.
-         */
+        /** Table 16's INFO1a (§11.2.1.2.9): from the peer's projections and what we run; one symbol rate both ways. */
         _info1aBits() {
           const peer = this._p2.peerInfo1 || {};
           const mine = /* @__PURE__ */ new Map();
@@ -20394,13 +19159,9 @@ var SynthModemDSP = (() => {
             minPowerReduction: 0,
             additionalPowerReduction: 0,
             mdLength: 0,
-            // Table 16: the carrier the call modem is to use, which has to be the one
-            // this end's front end demodulates. 0 named the low carrier at 3200 (1829 Hz)
-            // while RF runs the high (1920 Hz). At 3429 Table 2 has the one carrier, and
-            // it is named low: a real Conexant given "high" there reported its carrier as
-            // unknown (AT#UD FFFF, against 1959 for d-modem's 0) and seldom read our MP.
-            // config.modem.native.v34HighCarrier3429 (a diagnostic) names it high there
-            // instead, as this end did when six calls in six came up at 3429.
+            // The call modem's carrier, which our front end demodulates: high at 3200. At
+            // 3429 Table 2 has one, named low: a Conexant given "high" seldom read our MP.
+            // config.modem.native.v34HighCarrier3429 (a diagnostic) names it high.
             highCarrier: (chosen !== 3429 || !!(config.modem && config.modem.native && config.modem.native.v34HighCarrier3429)) && RF[chosen] && RF[chosen].high ? 1 : 0,
             preEmphasis: 0,
             maxDataRate: Math.min(14, best),
@@ -20442,9 +19203,7 @@ var SynthModemDSP = (() => {
             peerRev: 0,
             revAt: [],
             txRevAt: [],
-            // The peer's INFO0/INFO1, how many times each has arrived AGAIN — which is
-            // §11.2.2.1.1's and §11.2.2.2.1's "receives repeated INFO0x sequences" — and
-            // whether INFOMARKS has been heard (§11.2.2.1.6).
+            // The peer's INFO0/INFO1, repeat counts (§11.2.2.1.1, §11.2.2.2.1), INFOMARKS (§11.2.2.1.6).
             peerInfo0: null,
             peerInfo1: null,
             info0Repeats: 0,
@@ -20475,14 +19234,7 @@ var SynthModemDSP = (() => {
             timedOut: []
           };
         }
-        /**
-         * One block of Phase 2 transmit. Returns true while Phase 2 owns the audio.
-         *
-         * The carrier phase accumulates across steps rather than restarting per step:
-         * a reversal is defined as a 180° change in a CONTINUING tone (§10.1.2.1), so a
-         * step boundary that reset the phase would manufacture reversals the peer would
-         * count.
-         */
+        /** One block of Phase 2; true while it owns the audio. The carrier phase continues across steps (§10.1.2.1). */
         _p2Generate(out, count) {
           const p2 = this._p2;
           const idxOf = (id) => p2.steps.findIndex((s) => s.id === id);
@@ -20606,20 +19358,9 @@ var SynthModemDSP = (() => {
           return v;
         }
         /**
-         * Phase 2 reception: the peer's tone and its reversals, the peer's INFO
-         * sequences, and the probe.
-         *
-         * The tone and the INFO run off ONE mixed-down correlator at the peer's carrier,
-         * because that frequency is both — §10.1.2.1 and §10.1.2.3.1 put the tone and the
-         * INFO on the same 2400 Hz or 1200 Hz. The probe gets its own bin at 1050 Hz, and
-         * gets it cleanly, because §10.1.2.4 OMITS 900, 1200, 1800 and 2400 Hz: L1 and L2
-         * put no energy on either tone or the guard, and nothing else in Phase 2 puts any
-         * on 1050 Hz. That omission is why these detectors do not have to be told which
-         * step of the procedure they are in.
-         *
-         * The integration window is exactly one INFO bit, which places a spectral null at
-         * the bit rate — 600 Hz — and 2400 Hz minus the 1800 Hz guard is exactly 600 Hz,
-         * so the guard falls in that null rather than having to be filtered out.
+         * Phase 2 reception. Tone and INFO share one correlator at the peer's carrier
+         * (§10.1.2.1, §10.1.2.3.1); the probe has its own bin at 1050 Hz, which §10.1.2.4's
+         * omitted tones leave clean. A one-bit window nulls 600 Hz: the guard.
          */
         _p2Receive(f32) {
           const p2 = this._p2;
@@ -20659,24 +19400,10 @@ var SynthModemDSP = (() => {
             }
           }
         }
-        /** One integrated point from the peer's carrier: tone state, reversals, INFO. */
         /**
-         * One integrated point from the peer's carrier.
-         *
-         * The carrier has TWO uses in Phase 2 — an unmodulated tone whose reversals are
-         * counted, and a 600 bit/s DPSK stream — and they need different evidence that it
-         * is there, which is why presence is judged twice.
-         *
-         * REVERSALS are gated on the 150 Hz presence window (`toneOn`), because that
-         * window nulls every other Phase 2 frequency exactly and so goes false the moment
-         * the tone stops. The one-bit window cannot do this job: L1's 2250 and 2550 Hz
-         * tones sit 150 Hz from tone A, which a 600 Hz-spaced null does not remove, so a
-         * probe reads as a tone with a randomly moving phase — which is what counted
-         * seven reversals where the procedure sends three.
-         *
-         * The DPSK STREAM is gated on this window's own magnitude, because a 150 Hz
-         * window averages an INFO sequence's own 180° flips toward zero and would tear up
-         * the very sequence it is trying to receive.
+         * One integrated point from the peer's carrier. Reversals gate on the 150 Hz
+         * presence (`toneOn`): L1's tones 150 Hz from tone A read as reversals in a one-bit
+         * window. INFO gates on this window's magnitude: 150 Hz averages INFO's flips away.
          */
         _p2Point(I, Q, n) {
           const p2 = this._p2;
@@ -20718,12 +19445,7 @@ var SynthModemDSP = (() => {
             }
           }
         }
-        /**
-         * One sampling phase's INFO point: differentially decode it and hunt a valid
-         * sequence at the tail of that phase's own bit stream. An unmodulated tone
-         * decodes as a run of zeros and never presents a frame sync followed by a passing
-         * CRC, so the carrier's two uses need no gate between them.
-         */
+        /** One phase's INFO point: decode and hunt a sequence (a tone decodes as zeros: no sync, no CRC). */
         _p2Info(ph, I, Q) {
           if (Math.hypot(I, Q) < P2_INFO_OFF * P2_NOMINAL) {
             if (++ph.low >= P2_INFO_GAP) {
@@ -20769,13 +19491,7 @@ var SynthModemDSP = (() => {
             return;
           }
         }
-        /**
-         * L1 and L2, detected where the tones are not. §10.1.2.4 omits 900, 1200, 1800
-         * and 2400 Hz from the probe, so 1050 Hz carries probe energy and nothing else in
-         * Phase 2 and one bin answers it. `probeEnded` needs the probe to have been up
-         * for a real stretch first — L1 alone is 160 ms — so that a step waiting to
-         * RECEIVE the probe cannot fall through before it starts.
-         */
+        /** L1/L2 at 1050 Hz; `probeEnded` only after a real stretch of probe. */
         _p2Presence(toneMag, probeMag) {
           const p2 = this._p2;
           const was = p2.toneOn;
@@ -20794,21 +19510,7 @@ var SynthModemDSP = (() => {
           if (p2.probeOn && p2.probeSeen >= P2_PROBE_CONFIRM) p2.probeEnded = true;
           p2.probeOn = false;
         }
-        /**
-         * What Phase 2 settled, handed to Phase 3.
-         *
-         * §10.1.3.5's MD length is an INFO1 field, which is what retires MD_SYMBOLS as a
-         * constant: the modem now emits the MD its peer asked for, and the branch in
-         * _buildPhase3 that was present-but-never-taken is reached whenever a peer asks
-         * for a non-zero length. Neither end asks for one here, because neither has a
-         * manufacturer-defined signal to send — which is exactly what a modem without one
-         * declares, and is now declared rather than assumed.
-         *
-         * Table 16's symbol rate fields are the answer modem's selection and both ends
-         * read them from the same sequence, so the rate is negotiated rather than
-         * configured. A selection this build cannot run is recorded and the configured
-         * rate is kept, the same way an MP mismatch is.
-         */
+        /** What Phase 2 settled, for Phase 3: MD lengths and the symbol rate (Table 16). */
         _p2Settle() {
           const p2 = this._p2;
           if (!p2 || p2.settled) return;
@@ -20852,11 +19554,8 @@ var SynthModemDSP = (() => {
           }
         }
         /**
-         * §9.2.1.1.8/V.90: an INFO1a whose bits 37:39 are 0–5 asks for V.34, and the
-         * digital modem "shall proceed in accordance with 11.3.1.1/V.34 assuming the role
-         * of a call modem". Its Phase 2 already was the call modem's (tone B, INFO0d's
-         * V.34 half, INFO1d = INFO1c), so this instance carries on from Phase 3 as a plain
-         * V.34 caller, with INFO1a read as Table 16, whose frame it shares.
+         * §9.2.1.1.8/V.90: INFO1a bits 37:39 at 0–5 ask for V.34, and the digital modem
+         * carries on from Phase 3 as a V.34 call modem, INFO1a read as Table 16.
          */
         fallBackToCallModem(v34Info1) {
           const p2 = this._p2;
@@ -20877,10 +19576,7 @@ var SynthModemDSP = (() => {
           this._connectQ = this._buildConnectScript(this.role);
           this._connectQ = this._connectQ.filter((st) => st.kind !== "phase2");
         }
-        /**
-         * The pre-emphasis filter (index) and power reduction (dB) the far receiver asked
-         * of this transmitter, for the symbol rate it now runs at.
-         */
+        /** The far receiver's pre-emphasis index and power reduction (dB), at the current symbol rate. */
         _setTxShaping(pre, red) {
           const off = config.modem && config.modem.native && config.modem.native.v34PreEmphasis === false;
           const taps = off ? null : emphasisFilter(pre | 0, BAUD, FC);
@@ -20893,12 +19589,7 @@ var SynthModemDSP = (() => {
             armed: false
           } : null;
         }
-        /**
-         * Run the call at symbol rate `S` (from INFO1, Table 16 bits 34:39): this call's
-         * front end becomes S's, at the fastest ladder rate there within the configured
-         * ceiling. Between Phase 2 and Phase 3, so nothing at the old rate is in flight
-         * but the receive buffer, whose baseband was mixed with the old carrier.
-         */
+        /** Run at symbol rate `S` (Table 16 bits 34:39), between Phase 2 and Phase 3. */
         _useSymbolRate(S) {
           if (S === void 0 || S === CFG.sRate || !RF[S]) return;
           const at = Object.values(RATE_CONFIGS).filter((c) => c.sRate === S).map((c) => c.bitRate).sort((a, b) => a - b);
@@ -20989,14 +19680,7 @@ var SynthModemDSP = (() => {
           }
           throw new Error(`V.34: no burst of kind ${kind}`);
         }
-        /**
-         * Phase 4 is over and data mode begins, in the same transmission (§11.4.1.1.4,
-         * §11.4.1.2.4). §10.1.3.1: B1 is "one data frame of scrambled ones", and "prior
-         * to transmission of B1, the scrambler, trellis encoder, differential encoder, and
-         * the precoding filter tap delay line are initialized to zeroes"; its first mapping
-         * frame is time index i = 0 (§8), which the switching pattern and the superframe
-         * inversions both count from.
-         */
+        /** Data mode, in the same transmission (§11.4.1.1.4): B1 after everything is zeroed (§10.1.3.1), i = 0 (§8). */
         _enterDataTx() {
           this._p3Active = false;
           this.scr.fill(0);
@@ -21009,14 +19693,7 @@ var SynthModemDSP = (() => {
           this.txWarmup = b1;
           this.txFrame = null;
         }
-        /**
-         * A step waits for its own gap, and a step carrying `gate` waits for a SIGNAL as
-         * well. `gate: 'j'` is §11.3.1.1.3 for the call modem — "After receiving J, the
-         * call modem ... shall transmit signal S" — and §11.4.1.2.1 for the answer modem,
-         * whose Phase 4 answers the call modem's Phase 3, J being its last segment. Each
-         * end's J is the far end's FIRST J, so one detection serves. S_GATE_TIMEOUT is the
-         * fallback described where that constant is declared.
-         */
+        /** A step waits for its gap and its `gate`: 'j' is §11.3.1.1.3 / §11.4.1.2.1 (the far end's first J). */
         _maybeStartBurst() {
           if (!this._connectQ.length) return;
           const step = this._connectQ[0];
@@ -21062,10 +19739,7 @@ var SynthModemDSP = (() => {
           }
           return this._scramble(1);
         }
-        // Encode one mapping frame: this frame's parity (high/low, §8.2) comes from the
-        // SWP-driven frame counter; pull the matching bit count (b or b−1) of scrambled
-        // bits, run the genuine V.34 chain (shell map + differential + trellis + mapper)
-        // → SYMS_PER_FRAME points. For the all-high configs this is always b bits.
+        // One mapping frame: b or b−1 bits by the SWP frame counter (§8.2) → 8 points.
         _encodeFrameSymbols() {
           const idx = this.txFrameIdx++;
           const cfg = this._txD.cfg;
@@ -21105,10 +19779,7 @@ var SynthModemDSP = (() => {
             for (const p of pts) this.txSyms.push(p);
           }
         }
-        /**
-         * Every transmitted sample, on one absolute clock the receiver shares, into the
-         * echo canceller: it subtracts what it learned this end's echo to be.
-         */
+        /** Every transmitted sample, on the clock the receiver shares, into the echo canceller. */
         generateAudio(count) {
           if (this._pendingRetrain) {
             const why = this._pendingRetrain;
@@ -21254,10 +19925,7 @@ var SynthModemDSP = (() => {
             this.p3.parityKnown = false;
           }
         }
-        // Energy onset, as an index into rx. Forward-only and sticky: the EWMA is carried
-        // in `_onsetE` rather than restarted, which makes this the same recurrence over
-        // the same prefix that rescanning from 0 computed — the identical value, without
-        // re-walking the buffer on every block while the S confirmation is still failing.
+        // Energy onset, forward-only and sticky (the EWMA carried in `_onsetE`).
         _scanOnset() {
           if (this._onsetHit >= 0) return this._onsetHit;
           for (let n = this._onsetPos; n < this.rxLen; n++) {
@@ -21282,8 +19950,7 @@ var SynthModemDSP = (() => {
           }
           this.rxCap = cap;
         }
-        // Discard the first `k` samples. rxBase carries the absolute index forward, so
-        // nothing that indexes by absolute sample number has to know this happened.
+        // rxBase carries the absolute index.
         _dropRx(k) {
           const L = this.rxLen;
           for (const f of ["rx", "rxI", "rxQ"]) this[f].copyWithin(0, k, L);
@@ -21292,26 +19959,15 @@ var SynthModemDSP = (() => {
           this._onsetPos = Math.max(0, this._onsetPos - k);
           if (this._onsetHit >= 0) this._onsetHit = Math.max(0, this._onsetHit - k);
         }
-        // Kept for the two onset scans, which walk `rx` by index before a symbol clock
-        // exists; _sym reads rxI/rxQ instead.
+        // For the onset scans, before a symbol clock exists.
         _bb(n) {
           const ci = carIdx(n);
           const s = this.rx[n - this.rxBase];
           return [s * CAR_COS[ci] * 2, -s * CAR_SIN[ci] * 2];
         }
         /**
-         * The matched filter, as an exact polyphase bank.
-         *
-         * Every caller wants symbol `idx` of a burst whose first symbol sits at `base`,
-         * i.e. pos = base + idx*SPS. Because SPS is the exact rational SPS_P/SPS_Q,
-         * advancing idx by SPS_Q advances pos by exactly the INTEGER SPS_P — so the tap
-         * vector depends only on idx mod SPS_Q, and one bank of SPS_Q vectors serves the
-         * whole burst. The taps are the doubles rrc() returns, computed once per
-         * acquisition instead of once per sample per symbol; nothing is interpolated.
-         *
-         * This is what the rounded symbol rate cost: at 3429 baud SPS was 8000/3429 and
-         * the timing phase repeated only every 3429 symbols, so no exact bank existed.
-         * At the Recommendation's 24000/7 it is 7/3 and there are three phases.
+         * The matched filter as an exact polyphase bank: SPS = SPS_P/SPS_Q, so taps depend
+         * only on idx mod SPS_Q (three phases at 3429's 24000/7).
          */
         _symBank(base) {
           const banks = this._banks || (this._banks = []);
@@ -21337,23 +19993,10 @@ var SynthModemDSP = (() => {
           return bk;
         }
         /**
-         * The receive equaliser: a T/2-spaced complex filter, 4·EQ_L + 1 taps over
-         * ±EQ_L symbols, on the matched filter's output.
-         *
-         * Measured against BinModem before it was written. Its Phase 4 TRN arrives at our
-         * matched filter with 6.4% rms scatter about the four points. BinModem's pulse
-         * shaping is not our RRC, and no line is involved. The 33 600 lattice in those
-         * units has a half-step of 0.037, so data was below the slicer. Least squares on
-         * that TRN, then tested on later TRN: 1 tap 0.091, 9 taps T/2 0.0031, 17 taps
-         * 0.0022. (The earlier reading, "30 dB SNR", came from fitting on DATA, where
-         * decisions from garbage have nothing to converge to. Train on the sparse
-         * signal.)
-         *
-         * It starts as the identity, so a far end whose shaping IS ours sees exactly the
-         * receiver it had. It trains normalised-LMS on every Phase 3/4 symbol that sits
-         * clearly on one of S's four points — PP, which does not, is gated out by the
-         * size of its error — and runs decision-directed in data mode at a tenth of the
-         * step.
+         * The receive equaliser: T/2-spaced, 4·EQ_L + 1 taps. Starts as the identity,
+         * trains NLMS on Phase 3/4 symbols on S's points (PP gated out by its error), then
+         * decision-directed in data at a tenth of the step. BinModem's TRN reached our
+         * matched filter at 6.4 % scatter (33 600's half-step is 0.037); 17 taps: 0.0022.
          */
         _eqReset() {
           const o = this._eq;
@@ -21412,10 +20055,7 @@ var SynthModemDSP = (() => {
           eq.y[1] = yq;
           return eq.y;
         }
-        /**
-         * Whether symbol idx of the burst at `base` reads a dropout (DROP_MIN): through
-         * its matched filter, or anywhere in the equaliser's span around it.
-         */
+        /** Whether symbol idx reads a dropout, through its filter or the equaliser's span. */
         _inDrop(base, idx) {
           const d = this._drops;
           if (!d.length) return false;
@@ -21451,12 +20091,9 @@ var SynthModemDSP = (() => {
           t.s = Math.sin(t.th);
         }
         /**
-         * One symbol of timing, Mueller and Müller's detector on the derotated equaliser
-         * output z and its decision d: Re{conj(d(k−1))·z(k) − conj(d(k))·z(k−1)}, over the
-         * decision's power. It needs no excess bandwidth, which V.34's pulse does not
-         * have, and it reads the instant through an equaliser that is almost still. A
-         * null decision (an ungated Phase 3 symbol) breaks the pair. Returns the base
-         * after this symbol — moved by whole TRK_QUANTUM steps only.
+         * One symbol of Mueller–Müller timing on the derotated output z and decision d,
+         * over the decision's power (needs no excess bandwidth). A null decision breaks the
+         * pair. Moves the base by whole TRK_QUANTUM steps.
          */
         _trkTiming(base, z, d) {
           const t = this._trk(), pz = t.pz, pd = t.pd;
@@ -21477,13 +20114,7 @@ var SynthModemDSP = (() => {
           t.acc -= q;
           return base + q;
         }
-        /**
-         * BinModem's second pass: how fast the constellation turns, from the rough fit's
-         * residual phase early and late in its window, then the fit again with that turn
-         * in the targets; and the carrier loop told the turn it measured. The loop has had
-         * only S to learn from by PP's end, and at −100 ppm a turn it has half learnt left
-         * a fit of 1.5·10⁻³ where 10⁻⁴ is usual.
-         */
+        /** BinModem's second pass: fit again with the turn measured across the window, and tell the carrier loop. */
         _ppRefine(r, ppAt, best, t, row = (idx) => this._eqRow(r.base, idx)) {
           const k0 = PP_SKIPPED, k1 = PP_SKIPPED + PP_SOLVED, end = ppAt + k1 + best.d;
           const rows = [], base = [];
@@ -21534,12 +20165,9 @@ var SynthModemDSP = (() => {
           }
         }
         /**
-         * The raw S̄ detector, on the matched filter's outputs: Re(x·conj(x two back))
-         * normalised is +1 through S, and through S̄ too (S̄ is S turned half a
-         * revolution, and repeats as S does); only ACROSS the change is a symbol the
-         * opposite of the one two before it. So: after RAW_S_RUN of S, a dip below −0.3
-         * (smeared over a symbol or two by the line), S̄ starting at its deepest point,
-         * confirmed by RAW_SBAR_RUN back above +0.5. PP follows S̄'s 16 symbols.
+         * The raw S̄ detector: Re(x·conj(x two back)) is +1 through S and S̄, opposite only
+         * across the change. After RAW_S_RUN of S, a dip below −0.3, confirmed by RAW_SBAR_RUN
+         * back above +0.5.
          */
         _rawSbar(r, idx) {
           const p = this.p3;
@@ -21589,11 +20217,8 @@ var SynthModemDSP = (() => {
           if (++p.rawMid > 3) p.rawS = 0;
         }
         /**
-         * A new burst's equaliser, from the taps PP was solved for: loaded, and S's two
-         * points read again through it (from symbols far enough into S that the taps span
-         * S alone). Its training then runs as it would from the identity, coarse step
-         * first: skipping straight to the fine step measured a worse ε on a clean line
-         * and cost the lower configured rates two rungs.
+         * A new burst's equaliser from PP's solved taps, S's points read again through it,
+         * then trained coarse first (fine at once measured worse on a clean line).
          */
         _eqFromSolved(r) {
           const eq = this._eq;
@@ -21635,22 +20260,7 @@ var SynthModemDSP = (() => {
           }
           return row;
         }
-        /**
-         * The equaliser solved for from PP. Rows are the equaliser's own inputs; the
-         * targets PP's points as sent, turned by the carrier loop's learnt turn so the
-         * fit ends on the rotator's zero. Each alignment within PP_SEARCH is fitted and
-         * the least error kept, as BinModem tries each alignment either side of where
-         * its S̄ put the sequence. Then S's references are read again through the new
-         * equaliser, so the decisions that follow are made in the domain it outputs.
-         * A fit worse than PP_ENOUGH changes nothing: not a PP after all (V.90's analogue
-         * modem's Phase 3 is not plain V.34's), or not enough of one.
-         */
-        /**
-         * The wide search's candidates: each alignment within PP_WIDE scored by how the
-         * raw centre samples correlate with PP, and the best PP_WIDE_TRIES taken with a
-         * symbol either side. On a line with one strong path that alone points at the
-         * place (BinModem's words), and only a few need solving.
-         */
+        /** The wide search's candidates: alignments within PP_WIDE by raw correlation with PP, the best few ± 1. */
         _ppWideCandidates(r, ppAt) {
           const scored = [];
           for (let d = -PP_WIDE; d <= PP_WIDE; d++) {
@@ -21675,6 +20285,11 @@ var SynthModemDSP = (() => {
             if (st.done) return st.value;
           }
         }
+        /**
+         * The equaliser solved from PP at each alignment within PP_SEARCH (BinModem's
+         * search), targets turned by the learnt turn; then S's references read through it.
+         * Worse than PP_ENOUGH changes nothing (not a PP, or V.90's Phase 3).
+         */
         *_p3SolveSteps(r, ppAt, deltas, bound = PP_ENOUGH) {
           const t = this._trk();
           const k0 = PP_SKIPPED, k1 = PP_SKIPPED + PP_SOLVED, end = ppAt + k1;
@@ -21813,11 +20428,7 @@ var SynthModemDSP = (() => {
           eq.epsN = 0;
           return true;
         }
-        /**
-         * The ideal point for rotation `rot` of S's reference: r.a turned by quarter
-         * turns, with the direction of S's own A-to-B step (which of ±90° r.b is
-         * nearer) — the same resolution the classification makes, without r.b's error.
-         */
+        /** Rotation `rot` of S's reference: r.a by quarter turns in S's own direction. */
         _eqTarget(r, rot) {
           if (!r.eqB) {
             const a2 = r.a, b2 = r.b;
@@ -21849,8 +20460,7 @@ var SynthModemDSP = (() => {
             w[k + 1] += g * (eq_ * x[k] - ei * x[k + 1]);
           }
         }
-        // pos for symbol idx, summed the exact way (integer SPS_P steps) rather than by
-        // idx*SPS, which accumulates rounding over a burst of thousands of symbols.
+        // pos for symbol idx in integer SPS_P steps, not idx·SPS.
         _symPos(base, idx) {
           const ph = (idx % SPS_Q + SPS_Q) % SPS_Q;
           return base + ph * SPS + (idx - ph) / SPS_Q * SPS_P;
@@ -21858,15 +20468,7 @@ var SynthModemDSP = (() => {
         _symAt(base, idx) {
           return this._symInto(base, idx, [0, 0]);
         }
-        /**
-         * The same filter, writing into a caller-supplied pair.
-         *
-         * Identical arithmetic to _symAt — this is where it lives and _symAt is the
-         * allocating wrapper. The two timing searches evaluate thousands of symbols and
-         * keep none of them, and a two-element array per symbol was the largest source of
-         * garbage in an acquisition; a caller that RETAINS its results (the preamble scan
-         * builds a list of them) still uses _symAt and gets its own array.
-         */
+        /** _symAt into a caller's pair: the timing searches keep nothing. */
         _symInto(base, idx, out) {
           const ph = (idx % SPS_Q + SPS_Q) % SPS_Q, m = (idx - ph) / SPS_Q;
           const bk = this._symBank(base);
@@ -21884,21 +20486,14 @@ var SynthModemDSP = (() => {
           out[1] = aq;
           return out;
         }
-        /**
-         * |y| for one symbol, with nothing allocated at all. The timing searches maximise
-         * summed magnitude and never look at the phase, which is the whole of their inner
-         * loop.
-         */
+        /** |y| for one symbol, allocating nothing (the timing searches' inner loop). */
         _symMag(base, idx) {
           const s = this._symInto(base, idx, this._symScratch);
           return Math.sqrt(s[0] * s[0] + s[1] * s[1]);
         }
         /**
-         * The front end's AGC: every detector from here on was set against our own line
-         * level, and a far end after 20 dB of loss arrived below all of Phase 2's. The
-         * gain follows the received RMS while there is a signal (above AGC_FLOOR), never
-         * attenuates, and is frozen once Phase 2 is settled, so Phase 3, the canceller
-         * and data see one gain and the equaliser and gain loops do the rest.
+         * The AGC: detectors are set at our own level, and a far end 20 dB down was under
+         * Phase 2's. Follows RMS above AGC_FLOOR, never attenuates, frozen once Phase 2 settles.
          */
         _agc(f32) {
           if (this._agcGain == null) {
@@ -21922,11 +20517,7 @@ var SynthModemDSP = (() => {
           }
           return out;
         }
-        /**
-         * For each sample of a block, how long the run of one constant tiny value it ends
-         * has been (DROP_MIN): a dropout is where this reaches DROP_MIN. Carried across
-         * blocks.
-         */
+        /** Per sample, the length of the constant tiny-value run it ends (DROP_MIN); carried across blocks. */
         _dropRuns(f32) {
           const runs = new Int32Array(f32.length);
           for (let i = 0; i < f32.length; i++) {
@@ -22010,20 +20601,9 @@ var SynthModemDSP = (() => {
           if (this.rxOn) this._process();
         }
         /**
-         * Find the S-to-S̄ transition, which is §11.3.1.1.1's gate.
-         *
-         * S and S̄ have the SAME differential signature — both alternate by ±90°, since S̄
-         * is S rotated by 180° — so a differential detector cannot separate them and the
-         * reference has to be absolute. The two-symbol reference `_sRef` is taken from the
-         * head of S once its structure is confirmed, and the transition is then the point
-         * at which both parities correlate NEGATIVELY against it. That is rotation- and
-         * gain-invariant with respect to the channel, which is what lets it run before any
-         * of the data path's acquisition exists.
-         *
-         * The scan is forward-only (`_sHuntPos` is an absolute index that only advances),
-         * for the reason V90's `_huntSd` gives: rescanning the buffer on every chunk is
-         * quadratic, and with a one-second answer tone in front of it that is slow enough
-         * to look like a hang rather than like arithmetic.
+         * The S-to-S̄ transition (§11.3.1.1.1). S and S̄ share a differential signature, so
+         * the reference is absolute (`_sRef`, from S's head): the transition is where both
+         * parities correlate negatively. Forward-only (`_sHuntPos`), or quadratic.
          */
         _huntSbar() {
           const CONFIRM = 16;
@@ -22204,22 +20784,7 @@ var SynthModemDSP = (() => {
             }
           }
         }
-        /**
-         * One classified Phase 3 symbol: track the S / S̄ alternation, and demodulate the
-         * differential bit stream that J, J′ and Ja ride on.
-         *
-         * S is a strict alternation between rotations 0 and 3, S̄ between 2 and 1. PP, TRN
-         * and Ja are none of those, so requiring an alternation of a minimum LENGTH is what
-         * separates a signal from a run of training symbols that happens to land on two
-         * values — and the run length is why a stray symbol cannot manufacture a
-         * transition.
-         */
-        /**
-         * Which S-to-S̄ PP follows. §10.1.3.5: a modem that declared MD sends S, S̄, MD,
-         * S, S̄, then PP, so it is the second; with no MD, the first. A real modem's
-         * INFO1c declared 20 (700 ms) and its INFO1a in V.90 7; the length was read and
-         * then never used on this side, which looked for PP inside the MD.
-         */
+        /** Which S-to-S̄ PP follows: the second with MD declared (§10.1.3.5), else the first. */
         _ppSbar() {
           return this.peerMdSymbols > 0 ? 2 : 1;
         }
@@ -22233,6 +20798,10 @@ var SynthModemDSP = (() => {
           this._resolveP3Parity(p);
           if (this._reneg && !this._reneg.txStarted) this._renegTx();
         }
+        /**
+         * One classified Phase 3 symbol: the S/S̄ alternation (0/3, 2/1) and the
+         * differential bits of J, J′ and Ja. A minimum run length separates S from training.
+         */
         _p3Symbol(rot, symIdx) {
           const p = this.p3;
           const isS = rot === 0 || rot === 3, isSbar = rot === 1 || rot === 2;
@@ -22285,13 +20854,7 @@ var SynthModemDSP = (() => {
             this._huntE();
           }
         }
-        /**
-         * J, read one descrambled bit at a time.
-         *
-         * J (§10.1.3.3) is a whole number of repetitions of one of Table 18's two
-         * patterns, which differ only in the size they ask this end to transmit Phase 4
-         * in; two consecutive repetitions is a J.
-         */
+        /** J (§10.1.3.3): two repetitions of a Table 18 pattern. */
         _huntJ(bit) {
           const p = this.p3;
           p.jWin = (p.jWin << 1 | bit) >>> 0;
@@ -22302,15 +20865,8 @@ var SynthModemDSP = (() => {
           }
         }
         /**
-         * E (§10.1.3.2): "a 20-bit sequence of binary ones used to signal the end of MP".
-         *
-         * The far end sends it only once it holds an acknowledgement — MP′ in V.34
-         * (§11.4.1.1.3, §11.4.1.2.3), CP′ in V.90 (§9.4.2.4) — and both hunts cut the
-         * acknowledging sequence out of the front of the ring, so once armed the scan
-         * starts there and the first twenty ones are E: the fill bits before it are zeros,
-         * and a sequence's own frame sync is seventeen ones followed by a start bit of 0.
-         * Lazy rather than per bit, because V.90's hunt for CP′ runs after these symbols
-         * have been decoded, not between them. B1 begins on the symbol after E's last.
+         * E (§10.1.3.2): 20 ones after the acknowledging MP′ (§11.4.1.1.3) or CP′ (§9.4.2.4),
+         * which the hunts cut from the ring. B1 begins on the symbol after.
          */
         _huntE() {
           const p = this.p3;
@@ -22335,15 +20891,7 @@ var SynthModemDSP = (() => {
           if (this._p4) return !!(this._p4.ackSeen && this._p4.ackSeen());
           return !!this.peerMPPrime;
         }
-        /**
-         * Data mode, from symbol `b1` on: B1 (§10.1.3.1), then data.
-         *
-         * The timing is S's and stays S's — the same base, the same symbol clock — and so
-         * is the gain. §10.1.3's NOTE has the average power of Phases 3 and 4 maintained
-         * in B1 and data mode, and this end's S reference is one of point 0's rotations at
-         * that power, so dividing by it puts the data constellation on its own lattice.
-         * Which rotation the reference holds is what the parity resolution settled.
-         */
+        /** Data from symbol `b1`: S's timing and gain carry on (§10.1.3's NOTE), dividing onto the lattice. */
         _enterDataRx(b1) {
           const r = this._sRef;
           if (!r) return;
@@ -22394,15 +20942,7 @@ var SynthModemDSP = (() => {
             this.emit("ready", { bps: this._rate, remoteDetected: true });
           }
         }
-        /**
-         * §11.4 — MP arrives in this same stream now, because §10.1.3.9's 4-point form is
-         * §10.1.3.3's chain and that is what the decode above already inverts. The frame
-         * sync locates a candidate and the CRC is what separates it from TRN, whose
-         * descrambled bits are constant ones and cannot also satisfy sixteen CRC bits.
-         *
-         * V.90's analogue modem does not run this: its Phase 4 upstream carries CP, and
-         * the digital modem's own hunt reads these bits from the outside.
-         */
+        /** §11.4's MP in the same stream (§10.1.3.9's 4-point form); the CRC rejects TRN. Not V.90's analogue. */
         _huntMP() {
           if (this._p4 || this.peerMPPrime) return;
           const p = this.p3;
@@ -22610,15 +21150,7 @@ var SynthModemDSP = (() => {
         _rxByte(b) {
           if (this._rxData) this.emit("data", Buffer.from([b]));
         }
-        /**
-         * Take the far end's MP. The rate we read is the one for the direction the peer
-         * transmits, which is the opposite field from the one we filled in.
-         */
-        /**
-         * The fastest ladder rate this end's RECEIVER can take, from what its equaliser
-         * measured in training (see RATE_SIGMA2_MAX), at most the configured rate. With
-         * too little measured — a short Phase 3 — it is the configured rate, as before.
-         */
+        /** The fastest rate our receiver can take from its training (RATE_SIGMA2_MAX), at most the configured; that rate with too little measured. */
         _rxCap() {
           const eq = this._eq;
           const rates = ladder().filter((r) => r <= this._configuredRate);
@@ -22635,13 +21167,9 @@ var SynthModemDSP = (() => {
           return ladder().filter((r) => r <= this._configuredRate);
         }
         /**
-         * Table 20's MP, built from this end's measured cap the first time one is sent
-         * and latched: an MP that changed between repetitions would be two different
-         * sequences. The direction this end receives carries what its receiver measured,
-         * the one it transmits the configured ceiling, and bit 50 allows the two to
-         * differ (as BinModem's and d-modem's do). The capability mask is every ladder
-         * rate up to the configured one. V.90's upstream instance runs one rate, the
-         * digital modem's MP's (V90._rateUp), so it keeps both fields at that.
+         * Table 20's MP, latched at first send: what our receiver measured for its
+         * direction, the configured ceiling for the other, bit 50 allowing them to differ.
+         * V.90's upstream keeps both at the digital modem's one rate (V90._rateUp).
          */
         _mpBits(ack) {
           if (this._mpCap == null) this._mpCap = this._rxCap();
@@ -22668,10 +21196,9 @@ var SynthModemDSP = (() => {
           return this[key];
         }
         /**
-         * §11.4.1.1.3 / §11.4.1.2.3, as BinModem's negotiate(): each direction runs the
-         * fastest rate both masks enable within both MPs' maxima for it, unless either
-         * MP disallows asymmetric rates, when both run the fastest within all four.
-         * { tx, rx } for this end, or null without both MPs.
+         * §11.4.1.1.3 / §11.4.1.2.3, as BinModem's negotiate(): each direction the fastest
+         * both masks enable within both maxima, or symmetric if either MP forbids
+         * asymmetry. { tx, rx }, or null without both MPs.
          */
         _negotiated() {
           const ours = this._mpOurs, far = this.peerMP;
@@ -22690,11 +21217,7 @@ var SynthModemDSP = (() => {
           a2c = a2c || floor;
           return this.role === "originate" ? { tx: c2a, rx: a2c } : { tx: a2c, rx: c2a };
         }
-        /**
-         * Each direction at its negotiated rate (_negotiated; V.90's upstream at its
-         * one rate). Applied at data entry, once per direction, and a no-op when nothing
-         * has been agreed below the configured rate.
-         */
+        /** Each direction at its negotiated rate, at data entry, once per direction. */
         _useRate(which) {
           const n = this._v90Up ? null : this._negotiated();
           let txRate, rxRate;
@@ -24332,18 +22855,9 @@ var SynthModemDSP = (() => {
           }
         }
         /**
-         * §9.2's part, and the four sequences that go with it.
-         *
-         * The role split is §9.2's own and it is the mirror of V.34's: the DIGITAL modem
-         * — this class's answer side — plays the part §11.2 gives the call modem, tone B
-         * and INFO0d; the ANALOGUE modem, which is the originate side and the one a
-         * browser runs, plays the answer modem's part with tone A and INFO0a. Getting
-         * that backwards would put both modems on the same tone, which is the same shape
-         * of mistake `setPhase3Lead` exists to prevent one phase later.
-         *
-         * Table 8 is Table 14/V.34 and Table 9 is Table 15/V.34 — the Recommendation says
-         * so and V90Phase2.js asserts it — so INFO0a and INFO1d are built by the V.34
-         * class's own builders and only INFO0d and Table 10's INFO1a are supplied here.
+         * §9.2's parts, the mirror of V.34's: the digital modem plays the call modem's
+         * (tone B, INFO0d), the analogue modem the answer modem's (tone A, INFO0a). Tables
+         * 8/9 are Tables 14/15 of V.34, so only INFO0d and Table 10's INFO1a are built here.
          */
         _phase2Profile() {
           if (this.isDigital) {
@@ -24363,14 +22877,7 @@ var SynthModemDSP = (() => {
             settle: () => this._settlePhase2Analogue()
           };
         }
-        /**
-         * Table 7/V.90 — INFO0d, which is Table 14/V.34's capability bits plus what only
-         * a digital modem can declare.
-         *
-         * The V.34 capability half describes V.34 MODE — what this modem would fall back
-         * to if the analogue modem asked for it in INFO1a bits 37:39 — so it is the
-         * upstream V.34 instance's own answer, taken from it rather than restated.
-         */
+        /** Table 7's INFO0d: V.34's capability half from the upstream instance, then the digital modem's fields. */
         _info0dBits() {
           const v34 = P2.parseInfo(P2.INFO0, this.up.phase2Info0Bits()) || {};
           return P2.buildInfo(V90P2.INFO0D, {
@@ -24390,15 +22897,10 @@ var SynthModemDSP = (() => {
             reserved26: 0,
             ackInfo0: v34.ackInfo0 | 0,
             // §9.2.1.2.1's bit 28, kept in step with V.34's
-            // Bits 29:32 and 33:37 are transmit power, "in −1 dBm0 steps where 0
-            // represents −6 dBm0" and "−0.5 dBm0 steps where 0 represents −0.5 dBm0".
-            // This link has no transmit level control at either end, so both declare the
-            // top of their range, which is the nominal each clause names.
+            // Bits 29:32 and 33:37: no level control, so the top of the range (the nominal).
             nominalPower: 0,
             maxPower: 0,
-            // Bit 38 — "the digital modem's power shall be measured at the output of the
-            // codec". It is: this modem's output IS codewords, and there are no terminals
-            // downstream of them on this transport.
+            // Bit 38: measured at the codec; our output is codewords.
             powerAtCodec: 1,
             // Bit 39 — "0 = µ-law, 1 = A-law". `_aLaw` is what the mapper is built on.
             aLaw: this._aLaw ? 1 : 0,
@@ -24408,14 +22910,7 @@ var SynthModemDSP = (() => {
             reserved41: 0
           });
         }
-        /**
-         * Table 10/V.90 — INFO1a, the analogue modem's request for V.90.
-         *
-         * Every field here was a locally chosen constant before this: U_INFO, the
-         * upstream symbol rate and MD's length were agreed by both ends reading the same
-         * number rather than by either end saying it, and a value both ends read cannot
-         * be caught by any round trip however wrong it is. So they are transmitted now.
-         */
+        /** Table 10's INFO1a: U_INFO, the upstream symbol rate and MD length, transmitted rather than agreed. */
         _info1aBits() {
           return P2.buildInfo(V90P2.INFO1A_V90, {
             reserved12: 0,
@@ -24434,15 +22929,8 @@ var SynthModemDSP = (() => {
           });
         }
         /**
-         * §9.2.1.1.8 — what the digital modem does with INFO1a.
-         *
-         * "Proceed to Phase 3 of the start-up procedure if bits 37:39 of INFO1a indicate
-         * the integer 6. If bits 37:39 indicate an integer between 0 and 5, the digital
-         * modem shall proceed in accordance with 11.3.1.1/V.34 assuming the role of a
-         * call modem." The second branch hands the call to the V.34 instance, which
-         * already played the call modem's part of Phase 2; whoever owns this modem takes
-         * it over from the 'fallback' event. A Conexant asks for it on a retrain when the
-         * line will not carry PCM.
+         * §9.2.1.1.8: bits 37:39 = 6 is Phase 3; 0–5 hands the call to the V.34 instance as a
+         * call modem ('fallback'). A Conexant asks for it on a retrain the line cannot carry.
          */
         _settlePhase2Digital(info1) {
           this.phase2Mode = info1.mode;
@@ -24467,12 +22955,7 @@ var SynthModemDSP = (() => {
             this.up.negotiatedSymbolRate = S;
           }
         }
-        /**
-         * The signal on the wire now, named as §8/§9 name it. Read-only, like V34's.
-         * The DIGITAL modem's downstream is this class's own stage machine; the
-         * ANALOGUE modem transmits through the V.34 instance, so it defers to that —
-         * which is the same split setPhase3Lead and setPhase2Profile exist for.
-         */
+        /** The signal on the wire now (§8/§9 names); the analogue modem's is the V.34 instance's. */
         describe() {
           if (!this.isDigital) return this.up ? this.up.describe() : null;
           const st = this.txStage;
@@ -24481,11 +22964,7 @@ var SynthModemDSP = (() => {
           if (!(st in PHASE)) return null;
           return { phase: PHASE[st], signal: st };
         }
-        /**
-         * Table 10 bits 34:36 — the upstream symbol rate, 3000, 3200 or 3429. 3429 only
-         * where INFO0d bit 40 says the digital modem can receive it (Table 7); otherwise
-         * 3200, or 3000 where INFO1d gives 3200 no data rate and 3000 one.
-         */
+        /** Table 10 bits 34:36: 3429 where INFO0d bit 40 allows (Table 7), else 3200, or 3000 per INFO1d. */
         _upstreamSymbolRate() {
           const p2 = this.up._p2 || {};
           const i0 = p2.peerInfo0, i1 = p2.peerInfo1;
@@ -24529,18 +23008,7 @@ var SynthModemDSP = (() => {
             ucodes
           };
         }
-        /**
-         * §8.3.1 — Ja is now on the wire as a SIGNAL: "Sequence Ja consists of repetitions
-         * of the DIL descriptor detailed below. The modulation used for transmitting Ja is
-         * as defined in 10.1.3.3/V.34." That is V.34's J modulation, which the upstream
-         * V.34 class already emits for its own J, so Ja is that chain fed the descriptor's
-         * bits instead of Table 18's pattern.
-         *
-         * It used to travel as a DLE-framed byte payload on the Phase 4 control channel —
-         * bit-exact content, but arriving after the upstream had reached data mode, which
-         * put a Phase 3 signal inside Phase 4. The descriptor built here is unchanged;
-         * only its carriage moved.
-         */
+        /** §8.3.1's Ja: the DIL descriptor on 10.1.3.3/V.34's J modulation, through the upstream's stage machine. */
         _installPhase3Tail() {
           this._dil = this._buildDILDescriptor();
           const jaBits = P3.buildDIL(this._dil);
@@ -24558,9 +23026,7 @@ var SynthModemDSP = (() => {
             // §9.3.2.6 / §9.3.2.7
             jprimeD: () => this._jprimeDSeen,
             // §9.3.2.8
-            // §9.3.2.9/.10 leave "enough of the DIL sequence" to the analogue modem. One
-            // full pass of the probe it asked for is that judgement, made from its own
-            // descriptor — not a length the two ends have to agree on.
+            // §9.3.2.9/.10's "enough of the DIL": one full pass of what it asked for.
             dilDone: () => this.isDigital ? this._dilSymsSeen >= dilSyms : !!this._dilChosen
           });
         }
@@ -24582,15 +23048,7 @@ var SynthModemDSP = (() => {
             return;
           }
         }
-        /**
-         * Parse one descriptor at `at`, or null.
-         *
-         * Table 12's LENGTH is not fixed — α and β move every field after SP and TP — so
-         * N, L_SP and L_TP are read from the head first and the descriptor's own length is
-         * computed from them before the rest is parsed. The CRC is what makes this safe to
-         * run against a stream that also carries S, PP and TRN: a 17-one run in
-         * differentially-misread training will not also satisfy a 16-bit CRC.
-         */
+        /** One descriptor at `at`, or null: N, L_SP, L_TP first (they set Table 12's length); the CRC rejects training. */
         _tryParseJa(bits, at) {
           if (at + 64 > bits.length) return null;
           const head = bits.slice(at, at + 64);
@@ -24613,13 +23071,7 @@ var SynthModemDSP = (() => {
         get bpsUpstream() {
           return this._rateUp;
         }
-        /** Bytes to send to the peer. Digital modem → downstream PCM; analogue → V.34. */
-        /**
-         * V.42 (vendor/src/ec): while a link is set, data-mode bits come from and go to
-         * it in place of start-stop characters. Each direction is its own pump here:
-         * the digital modem sends downstream PCM and hears the upstream V.34, the
-         * analogue modem the reverse; null puts the characters back.
-         */
+        /** V.42's bit stream in place of characters, per direction (downstream PCM, upstream V.34); null puts them back. */
         setBitLink(link) {
           this._link = null;
           if (!link) {
@@ -24636,16 +23088,13 @@ var SynthModemDSP = (() => {
             } });
           }
         }
+        /** Bytes to send: digital modem → downstream PCM; analogue → V.34. */
         write(bytes) {
           if (this.isDigital) {
             for (const b of bytes) this.txByteQ.push(b & 255);
           } else this.up.write(bytes);
         }
-        /**
-         * Payload bytes still queued for transmission. Follows write()'s split: the
-         * analogue modem holds nothing of its own, so reading txByteQ for both roles
-         * would report an upstream that is never draining as permanently empty.
-         */
+        /** Payload still queued, by write()'s split (the analogue modem's is the upstream's). */
         get txPending() {
           return this.isDigital ? this.txByteQ.length : this.up.txPending;
         }
@@ -24657,15 +23106,8 @@ var SynthModemDSP = (() => {
           this._rdMagsNow = this.C.map((c) => c.ascMag[c.ascMag.length - 1].mag);
         }
         /**
-         * §9.4.2.1's CPt — "the constellation parameters that the digital modem shall use
-         * during Phase 4 TRAINING" — as an encoder of its own.
-         *
-         * §§8.6.2, 8.6.3 and 8.6.5 all send TRN2d, MP and Ed through §5.4's encoder on this
-         * set, not on the data-mode one, and not as a sign on a single codeword: the
-         * training constellation is what the analogue modem's receiver is conditioned for
-         * before CP has told either end what data mode will be. Both ends build it from the
-         * same CPt — the analogue modem from the one it wrote, the digital modem from the
-         * one it read.
+         * §9.4.2.1's CPt as its own encoder: TRN2d, MP and Ed go through §5.4's encoder on
+         * the training set (§8.6.2, .3, .5), built by both ends from the same CPt.
          */
         _configureTraining(cp) {
           this._cpt = cp;
@@ -24679,12 +23121,7 @@ var SynthModemDSP = (() => {
         get carrying() {
           return this._ready && !this._retraining && !this._reneg;
         }
-        /**
-         * Begin a retrain from data mode (§9.5.1.1, §9.5.2.1). V.90's start-up holds
-         * too much of a call's state to wind back in place, so the handshake answers
-         * `retrain` with a fresh instance that enters Phase 2 at the retrain's step
-         * (resumeFrom), as BinModem's modem goes back to its phase 2.
-         */
+        /** A retrain (§9.5.1.1, §9.5.2.1): the handshake builds a fresh instance (resumeFrom), as BinModem does. */
         retrain() {
           if (!this._ready || this._retraining) return false;
           this._retraining = true;
@@ -24701,12 +23138,7 @@ var SynthModemDSP = (() => {
           this.emit("retrain", { why: `no ${what}` });
           return true;
         }
-        /**
-         * This instance continues a call `prev` was carrying: §9.5's silence, then
-         * this modem's tone and Phase 2 from §9.2.1.1.3 (digital, tone B) or
-         * §9.2.2.1.3 (analogue, tone A), the INFO0s as exchanged at the call's start.
-         * Bytes written and not yet sent go with it.
-         */
+        /** Continue `prev`'s call: §9.5's silence, our tone, Phase 2 from §9.2.1.1.3 / §9.2.2.1.3; bytes go with it. */
         resumeFrom(prev) {
           const was = prev.up && prev.up._p2;
           this.up._p2Retrain = true;
@@ -24724,13 +23156,7 @@ var SynthModemDSP = (() => {
           this._v8Done = !!done;
           if (done && this.txStage === "tone") this.txStage = "phase2";
         }
-        // ─── Phase 4: CP (analogue → digital, over the upstream V.34) ─────────────
-        // Genuine Table 14/V.90 bit layout — see V90Phase4.js. CP is what actually
-        // configures the downstream: rate (drn), shaping redundancy (Sr), lookahead,
-        // the shaper coefficients in the spec's signed Q1.6, the codec selection, the
-        // constellation set and the per-interval index. The digital modem cannot send
-        // a data frame until it arrives.
-        /** The analogue modem's CPt configuration: data mode's S, K at most Table 17's. */
+        // ─── Phase 4: CP (Table 14, V90Phase4.js) configures the downstream; no data frame before it.
         _trainingCfg() {
           const S = this.cfg.S, K = Math.min(KT_MAX, this.cfg.K);
           return trainingConfig(K + S - 8, 6 - S);
@@ -24738,16 +23164,11 @@ var SynthModemDSP = (() => {
         _buildCPBits(cpt = false, ack = false) {
           return P4.buildCP({
             cpt,
-            // CPt's rate is Table 17's, coded (drn + 8) — see trainingConfig. Data mode's
-            // shaping with K capped at Table 17's 24; the data constellations carry at
-            // least that, since they carry the data K.
+            // CPt's rate is Table 17's (drn + 8); data mode's shaping with K capped at 24.
             drn: cpt ? this._trainChoice ? this._trainChoice.drn : this._trainingCfg().drn : (this._renegCfg || this.cfg).drn,
             Sr: (this._renegCfg || this.cfg).Sr,
-            // Table 14 bits 49:50 — lₐ is the analogue modem's choice, and §9.4.2.1 lets it
-            // make a different one for training than for data. Zero is taken for CPt: the
-            // shaper's lookahead is a pipeline delay, so a non-zero one leaves the last lₐ
-            // frames of every Phase 4 signal inside the encoder — and the signal that ends
-            // Phase 4 is Ed, which is two frames long.
+            // Bits 49:50: lₐ 0 for CPt (§9.4.2.1 allows a different one): a lookahead would
+            // hold Ed's two frames inside the encoder.
             ld: cpt ? 0 : this.lookahead,
             ack: ack || this._mpSeen,
             silent: false,
@@ -24762,12 +23183,7 @@ var SynthModemDSP = (() => {
             constellationsDiffer: false
           });
         }
-        /**
-         * §9.4.2's part of Phase 4, handed to the upstream V.34: CPt until the digital
-         * modem's R-to-R̄i transition, then CP and CP′, then §10.1.3.2/V.34's E. §8.5.2
-         * gives all of them §10.1.3.9/V.34's modulation, which is the chain the upstream
-         * already runs for J and Ja, so what this supplies is the bits and the one gate.
-         */
+        /** §9.4.2's Phase 4 for the upstream: CPt until R-to-R̄i, CP, CP′, then E (§8.5.2's modulation). */
         _installPhase4() {
           this.up.setPhase4({
             rbarSeen: () => this._rbarSeen,
@@ -24799,9 +23215,7 @@ var SynthModemDSP = (() => {
           this._cpApplied = true;
           return true;
         }
-        // ─── Phase 4: MP (digital → analogue, downstream) ─────────────────────────
-        // Genuine Table 16/V.90 Type 0 layout (no precoder coefficients — the
-        // precoder is degenerate on a flat channel, as it is for V.34 here).
+        // ─── Phase 4: MP (Table 16 Type 0) downstream.
         _buildMPBits(ack, D) {
           if (this.isDigital && !this._upCapLatched) {
             this._upCapLatched = true;
@@ -24832,13 +23246,7 @@ var SynthModemDSP = (() => {
           this._mpSeen = true;
           return true;
         }
-        /**
-         * §9.4.2 — CP off the upstream Phase 4 signalling, out of the same differentially
-         * encoded bit stream Ja arrived in. CP's LENGTH varies with the number of
-         * constellations it carries, which Table 14's fixed fields give ahead of them:
-         * the highest interval index plus one, doubled when bit 128 adds the codec's
-         * (P4.cpCount). The CRC then closes at that length or the candidate is not CP.
-         */
+        /** §9.4.2's CP from the upstream bits; its length from the fixed fields (P4.cpCount), then the CRC closes it. */
         _huntCP() {
           if (this._cpPrimeSeen || this.txStage !== "p4" && this.txStage !== "data") return;
           const b = this.up.p3 && this.up.p3.bits;
@@ -24890,14 +23298,9 @@ var SynthModemDSP = (() => {
         }
         // ═══ TX ═══════════════════════════════════════════════════════════════════
         /**
-         * The digital modem's echo canceller is the upstream V.34 instance's, which hears
-         * the upstream: everything this end transmits goes into it on the instance's own
-         * sample clock, Phase 2 by the instance itself and the PCM from Sd on here. It
-         * trains on §9.3.1's TRN1d and Jd, sent while the analogue modem is silent
-         * (§9.3.2.4), and holds from the analogue modem's next burst on. A gateway's
-         * hybrid returns this end's PCM: a Conexant's upstream came 22.5 dB over it
-         * through an ATA, the upstream receiver measured 20 dB, and 21 600's data was
-         * read as noise.
+         * Everything sent goes into the upstream instance's canceller on its sample clock
+         * (Phase 2 by the instance, PCM from Sd here); it trains on TRN1d and Jd while the
+         * analogue modem is silent (§9.3.2.4). A gateway's hybrid returns our PCM.
          */
         generateAudio(count) {
           if (!this.isDigital) return this.up.generateAudio(count);
@@ -24991,9 +23394,7 @@ var SynthModemDSP = (() => {
                 out[c] = toFloat(signedCodeword(this._uInfo, sign, this._txMag));
                 break;
               }
-              // §8.4.2 / §8.4.3 — Table 13's 72 bits, then twelve zeroes, both
-              // scrambled, differentially encoded, and carried as the SIGN of the
-              // U_INFO codeword.
+              // §8.4.2 / §8.4.3: Table 13's 72 bits, twelve zeroes, on the U_INFO codeword's sign.
               case "jd":
               case "jprimed": {
                 if (!this.txJdBits || !this.txJdBits.length) {
@@ -25028,15 +23429,8 @@ var SynthModemDSP = (() => {
                 out[c] = toFloat(signedCodeword(this._uInfo, sign, this._txMag));
                 break;
               }
-              // §8.4.1 — the requested probe. §9.3.1.6: "The digital modem shall send the
-              // DIL requested by the analogue modem. After receiving a subsequent
-              // S-to-S̄ transition, the digital modem shall complete sending the current
-              // segment of the DIL and proceed to Phase 4." Both halves are now signals:
-              // the transition is §9.3.2.10's, counted by the upstream V.34 receiver, and
-              // "complete the current segment" is why the test sits at a segment boundary
-              // rather than per symbol. §8.4.1's requirement that DIL terminate on a
-              // segment boundary is therefore met by the procedure rather than by playing
-              // exactly one repetition and stopping.
+              // §8.4.1 / §9.3.1.6: the requested DIL until the next S-to-S̄, completing the
+              // current segment.
               case "dil": {
                 if (!this.txDilSyms.length) {
                   if (this._dilTerminated()) {
@@ -25055,10 +23449,7 @@ var SynthModemDSP = (() => {
                 out[c] = toFloat(signedCodeword(sym.ucode, sym.sign > 0 ? 1 : 0, this._txMag));
                 break;
               }
-              // §9.4.1 — Phase 4 on the downstream: Ri, R̄i, TRN2d, MP, MP′, Ed. Every
-              // one of them is a PCM codeword with a sign, which is what Table 16's
-              // "fill bits to the next multiple of 6 symbols" means and what retires the
-              // byte channel MP used to travel on.
+              // §9.4.1: Ri, R̄i, TRN2d, MP, MP′, Ed, all signed PCM codewords.
               case "p4": {
                 const s = this._p4Symbol();
                 if (s === null) {
@@ -25088,27 +23479,7 @@ var SynthModemDSP = (() => {
           }
           return out;
         }
-        /**
-         * Phase 3's scrambler: GPC again (§5.3 defers to clause 7/V.34, which is what
-         * _scramble runs), but on its OWN register.
-         *
-         * §8.4.5 requires the scrambler to be initialized to zero before TRN1d, and
-         * the data scrambler is reset when data begins. Sharing one register would
-         * make the data path's state depend on how many Phase 3 symbols happened to
-         * be sent, which is a coupling with nothing to gain: the two are separate
-         * runs of the same polynomial, and keeping them separate leaves the tested
-         * data path bit-identical to before Phase 3 existed.
-         */
-        /**
-         * Enter data mode, or report that it cannot be entered yet.
-         *
-         * Phase 4 needs CP: the digital modem cannot encode a data frame until the
-         * analogue modem has told it which constellations to use, and `coder` does not
-         * exist until _applyCP builds it. In practice CP has long since arrived — it
-         * is written immediately after Ja on the same byte channel and DIL is seconds
-         * long — but the stage machine must not be able to reach the coder without it,
-         * and returning false here means the caller emits silence and asks again.
-         */
+        /** Data mode, or false until CP has built the coder (_applyCP). */
         _enterData() {
           if (!this._cpApplied || !this.coder) return false;
           this.coder.reset();
@@ -25122,11 +23493,7 @@ var SynthModemDSP = (() => {
           return true;
         }
         // ─── §9.6 rate renegotiation, the digital modem ──────────────────────────
-        /**
-         * Begin one: `initiating` from this end (§9.6.1.1), else on the analogue
-         * modem's S (§9.6.1.2.1). The downstream keeps its data frames throughout; what
-         * the analogue modem sends next is S̄ and CP, read as Phase 4's are.
-         */
+        /** `initiating` (§9.6.1.1), or on the analogue modem's S (§9.6.1.2.1); S̄ and CP follow. */
         _beginReneg(initiating) {
           if (!this.isDigital || !this._ready || this._retraining || this._reneg) return false;
           this.renegotiations = (this.renegotiations || 0) + 1;
@@ -25144,12 +23511,7 @@ var SynthModemDSP = (() => {
           this.emit("renegotiate", { why: initiating ? "asked" : "far end" });
           return true;
         }
-        /**
-         * Begin a rate renegotiation from data mode (§9.6.1.1 / §9.6.2.1). The digital
-         * modem may offer to receive no faster than `maxUpBps` upstream (its MP); the
-         * downstream rate is the analogue modem's to choose in CP. False, and nothing
-         * done, outside data mode.
-         */
+        /** A renegotiation (§9.6.1.1 / §9.6.2.1): the digital modem's MP caps the upstream; CP picks the downstream. */
         renegotiate(maxUpBps) {
           if (!this.isDigital) return this._renegotiateAnalogue(maxUpBps);
           if (!this._beginReneg(true)) return false;
@@ -25167,11 +23529,7 @@ var SynthModemDSP = (() => {
           const u = this.up;
           return !!(u._reneg && u._reneg.rxStarted && u.p3 && u.p3.sbarCount > 0);
         }
-        /**
-         * Rd, R̄d, TRN2d, MP, MP′, Ed, then B1d and data at CP's new rate. Training goes
-         * through CPt's mapping with the data CP's redundancy, look-ahead and shaping,
-         * as BinModem's digital modem trains a renegotiation.
-         */
+        /** Rd, R̄d, TRN2d, MP, MP′, Ed, B1d at CP's rate, trained as BinModem's digital modem does. */
         _renegTx() {
           this._reneg.txStarted = true;
           const cpt = this._cpt, cp = this._cpData;
@@ -25189,11 +23547,7 @@ var SynthModemDSP = (() => {
           this._p4TrainStarted = false;
           this._p4Flushed = false;
         }
-        /**
-         * The analogue modem's half (§9.6.2). As initiator it asks for a downstream no
-         * faster than `maxBps` (on the ladder, and offered in the digital modem's Jd) and
-         * sends S, S̄ and CP at once; as responder it waits for Rd's turn to R̄d.
-         */
+        /** The analogue half (§9.6.2): initiating asks for at most `maxBps`, sending S, S̄, CP; else waits for Rd-to-R̄d. */
         _renegotiateAnalogue(maxBps, noise) {
           if (!this._ready || this._retraining || this._reneg) return false;
           const offered = this._peerDownstreamRates && this._peerDownstreamRates.length ? this._peerDownstreamRates : legalRates();
@@ -25348,13 +23702,7 @@ var SynthModemDSP = (() => {
           this._reneg = null;
           this.emit("renegotiated", { bps: this._rate, bpsUpstream: this._rateUp });
         }
-        /**
-         * The next MP, MP′ or Ed sequence, or false when §9.4.1.5's Ed has been sent.
-         *
-         * Each sequence is a whole number of data frames by construction — Table 16 fills
-         * MP to one and §8.6.2 makes Ed exactly two — so a sequence boundary is always a
-         * frame boundary and the encoder never straddles two.
-         */
+        /** The next MP, MP′ or Ed, or false after §9.4.1.5's Ed; each is whole data frames. */
         _p4NextSequence() {
           const D = this.cfgT.D;
           const capped = !this._reneg && this._p4Reps >= P4_MP_MAX_REPS && (this._p4StageSyms || 0) >= P4_MP_MAX_S * 8e3;
@@ -25379,11 +23727,7 @@ var SynthModemDSP = (() => {
           this._p4StageSyms = (this._p4StageSyms || 0) + Math.ceil(this.txP4Bits.length / D) * 6;
           return true;
         }
-        /**
-         * One symbol of a Phase 4 signal that goes through §5.4's encoder, pulling another
-         * six-symbol data frame from `next` whenever the last one is spent. The counter is
-         * in SYMBOLS because every clause in §9.4 states its lengths in T.
-         */
+        /** One Phase 4 symbol through §5.4's encoder, refilling frames from `next`; counted in T as §9.4 is. */
         _p4Frame(next) {
           if (!this.txP4Syms || !this.txP4Syms.length) {
             if (!this._p4TrainStarted) {
@@ -25415,27 +23759,13 @@ var SynthModemDSP = (() => {
           this._p4Flushed = false;
         }
         /**
-         * One downstream Phase 4 symbol, or null when Ed has ended the phase.
-         *
-         * §8.6.4's NOTE — "Neither R nor R̄ are differentially encoded. This imposes a
-         * requirement on the receiver to be able to detect these sequences regardless of
-         * their polarity" — is stated as an exception, which is what says the rest of the
-         * sign-carried Phase 4 signals are differentially encoded, exactly as §8.4.2's Jd
-         * is. MP, MP′ and Ed therefore ride the Jd chain and R and R̄i do not.
-         *
-         * The one divergence, stated rather than absorbed: §8.6.5 generates TRN2d through
-         * "the encoder of 5.4" on the constellation CPt passed, and there is no separate
-         * training constellation here — CPt carries the same set CP does. TRN2d is
-         * therefore §8.4.5's form, scrambled ones on the sign of the U_INFO codeword,
-         * which is what TRN1d already is. Its LENGTH and its place in the procedure are
-         * the Recommendation's.
+         * One downstream Phase 4 symbol, or null after Ed. §8.6.4's NOTE excepts R and R̄
+         * from differential coding, so MP, MP′ and Ed ride the Jd chain.
          */
         _p4Symbol() {
           const u = this._uInfo;
           for (; ; ) switch (this._p4Stage) {
-            // §9.4.1.1 — "transmit signal Ri for a minimum of 192T", until CPt. The end is
-            // taken at a data frame boundary: every Phase 4 signal is a whole number of
-            // six-symbol frames, or the downstream walks off the phase Sd established.
+            // §9.4.1.1: Ri for at least 192T until CPt, ending on a frame boundary.
             case "ri": {
               if (this._p4N >= RI_MIN_SYMBOLS && this._cptSeen && this._p4N % P4.R_PERIOD === 0) {
                 this._p4Stage = "rbari";
@@ -25444,10 +23774,8 @@ var SynthModemDSP = (() => {
               }
               return signedCodeword(u, P4.R_SIGNS[this._p4N++ % P4.R_PERIOD], this._txMag);
             }
-            // §9.6.1.1.1 / §9.6.1.2.2 — "signal Rd for 384T and R̄d for 24T", Rd being
-            // §8.6.4's R on "the highest power PCM codeword from the data mode
-            // constellation of each data frame interval as passed in CP". TRN2d follows,
-            // which §9.6 makes optional and BinModem's digital modem sends.
+            // §9.6.1.1.1 / §9.6.1.2.2: Rd 384T and R̄d 24T on each interval's highest-power
+            // codeword (§8.6.4); TRN2d follows (optional, sent).
             case "rd": {
               if (this._p4N >= RD_SYMBOLS) {
                 this._p4Stage = "rbard";
@@ -25476,11 +23804,8 @@ var SynthModemDSP = (() => {
               }
               return signedCodeword(u, P4.RBAR_SIGNS[this._p4N++ % P4.R_PERIOD], this._txMag);
             }
-            // §9.4.1.2 — "followed by TRN2d for a minimum of 2040T". §8.6.5: scrambled
-            // binary ones through §5.4's encoder on the constellation set CPt passed, with
-            // the scrambler, differential encoder and shaper memory initialized to zero
-            // first. That is a real encoder run, not a sign on one codeword — which is what
-            // makes the analogue modem's Phase 4 receiver a new path rather than a reuse.
+            // §9.4.1.2 / §8.6.5: TRN2d ≥ 2040T, scrambled ones through §5.4's encoder on CPt's
+            // set, everything zeroed first.
             case "trn2d": {
               if (this._p4N >= TRN2D_SYMBOLS) {
                 this._p4Stage = "mp";
@@ -25496,10 +23821,7 @@ var SynthModemDSP = (() => {
                 return bits;
               });
             }
-            // §9.4.1.3 / §9.4.1.4 — MP until the analogue modem's CP, then MP′ until its
-            // CP′, then §9.4.1.5's SINGLE Ed. Every one of those is a signal the far end
-            // sends; the caps behind them are what makes a lost sequence degrade to a
-            // connect rather than to a hang.
+            // §9.4.1.3–.5: MP until CP, MP′ until CP′, one Ed; caps make a lost sequence a connect.
             case "mp":
             case "mpprime":
             case "ed": {
@@ -25528,6 +23850,7 @@ var SynthModemDSP = (() => {
               return null;
           }
         }
+        /** Phase 3's scrambler: GPC (§5.3) on its own register, zeroed before TRN1d (§8.4.5). */
         _scramble3(bit) {
           const r = this.scr3;
           const o = bit ^ r[this._txTap] ^ r[22];
@@ -25641,16 +23964,8 @@ var SynthModemDSP = (() => {
           this._trim(4 * SYMS_PER_FRAME);
         }
         /**
-         * Lock the Sd pattern. Its first symbol is data frame interval 0, so finding
-         * the pattern's phase IS frame alignment — no timing recovery, no equalizer,
-         * nothing fractional. Requires MATCH_REPS consecutive clean repetitions so a
-         * stray transient cannot false-lock.
-         *
-         * The search is a single forward pass: `huntPos` is an absolute sample index
-         * that only ever advances, so each candidate offset is tested once no matter
-         * how the RX audio is chunked. (Rescanning the whole buffer per chunk is
-         * quadratic and, with a one-second answer tone sitting in front of Sd, slow
-         * enough to look like a hang.)
+         * Lock Sd: its first symbol is frame interval 0, so its phase is frame alignment.
+         * MATCH_REPS clean repetitions; forward-only (`huntPos`), or quadratic.
          */
         _huntSd() {
           const MATCH_REPS = 3;
@@ -25682,12 +23997,7 @@ var SynthModemDSP = (() => {
             this.rxBase += drop;
           }
         }
-        /**
-         * Consume aligned six-symbol groups. While still in Sd, groups carry the zero
-         * symbol at intervals 1 and 4; a data frame never can (the constellation's
-         * smallest magnitude is well above zero), so the first group without zeros is
-         * unambiguously the first data frame.
-         */
+        /** Aligned six-symbol groups: Sd's carry zeros at intervals 1 and 4, data never. */
         _consumeFrames() {
           for (; ; ) {
             const startAbs = this.dataStart >= 0 ? this.dataStart + this._framesDone * SYMS_PER_FRAME : this.sdPhase + this._sdGroups * SYMS_PER_FRAME;
@@ -25766,15 +24076,7 @@ var SynthModemDSP = (() => {
             this._uartConsume();
           }
         }
-        /**
-         * One six-symbol group of the digital modem's Phase 3, read as signs.
-         *
-         * §8.4.5, §8.4.2 and §8.4.3 all carry their bits as "the sign of the PCM codeword
-         * whose Ucode is U_INFO", with a sign of 1 positive. Jd and J′d are differentially
-         * encoded on top of that; TRN1d is not. Differential decoding is initial-state
-         * free and the clause 7 descrambler is self-synchronising, so neither the symbol
-         * the far end initialised from nor its scrambler state has to be known.
-         */
+        /** A Phase 3 group as signs of the U_INFO codeword (§8.4.5, §8.4.2, §8.4.3); Jd and J′d differential. */
         _p3Downstream(v) {
           for (let k = 0; k < SYMS_PER_FRAME; k++) {
             const sign = v[k] > 0 ? 1 : 0;
@@ -25795,13 +24097,8 @@ var SynthModemDSP = (() => {
           else if (!this._jprimeDSeen) this._huntJprimeD();
         }
         /**
-         * One six-symbol group of the digital modem's Phase 4. Returns true when this
-         * group is the first DATA frame — that is, when Ed has ended §9.4.1.
-         *
-         * §8.6.4's NOTE is the whole design of the R stage: R̄ inverts R at every
-         * position, so a receiver keyed on the absolute sign finds the R-to-R̄i transition
-         * at one polarity and misses it at the other. What is tracked is the POLARITY of
-         * the period-6 pattern, and the transition is a change in it.
+         * A Phase 4 group; true at the first data frame (after Ed). R̄ inverts R (§8.6.4's
+         * NOTE), so the pattern's polarity is tracked and the transition is its change.
          */
         _p4Downstream(v) {
           if (this._p4Stage === "r") {
@@ -25891,11 +24188,7 @@ var SynthModemDSP = (() => {
           b.splice(0, hit.at + N);
           this._p4Scan = 0;
         }
-        /**
-         * §9.3.2.6 — find Jd. Table 13's 72 bits open with a 17-one frame sync and close
-         * with a CRC, so the sync locates it and the CRC is what makes a false positive
-         * out of TRN1d's differentially-misread noise effectively impossible.
-         */
+        /** §9.3.2.6's Jd: 17-one sync, closed by its CRC. */
         _huntJd() {
           const b = this._p3Bits;
           for (let i = 0; i + P3.JD_BITS <= b.length; i++) {
@@ -25912,11 +24205,7 @@ var SynthModemDSP = (() => {
             return;
           }
         }
-        /**
-         * §9.3.2.8 — J′d is twelve binary zeroes (§8.4.3) and terminates Jd. Only whole Jd
-         * repetitions precede it, so the search consumes Jd sequences as it finds them and
-         * declares J′d on the first twelve-zero run that starts on a sequence boundary.
-         */
+        /** §9.3.2.8's J′d: twelve zeroes on a Jd sequence boundary (§8.4.3). */
         _huntJprimeD() {
           const b = this._p3Bits;
           for (; ; ) {
@@ -25952,18 +24241,9 @@ var SynthModemDSP = (() => {
           return out;
         }
         /**
-         * Does this group continue the DIL this modem asked for? §8.4.1 repeats the whole
-         * sequence, so the expectation wraps. A group that does not match is the digital
-         * modem past its last segment (§9.3.1.6) and therefore Phase 4.
-         */
-        /**
-         * §9.3.2.9 — one group of the DIL this modem asked for, found and read into the
-         * analysis. The route may move every level (a pad, the other law, a robbed bit),
-         * so the group is placed by its SIGNS, which survive all of those, and by a gain
-         * common to the whole probe; every position this modem wrote is a candidate
-         * until the groups leave one. Each symbol read is fed, as sent and as received,
-         * to the analysis, and once every position has been read the constellations are
-         * chosen from it (_applyDil). A group that no longer fits is the DIL's end.
+         * §9.3.2.9: one DIL group, placed by its signs and a probe-wide gain (a pad, the
+         * other law or a robbed bit moves levels); each symbol fed to the analysis, then
+         * _applyDil. A group that fits nowhere is the DIL's end.
          */
         _dilRead(v) {
           const exp = this._dilSent;
@@ -26045,12 +24325,7 @@ var SynthModemDSP = (() => {
           if (!this._dilChosen && this._dilFedN >= L) this._applyDil();
           return true;
         }
-        /**
-         * The route, and what it carries: V90Dil's choice of data and training
-         * constellations inside the far end's power limit, at a rate its Jd offers and
-         * this end is configured to take. The receiver slices against the levels the DIL
-         * measured from here on.
-         */
+        /** V90Dil's data and training constellations for the route; the receiver slices on the DIL's levels. */
         _applyDil() {
           this._dilChosen = true;
           const route = this._dilAn.route();
@@ -26081,6 +24356,7 @@ var SynthModemDSP = (() => {
           const r = this._route;
           return r && !this.isDigital ? Float64Array.from(r.levels[k], (x) => x / PCM_TO_LEVEL) : null;
         }
+        /** Whether this group continues our DIL (§8.4.1 wraps); not is Phase 4 (§9.3.1.6). */
         _dilMatches(v) {
           const exp = this._dilExpect;
           if (!exp || !exp.length) return false;
@@ -26127,31 +24403,7 @@ var SynthModemDSP = (() => {
           this._p3PrevSign = null;
           this._p3Des.fill(0);
         }
-        /**
-         * How many symbols of Phase 3 follow S̄d, from this modem's own descriptor.
-         *
-         * The analogue modem WROTE the DIL descriptor, so DIL's length is a number it
-         * already holds rather than something it has to be told; §9.3.2.5 and §9.3.2.6
-         * make the 2040T of TRN1d the analogue modem's own count too. What is not the
-         * Recommendation's is the Jd repetition count — the real receiver decodes Jd
-         * and detects J′d, and until the analogue modem's S is on the wire there is
-         * nothing for the digital modem to stop on, so both
-         * ends read the same constant. That is the one place this pair agrees by
-         * shared constant rather than by signal, and putting Ja and S on the wire is
-         * what removes it.
-         *
-         * Every term is a multiple of six, so the data frames that follow stay on the
-         * interval-0 phase Sd established.
-         */
-        /**
-         * The NEXT DIL segment, loaded into the transmit queue.
-         *
-         * One segment at a time rather than one pass at a time, because §9.3.1.6's
-         * granularity is the segment — "complete sending the current segment of the DIL
-         * and proceed to Phase 4" — and a queue holding a whole pass can only be
-         * interrupted a pass late. §8.4.1 repeats the SEQUENCE, so the segment index
-         * wraps at the end of a pass rather than the last segment repeating.
-         */
+        /** The next DIL segment: §9.3.1.6 ends at a segment, so one at a time; §8.4.1 wraps. */
         _loadDilSegment() {
           this.txDilSyms = [];
           if (!this._dil || !this._dil.n) return;
@@ -26163,26 +24415,16 @@ var SynthModemDSP = (() => {
           this._dilSeg = (this._dilSeg + 1) % this._dilSegs.length;
           this.txDilSyms.push(...seg.syms);
         }
-        /**
-         * §9.3.1.4/.5's "detect signal S": the analogue modem's §9.3.2.7 S, which is the
-         * SECOND S of its Phase 3 — the first is the one at the head, §9.3.2.1's, that
-         * started the digital modem training in the first place.
-         */
         /** §9.3.1.5's Jd rate list: every ladder rate up to this end's configured one. */
         _jdRates() {
           return legalRates().filter((r) => r <= this._rate + 1);
         }
+        /** §9.3.1.4/.5's S: §9.3.2.7's, the analogue Phase 3's second. */
         _analogueSSeen() {
           const p3 = this.up && this.up.p3;
           return !!p3 && p3.sCount > (this._sAtJd || 0) && p3.runKind === "s" && p3.runLen >= S_REPLY_SYMBOLS;
         }
-        /**
-         * §9.3.1.6's "subsequent S-to-S̄ transition": §9.3.2.10's, which is the THIRD the
-         * analogue modem sends — the head's, then §9.3.2.8's after J′d, then this one.
-         * The NOTE under §9.3.1.6 is about exactly this counting ("failure by the digital
-         * modem to detect both S-to-S̄ transitions may result in the premature termination
-         * of DIL"), which is why the target is a count and not a flag.
-         */
+        /** §9.3.1.6's S-to-S̄: the third (§9.3.2.10); the NOTE warns of counting. */
         _dilTerminated() {
           const p3 = this.up && this.up.p3;
           return !!p3 && p3.sbarCount >= 3;
@@ -26226,13 +24468,7 @@ var SynthModemDSP = (() => {
             }
           }
         }
-        /**
-         * A byte arriving from the digital modem over the downstream PCM channel.
-         *
-         * There is no control channel left in front of it: §9.4.1 puts MP on the sign of
-         * the PCM codeword and ends Phase 4 at Ed, so by the time a byte can be framed at
-         * all the link is in data mode.
-         */
+        /** A downstream byte: data mode, as Phase 4 ends at Ed (§9.4.1). */
         _downstreamByte(b) {
           this.emit("data", Buffer.from([b]));
         }
@@ -26408,20 +24644,11 @@ var SynthModemDSP = (() => {
         }
         // ─── Start / stop ────────────────────────────────────────────────────────
         /**
-         * Start the handshake.
-         *
          * @param {object} [opts]
-         * @param {boolean} [opts.skipV8=false] — Skip V.8 entirely; jump straight
-         *     to the V.25 legacy automode probe chain. Implies skipAnsam=true
-         *     because by definition the caller has already heard ANSam from
-         *     elsewhere (the `auto` backend uses this after slmodemd-pjsip
-         *     played 12 s of ANSam and timed out waiting for CM).
-         * @param {boolean} [opts.skipAnsam=false] — Skip the ANSam phase even
-         *     in V.8 mode. Currently only meaningful in conjunction with
-         *     skipV8.
-         *
-         * Default behaviour (no opts) is unchanged: forced-protocol path,
-         * else V.8 negotiation, else V.25 fallback.
+         * @param {boolean} [opts.skipV8=false] straight to V.25 automode's probes, for
+         *     a caller that has already heard an answer tone; implies skipAnsam.
+         * @param {boolean} [opts.skipAnsam=false] only meaningful with skipV8.
+         * With neither: forced protocol, else V.8, else V.25 fallback.
          */
         start(opts) {
           opts = opts || {};
@@ -26562,12 +24789,9 @@ var SynthModemDSP = (() => {
           this.emit("handshake-failed", { protocol: null, reason: "needs-v8" });
         }
         /**
-         * What this modem is doing on the wire right now, for the UI. Read-only: it
-         * reads state the handshake and the protocols already keep and sets none, so
-         * it cannot disturb a procedure whose timing is load-sensitive — which is the
-         * whole reason this is a poll rather than a callback wired into the step lists.
-         *
-         * Returns { phase, signal, protocol } or null when there is nothing to name.
+         * What this modem is doing on the wire, for the UI: { phase, signal,
+         * protocol } or null. A poll that only reads, so it cannot disturb
+         * load-sensitive timing.
          */
         describe() {
           const proto = this._protocolName || null;
@@ -26692,11 +24916,8 @@ var SynthModemDSP = (() => {
           this._drainQueueInto(out, n);
           return out;
         }
-        /** Fill `out[0..n)` from the queue; returns how many samples came from it.
-         *  Split out of _drainQueue so a caller can tell "the queue supplied this
-         *  whole block" from "the queue ran dry at sample k" — a distinction the
-         *  V8_NEGOTIATE branch needs and cannot get by inspecting the samples,
-         *  because queued silence and no queue at all produce identical zeros. */
+        /** Fill out[0..n) from the queue; returns how many samples came from it,
+         *  which V8_NEGOTIATE needs: queued silence and no queue look the same. */
         _drainQueueInto(out, n) {
           let pos = 0;
           while (pos < n && this._audioQueue.length > 0) {
@@ -26767,20 +24988,6 @@ var SynthModemDSP = (() => {
         }
         // ─── Protocol selection and training ────────────────────────────────────
         /**
-         * Advance to the next probe in `_probeQueue`. Called when a probe times
-         * out without producing a stable carrier. Each probe instantiates a
-         * fresh protocol instance, transmits the answer-side training signal,
-         * and listens for the configured window. If all probes fail, emits
-         * `handshake-failed` with reason `all-probes-failed`.
-         *
-         * Per V.25 legacy automode (and the implementation tip from the other
-         * AI consult): every probe transition fully tears down the previous
-         * protocol instance before starting the next. Otherwise the previous
-         * demodulator could keep firing carrier-detect events from the new
-         * probe's TX signal leaking into its passband, producing false
-         * positives that lock us onto the wrong protocol.
-         */
-        /**
          * V.25 automode's probes, the answerer's training each in turn: V.22bis first
          * (highest rate, and its V.22 fallback), V.21, Bell 103, then V.23, whose caller
          * may stay silent until it hears our forward channel. Only what this modem
@@ -26796,6 +25003,11 @@ var SynthModemDSP = (() => {
           const mine = all.filter((p) => (this._prefs || []).includes(p.protocol));
           return mine.length ? mine : all;
         }
+        /**
+         * Next probe in _probeQueue, the previous instance torn down first (its
+         * demodulator would read the new probe's transmit as carrier); none left
+         * emits handshake-failed 'all-probes-failed'.
+         */
         _advanceProbe() {
           if (this._protocol) {
             this._protocol.removeAllListeners();
@@ -26956,11 +25168,6 @@ var SynthModemDSP = (() => {
             }, pollIntervalMs);
           }, trainEndMs);
         }
-        /**
-         * A single probe (or forced protocol) failed to lock. If we are in the
-         * middle of a legacy automode probe chain, advance to the next probe;
-         * otherwise emit `handshake-failed` upward.
-         */
         /** Circuit 109 as this end sees it: true, false, or null for a protocol with none. */
         _hasCD() {
           if (this._protocol && typeof this._protocol.carrierDetected !== "undefined") {
@@ -26971,6 +25178,7 @@ var SynthModemDSP = (() => {
           }
           return null;
         }
+        /** A probe or forced protocol failed: next probe, or handshake-failed. */
         _handleProtocolFailure(protocolName, reason) {
           if (this._probeQueue && this._probeQueue.length > 0) {
             log.info(`${protocolName} probe failed (${reason}) \u2014 advancing to next probe`);
@@ -27099,11 +25307,8 @@ var SynthModemDSP = (() => {
           else if (this._protocol) this._protocol.write(data);
         }
         /**
-         * Payload bytes the live protocol still has to send. The transport is fed by
-         * a socket that can outrun any carrier here by five orders of magnitude, so
-         * this is what it pauses that socket on; without it the queue is the only
-         * record of the difference and it grows until the array cannot.
-         * Zero before a protocol exists, which is also when nothing is being written.
+         * Payload bytes the live protocol still has to send, which the transport
+         * pauses its socket on. Zero before a protocol exists.
          */
         get txPending() {
           if (this._ec) return this._ec.txPending;
@@ -27203,15 +25408,7 @@ var SynthModemDSP = (() => {
         }
         // ─── Start / stop ────────────────────────────────────────────────────────────
         /**
-         * Start the modem DSP.
-         *
-         * @param {object} [opts] — passed through to HandshakeEngine.start.
-         *     Notable fields:
-         *       skipV8:    boolean — skip V.8/ANSam, jump to V.25 legacy probe
-         *       skipAnsam: boolean — skip ANSam in V.8 mode (typically with skipV8)
-         *     See HandshakeEngine.start for full documentation. Used by the
-         *     `auto` backend in CallSession when falling through from a failed
-         *     slmodemd-pjsip V.8 attempt.
+         * @param {object} [opts] passed to HandshakeEngine.start (skipV8, skipAnsam).
          */
         start(opts) {
           if (this._started) return;
@@ -27267,12 +25464,9 @@ var SynthModemDSP = (() => {
           this._reportPhase();
         }
         /**
-         * Emit a `phase` event when the signal on the wire changes. Polled once per
-         * block rather than pushed from inside the state machines, deliberately: the
-         * V.34 Phase 2 procedure's timing is load-sensitive, and a poll that reads
-         * state after generateAudio has returned cannot lengthen the path that builds
-         * it. The cost is 20 ms of resolution, which is below anything worth naming —
-         * the sub-100 ms guard and reversal steps are not reported at all.
+         * A `phase` event when the signal on the wire changes, polled per block after
+         * generateAudio so it cannot lengthen V.34 Phase 2's load-sensitive path; 20 ms
+         * resolution.
          */
         _reportPhase() {
           let d = null;

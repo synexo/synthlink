@@ -1,91 +1,32 @@
 'use strict';
 
 /**
- * V90Mapper — the genuine V.90 downstream (digital→analogue) PCM encode/decode
- * chain, clean-room from ITU-T V.90 (09/98): the G.711 µ-law codebook (Table 1),
- * the constellation sets Cᵢ (§5.4.4), the modulus encoder (§5.4.3), the sign-bit
- * parser (§5.4.2 / Table 3) and the spectral shaper (§5.4.6 / Figure 2).
+ * V.90 (09/98) downstream PCM encode/decode: the G.711 µ-law codebook (Table 1),
+ * constellations Cᵢ (§5.4.4), modulus encoder (§5.4.3), sign-bit parser (§5.4.2,
+ * Table 3) and spectral shaper (§5.4.6, Figure 2). Downstream is not modulation:
+ * the symbols are the 8 kHz PCM samples, so everything hard is this mapper.
  *
- * ── The shape of V.90 downstream ────────────────────────────────────────────
- * V.90 downstream is NOT modulation. There is no carrier, no pulse shaping, no
- * matched filter and no timing recovery: the symbols ARE the 8 kHz PCM samples,
- * one per sample period. The digital modem places PCM codewords directly on the
- * network; the analogue modem reads the levels back. Everything hard lives in the
- * mapper, which is this file.
+ * A data frame is six symbols carrying D = S + K bits, rate = D·8000/6. The six
+ * follows T1 robbed-bit signalling's period; with no RBS here all six Cᵢ are equal.
+ *   §5.4.2  d0..d(S−1) → signs; the rest → R0 = b0 + b1·2 + … (b0 the LSB)
+ *   §5.4.3  Kᵢ = Rᵢ mod Mᵢ, Rᵢ₊₁ = (Rᵢ − Kᵢ)/Mᵢ, needing ∏Mᵢ ≥ 2^K
+ *   §5.4.4  Kᵢ labels Cᵢ descending by magnitude (0 = largest)
+ *   §5.4.6  sign bit 1 ⇒ positive
  *
- * A **data frame** is six symbols (intervals i = 0..5) carrying D = S + K bits:
+ * Shaper: Sr = 6 − S redundant signs, one per shaping frame of 6/Sr positions
+ * (position 0, sent as 0). Per frame one of four inversion rules on a 2-state
+ * trellis (A none 0→0, B all 0→1, C even 1→0, D odd 1→1), minimising
+ *   y[n] = x[n] − b₁x[n−1] + a₁y[n−1];  v[n] = y[n] − b₂y[n−1] + a₂v[n−1];
+ *   w[n] = v²[n] + w[n−1]
+ * with a₁, a₂, b₁, b₂ from CP. It costs no data: §5.4.5.2-.4's two differential
+ * chains let the receiver recover the bits without knowing the rule. Lookahead
+ * (0..3) is the encoder's choice only.
  *
- *     rate = (S + K) · 8000 / 6          → 28000…56000 in 8000/6 = 1333⅓ steps
- *
- * The six-symbol frame is not arbitrary: on a T1 the robbed-bit-signalling
- * pattern repeats every six frames, which is why V.90 lets each interval carry
- * its own constellation Cᵢ. Our transport has no RBS, so all six Cᵢ are equal —
- * see PROTOCOLS.md.
- *
- *   §5.4.2 parse   d0..d(S−1) → sign bits s0..s(S−1)
- *                  dS..d(D−1) → modulus bits b0..b(K−1),
- *                  R0 = b0 + b1·2¹ + … + b(K−1)·2^(K−1)      (b0 is the LSB)
- *   §5.4.3 modulus Kᵢ = Rᵢ mod Mᵢ ;  Rᵢ₊₁ = (Rᵢ − Kᵢ)/Mᵢ,  requires ∏Mᵢ ≥ 2^K
- *   §5.4.4 mapper  Kᵢ labels a member of Cᵢ, labelled DESCENDING by magnitude
- *                  (label 0 = largest PCM code in Cᵢ, label Mᵢ−1 = smallest)
- *   §5.4.6 signs   sign bit 1 ⇒ positive voltage, 0 ⇒ negative
- *
- * ── The spectral shaper (§5.4.6, Figure 2) ──────────────────────────────────
- * Of the six sign bits, S carry data and Sr = 6 − S are redundant and spent on
- * shaping. Table 3 partitions the six sign positions into Sr shaping frames of
- * 6/Sr positions each; position 0 of every shaping frame is the redundant one and
- * is initialised to 0, the rest carry s0, s1, … in order. (This general form
- * reproduces Table 3 exactly for Sr = 1, 2 and 3.)
- *
- * The shaper then picks, per shaping frame, one of four sign-inversion rules,
- * constrained to a 2-state trellis:
- *
- *      rule A  leave the signs alone            state 0 → 0
- *      rule B  invert every sign in the frame   state 0 → 1
- *      rule C  invert the even-numbered signs   state 1 → 0
- *      rule D  invert the odd-numbered signs    state 1 → 1
- *
- * From state 0 only A and B are allowed; from state 1 only C and D. The choice
- * minimises a spectral metric computed from the emitted linear PCM values:
- *
- *      y[n] = x[n] − b₁·x[n−1] + a₁·y[n−1]
- *      v[n] = y[n] − b₂·y[n−1] + a₂·v[n−1]
- *      w[n] = v²[n] + w[n−1]
- *
- * with a₁,a₂,b₁,b₂ chosen by the analogue modem and sent in CP (8-bit two's
- * complement, 6 bits after the binary point, |·| ≤ 1).
- *
- * **The shaper costs no data.** Before the rules, §5.4.5.2–.4 differentially
- * encode twice: Table 4 chains the odd bits, and t_j(k) = p′_j(k) ⊕ t_(j−1)(k)
- * chains each position against the shaping frame before. The receiver undoes the
- * second chain, which leaves the frame off by two consecutive rules' difference:
- * nothing, all, the even bits or the odd bits. Position 0 was sent as 0 and reads
- * the even bits' offset, and the odd bits come out by the same once Table 4's
- * chain is undone. It never needs the rule.
- *
- * Lookahead depth lₐ (0..3; 0 and 1 mandatory in the spec) is an ENCODER-side
- * choice only: it changes which legal rule sequence is chosen, never how it is
- * decoded, so the receiver is independent of it.
- *
- * ── Clean-link notes (documented in PROTOCOLS.md, not hidden) ───────────────
- *   - **The µ-law codebook is honoured, not simulated.** V.90's transmitter is
- *     defined as SELECTING G.711 codewords and that is exactly what happens here;
- *     there is no quantiser in the path and nothing is companded. What differs is
- *     that a real 64 kbit/s digital path ENFORCES the codebook whereas here the
- *     restriction is self-imposed, and that we ship the decoded 16-bit linear
- *     values rather than 8-bit octets. The simplification is on the RECEIVE side:
- *     we inherit none of the impairments a real analogue modem must undo.
- *   - No robbed-bit signalling, no digital pad, no PCM-law auto-detection (CP
- *     selects the codec), no digital-impairment learning, no analogue-loop
- *     equalizer. All of these measure or repair a network segment this transport
- *     does not have.
- *   - **Power.** A real digital modem is bound by Table 15/V.90 and, in the US, by
- *     the FCC limit that capped real connections at 53 333 bit/s (D = 40). We run
- *     D = 42 for a true 56 000 because this transport has no regulatory or hybrid
- *     constraint. Note the constellation size needed depends on the (K,S) pair:
- *     56 000 at (39,3) needs 91 of the 128 Ucodes per interval, but at (36,6) —
- *     no spectral shaping — it needs only 64. So the real-world tradeoff is
- *     shaping against constellation size, not simply "56k needs 91 levels".
+ * The codebook is selected from, never simulated: no quantiser, nothing companded;
+ * a real digital path enforces it, here it is self-imposed. No RBS, pad, law
+ * detection, impairment learning or loop equaliser: the network segment they
+ * repair is not on this transport. D = 42 gives a true 56 000, past the FCC
+ * limit that held real links to 53 333; Table 15's power still applies.
  */
 
 // ─── G.711 µ-law codebook (Table 1/V.90) ─────────────────────────────────────
@@ -173,18 +114,10 @@ function sliceLevel(C, signedValue) {
   return { label: a[best].l, positive, err: mag - a[best].mag };
 }
 
-// ─── Default downstream constellation ────────────────────────────────────────
-// 56 000 at the (K,S) = (39,3) pair needs K = 39, hence ∏Mᵢ ≥ 2³⁹ =
-// 549 755 813 888. With six equal intervals that forces Mᵢ ≥ 91
-// (90⁶ = 5.314e11 < 2³⁹ ≤ 5.679e11 = 91⁶), i.e. 91 of the 128 Ucodes per
-// interval. We take the 91 LARGEST (u = 37..127), dropping the finely-spaced
-// near-zero codes exactly as a real analogue modem would: the smallest surviving
-// step is 32 LSB at 16-bit scale.
-//
-// 91 is specific to (39,3). The same 56 000 at (36,6) — six data sign bits, no
-// spectral shaping — needs only ∏Mᵢ ≥ 2³⁶, i.e. 64 levels per interval. The
-// default constellation is sized for the shaping-maximal pair so every legal
-// (K,S) at every rung fits inside it.
+// ─── Default downstream constellation ─────────────────────────────────────
+// 56 000 at (K,S) = (39,3) needs ∏Mᵢ ≥ 2³⁹, so Mᵢ ≥ 91 (90⁶ < 2³⁹ ≤ 91⁶): the 91
+// largest Ucodes (37..127), dropping the finely spaced codes near zero. Sized for
+// the shaping-maximal pair, so every legal (K,S) fits.
 const DEFAULT_UCODE_MIN = 37;
 function defaultMask() {
   const list = [];
@@ -292,27 +225,11 @@ class ShaperFilter {
   }
 }
 
-// ─── Rate ladder (Table 2/V.90) ──────────────────────────────────────────────
-// Table 2 was transcribed from the Recommendation (all 25 rows, K = 15..39) and
-// every row is reproduced exactly by three constraints:
-//
-//        K ≥ 15        3 ≤ S ≤ 6        21 ≤ K + S ≤ 42
-//
-// which is the same thing as the table's per-row limits
-// Smin = max(3, 21−K) and Smax = min(6, 42−K). Spot checks against the printed
-// table: K=15 → S 6..6 (28 000 only); K=16 → S 5..6; K=17 → S 4..6; K=18..36 →
-// S 3..6; K=37 → S 3..5; K=38 → S 3..4; K=39 → S 3..3 (56 000 only).
-//
-//        rate = (K + S) · 8000 / 6      D = K + S ∈ [21, 42]
-//
-// so the ladder is 28 000 … 56 000 in 8000/6 = 1333⅓ bit/s steps — 22 rates.
-// CP carries the rate as drn = D − 20 (§Table 14, bits 20:24, 1..22) and Sr
-// separately (bits 31:32), which between them pin (K,S) exactly.
-//
-// **56 000 has four legal pairs** — (36,6), (37,5), (38,4), (39,3) — differing
-// in how many sign bits go to spectral shaping. Sr = 0 means no shaping at all;
-// Sr = 3 is maximum shaping. We default to the largest legal Sr, so the shaper
-// is always exercised and the constellation requirement is honest.
+// ─── Rate ladder (Table 2/V.90) ───────────────────────────────────────────
+// All 25 rows (K = 15..39) are K ≥ 15, 3 ≤ S ≤ 6, 21 ≤ K + S ≤ 42: 28 000 to
+// 56 000 in 1333⅓ steps, 22 rates. CP carries drn = D − 20 (Table 14, bits 20:24)
+// and Sr (31:32), which pin (K,S). 56 000 has four pairs, (36,6) to (39,3); the
+// largest legal Sr is the default, so the shaper always runs.
 const SYMS_PER_FRAME = 6;
 const SYMBOL_RATE = 8000;
 const D_MIN = 21, D_MAX = 42, K_MIN = 15, S_MIN = 3, S_MAX = 6;
@@ -378,10 +295,8 @@ function configFromCP(drn, Sr) { return makeConfig(rateForD(drn + 20), Sr); }
 const KT_MIN = 6, KT_MAX = 24;
 
 /**
- * The training configuration CPt carries. Table 14/V.90, bits 20:24: "Data
- * signalling rate = (drn + 20)*8000/6 in CP and (drn + 8)*8000/6 in CPt" — the
- * same field, a different offset. Both ends read +20 here once, so loopback
- * agreed; BinModem's CPt at drn 22 (40 000, K 24) is what showed it.
+ * CPt's training configuration: Table 14's "(drn + 8)*8000/6 in CPt", where CP
+ * is +20. Both ends once read +20, which loopback cannot catch; BinModem did.
  */
 function trainingConfig(drn, Sr) {
   const D = drn + 8, S = SYMS_PER_FRAME - Sr, K = D - S;
@@ -396,12 +311,9 @@ function trainingConfig(drn, Sr) {
 
 
 /**
- * V90Coder — one direction of the downstream PCM channel.
- *
- * encodeFrame(bits) takes cfg.D bits and returns either null (the shaper's
- * lookahead pipeline is still filling) or an array of six signed 14-bit-scale
- * PCM values. decodeFrame(values) is the exact inverse and, because rule
- * recovery is a bijection, needs no lookahead and never lags.
+ * One direction of the downstream channel. encodeFrame(bits) takes cfg.D bits and
+ * returns six PCM values, or null while the shaper's lookahead fills;
+ * decodeFrame(values) is its exact inverse and never lags.
  */
 class V90Coder {
   constructor(cfg, constellations, opts = {}) {

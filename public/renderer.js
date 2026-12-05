@@ -15,76 +15,30 @@
 // of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 /**
- * renderer.js — artifact-free Canvas terminal renderer
+ * renderer.js — Canvas terminal renderer.
  *
- * ARTIFACT FIX
- * ============
- * Old design drew cursor/selection as overlays on the main canvas and relied
- * on dirty-cell skipping to avoid re-drawing them. This caused two bugs:
+ * Every frame force-redraws the old and new cursor cells and every selected cell
+ * from the cell buffer before drawing the overlays, so nothing accumulates.
  *
- *   1. Cursor artifact: when the cursor moves or blinks off, the _lastDrawn
- *      cache thinks the old cursor cell is "clean" and skips it, leaving the
- *      inverted cursor pixels behind permanently.
- *
- *   2. Selection artifact / brightening: selection was drawn with
- *      source-over every frame onto cells that weren't re-drawn first.
- *      Each click re-applied the semi-transparent blue on top of itself,
- *      accumulating brightness.
- *
- * Fix: maintain _prevCursorCol/Row.  Every frame, force-redraw both the old
- * and new cursor cells from the cell buffer (clean pixel data), THEN draw the
- * cursor on top.  Selection cells are always force-redrawn before the overlay.
- *
- * TINTING PIPELINE
- * ================
- * One OffscreenCanvas per (fg, bg) colour pair, max 256 total.
- *   1. Fill with bgColor.
- *   2. Second canvas: fill with fgColor, then destination-in with font sheet
- *      (keeps fg pixels only where glyph bitmap is opaque).
- *   3. Composite fg-masked canvas over bg canvas.
- *
- * HYBRID SCALING PATH (fonts flagged `scale: 'hybrid'`)
- * =====================================================
- * A second, parallel draw path. It is entered only when the ACTIVE FONT carries
- * the flag AND main.js has supplied device metrics; otherwise every line below
- * behaves exactly as it always has. See fontscale.js for the arithmetic and
- * FONTS.md for the rationale.
- *
- * The two paths differ in three places and nowhere else:
- *
- *   backing store  legacy: cols*cellW x rows*cellH, CSS-stretched to the device
- *                  hybrid: real device pixels, so the snap survives to the glass
- *   glyph sheet    legacy: source-resolution, tinted per (fg,bg) PAIR
- *                  hybrid: prescaled to inkW x inkH, tinted per FG ONLY
- *   per cell       legacy: one drawImage of a pre-composited fg-over-bg sheet
- *                  hybrid: fillRect(bg) then a 1:1 blit of the fg glyph
- *
- * Why the hybrid path splits bg from fg: cell rects come from a rounded edge
- * table, so a cell is inkW or inkW+1 device pixels wide. The 0-or-1 px residue
- * is inter-glyph tracking that the background must cover but the glyph must
- * not, which a single pre-composited blit cannot express. At an exact 1x the
- * residue is always 0 and the two paths produce identical pixels.
+ * Legacy path: source-resolution backing store, CSS-stretched; one sheet per
+ * (fg, bg) pair (fill bg, fg masked by the glyph sheet, composite). Hybrid path
+ * (`scale: 'hybrid'` plus device metrics from main.js): device-pixel backing
+ * store, a prescaled atlas tinted per fg only, and per cell a bg fillRect then
+ * a 1:1 glyph blit, because a cell is inkW or inkW + 1 wide and the residue
+ * must get background but no glyph.
  */
 
 import { buildFontSheet, buildScaledFontSheet, fontById, DEFAULT_FONT_ID,
          FALLBACK_FONT_ID, isTTF, loadOutlineFont, deriveOutlineBitmap,
          buildOutlineFontSheet } from './fonts/index.js';
-// STRETCH_X is imported again: the blit is still 1:1 on both axes, but WHICH
-// axis may consume the atlas cell's extension column is now a per-glyph
-// decision, and that bit is the decision. See _blitCellHybrid.
+// STRETCH_X decides per glyph whether a blit may take the extension column.
 import { isHybrid, layout as scaleLayout, classifyStretch,
          STRETCH_X } from './fontscale.js';
 import { C64_PALETTE, CGA_PALETTE } from './petsciiterm.js';
 import { ATARI_PALETTE } from './atasciiterm.js';
 import { pageCount } from './fonts/charsets.js';
 
-/**
- * The sixteen colours a font draws in.
- *
- * A registry entry with no `palette` gets VGA, which is every entry that
- * predates PETSCII — so this resolves to the same array object the code used
- * before, not merely an equal one.
- */
+/** The sixteen colours a font draws in; VGA unless it names a `palette`. */
 export function paletteFor(font) {
   if (font && font.palette === 'c64') return C64_PALETTE;
   if (font && font.palette === 'cga') return CGA_PALETTE;
@@ -99,9 +53,7 @@ export const VGA_PALETTE = [
   '#5555FF','#FF55FF','#55FFFF','#FFFFFF',
 ];
 
-// Default cell metrics. The active font's own metrics live on the Renderer
-// instance (this.cellW / this.cellH) — fonts differ in height, so anything
-// that positions a cell must read the instance, not these.
+// Defaults only: a cell's size is the instance's cellW / cellH.
 export const CHAR_W = 8;
 export const CHAR_H = 16;
 
@@ -120,17 +72,10 @@ export class Renderer {
     this._fontSheet    = null;
     this._tintedSheets = new Map();
 
-    // The sixteen colours this terminal draws in. VGA unless the active font
-    // names another — a PETSCII board's sixteen are the Commodore ones, and a
-    // colour byte there means an index into THAT set. Held on the renderer
-    // rather than passed per cell because it changes with the font and with
-    // nothing else; setFont() is the only writer.
+    // Changes only with the font; setFont() is the only writer.
     this.palette       = paletteFor(font);
 
-    // ── Hybrid path state (null on the legacy path, always) ────────────────
-    // `_layout` non-null is the ONE condition that selects the hybrid path, so
-    // a font without the flag, or a hybrid font before main.js has measured the
-    // device, runs the legacy code untouched.
+    // ── Hybrid path state: `_layout` non-null is what selects that path ────
     this._layout      = null;   // fontscale.layout() result
     this._stretch     = null;   // Uint8Array(256) per-glyph axis flags
     this._scaledSheet = null;   // prescaled white-on-transparent atlas
@@ -163,9 +108,7 @@ export class Renderer {
   }
 
   async init() {
-    // An outline font has no glyph bytes, so there is no legacy sheet to build.
-    // It is always on the hybrid path, where the atlas is built by
-    // _rebuildHybrid() once main.js has measured the device.
+    // An outline font has no legacy sheet; its atlas waits for device metrics.
     if (!isTTF(this.font)) {
       this._fontSheet = buildFontSheet(this.font);
       this._probe = this._findProbe(this._fontSheet, this.cellW, this.cellH);
@@ -179,25 +122,14 @@ export class Renderer {
   get hybrid() { return this._layout !== null; }
 
   /**
-   * The device-pixel box the terminal occupies, or null on the legacy path.
-   * main.js reads this back to set the canvas's CSS size, so the backing store
-   * and the displayed box agree exactly and the browser adds no resampling of
-   * its own (without this the whole scheme is
-   * inert, because a CSS stretch destroys the snap the atlas just bought).
+   * The device-pixel box, or null on the legacy path. main.js sizes the canvas's
+   * CSS to it, since a CSS stretch would undo the snap.
    */
   deviceBox() {
     return this._layout ? { w: this._layout.Dw, h: this._layout.Dh } : null;
   }
 
-  /**
-   * Would setDeviceMetrics(availW, availH) actually rebuild anything?
-   *
-   * Exists so a caller can decide to DEFER an expensive rebuild without having
-   * to guess whether one is needed. setDeviceMetrics answers the same question
-   * internally, but only by doing the work — and at desktop sizes the work is
-   * ~18 ms for the atlas plus a full re-tint on the next frame, which is more
-   * than a frame budget and far too much to run on every event of a drag.
-   */
+  /** Would setDeviceMetrics rebuild? Lets a drag defer an ~18 ms atlas build. */
   deviceMetricsMatch(availW, availH) {
     return !!this._layout
         && Math.max(1, Math.round(availW)) === this._deviceW
@@ -205,12 +137,8 @@ export class Renderer {
   }
 
   /**
-   * Hand the renderer the device-pixel space it may use, and rebuild.
-   *
-   * No-op — and specifically NOT a fallback — for a font without the flag: such
-   * a font must keep its existing backing store and CSS stretch, which is what
-   * "no effect on current font presentation" means. Returns true if anything
-   * changed, so callers can skip a re-fit.
+   * Give the renderer device-pixel space and rebuild. A no-op for a legacy font.
+   * Returns true if anything changed.
    *
    * @param {number} availW available width  in device pixels
    * @param {number} availH available height in device pixels
@@ -241,14 +169,10 @@ export class Renderer {
   }
 
   _rebuildHybrid() {
-    // The GEOMETRY is always resolved synchronously — layout, edge tables,
-    // backing store — because fitTerminal() needs the device box back in the
-    // same tick to size the CSS. Only the atlas CONTENT can be async, and only
-    // for an outline font, which has a file to fetch.
+    // Geometry is synchronous (fitTerminal() needs the box this tick); only an
+    // outline atlas's content is async.
     const L = scaleLayout(this.font, this.cols, this.rows, this._deviceW, this._deviceH, {
-      // An outline font has no glyph bytes for the blank-column probe, and
-      // needs none: its advance space is in the metrics, and the masks it uses
-      // apply only to the thresholded stretch glyphs.
+      // An outline font's advance space is in its metrics.
       lastColBlank: isTTF(this.font) ? false : undefined,
       lastRowBlank: isTTF(this.font) ? false : undefined,
     });
@@ -262,36 +186,21 @@ export class Renderer {
 
     if (isTTF(this.font)) { this._rebuildOutlineAtlas(L); return; }
 
-    // Derived from the bitmap, so it is recomputed with the font rather than
-    // cached against a codepoint table. 256 glyphs of a few hundred bits is
-    // nothing beside the atlas rebuild it accompanies.
+    // Derived from the bitmap, so recomputed with the font.
     this._stretch = classifyStretch(this.font);
     this._installScaled(buildScaledFontSheet(this.font, L));
     this.invalidateAll();
   }
 
   /**
-   * Outline atlas: asynchronous, because the font file has to arrive first.
-   *
-   * Until it resolves, `_scaledSheet` stays null and _blitCellHybrid paints
-   * backgrounds only — a correctly-shaped blank terminal for a few frames
-   * rather than a wrong-metric one. `_atlasToken` guards against a resize
-   * landing mid-build: a stale build that resolves after a newer one started
-   * must not install its now-wrong-sized sheet.
-   *
-   * A load failure falls back to a BITMAP font from the registry,
-   * never to a system font. A system fallback would substitute different
-   * advance widths and cell metrics, so the failure would present as a terminal
-   * whose grid is subtly wrong rather than as an obvious error.
+   * Outline atlas, built once the file arrives; until then cells paint
+   * background only. `_atlasToken` drops a build a resize has overtaken. A load
+   * failure falls back to a bitmap font, never a system one.
    */
   _rebuildOutlineAtlas(L) {
     this._scaledSheet = null;
     this._derived = null;
-    // Sized for the font's PAGE COUNT, not a fixed 256. Latent while
-    // `_scaledSheet` is null — nothing blits in that window — but
-    // _blitCellHybrid reads this array's length to decide whether a cell's page
-    // is addressable, so a short one here would answer that question wrongly
-    // the moment anything else installed a sheet first.
+    // Sized for the page count: _blitCellHybrid reads its length.
     this._stretch = new Uint8Array(256 * pageCount(this.font));   // nothing stretches until known
     this.invalidateAll();
 
@@ -301,14 +210,7 @@ export class Renderer {
     loadOutlineFont(font).then((okLoad) => {
       if (token !== this._atlasToken || this.font !== font) return;   // superseded
       if (!okLoad) {
-        // FALLBACK_FONT_ID, not DEFAULT_FONT_ID. The default is itself an
-        // outline font now, so falling back to it would answer "a woff2 did
-        // not arrive" with another woff2 that can fail exactly the same way —
-        // and on a device where the failure is the network rather than one
-        // file, that is an infinite regress with a blank terminal at the end
-        // of it. The fallback is a BITMAP entry, deliberately hidden from the
-        // UI but never deleted. (FONTS.md rules out the other option, a
-        // system font, for a different reason: wrong metrics, silently.)
+        // A bitmap: the default is an outline font that can fail the same way.
         const fallback = fontById(font.fallbackId || FALLBACK_FONT_ID);
         this._outlineFailed = font.id;
         if (this.onFontUnavailable) this.onFontUnavailable(font, fallback);
@@ -328,24 +230,11 @@ export class Renderer {
     });
   }
 
-  /**
-   * Tinted prescaled atlas for one FOREGROUND colour.
-   *
-   * Keyed on fg alone, not on the (fg, bg) pair the legacy path uses, because
-   * the background is a fillRect here rather than part of the sheet. 16 sheets
-   * instead of up to 256 — which matters more than it looks, since these sheets
-   * are device-sized: at inkW 24 an atlas is 6144 px wide.
-   */
+  /** Tinted atlas for one fg (bg is a fillRect): 16 device-sized sheets, not 256. */
   _fgSheet(fg) {
     let s = this._fgSheets.get(fg);
     if (s) return s;
-    // Sized from the ATLAS ITSELF, not from a cell count. A tint is a masked
-    // copy of `_scaledSheet` and nothing else, so anything that changes the
-    // atlas's width has to change this with it — and a multi-page font (PETSCII)
-    // does exactly that. Hardcoding 256 cells here cost a debugging round: the
-    // atlas was correct, both pages were populated, and the terminal still drew
-    // backgrounds with no glyphs at all, because every cell of the second page
-    // fell outside a tinted sheet half the width it should have been.
+    // Sized from the atlas, which a multi-page font widens.
     const W = this._scaledSheet.width, H = this._scaledSheet.height;
     const c = new OffscreenCanvas(W, H);
     const cc = c.getContext('2d');
@@ -358,28 +247,10 @@ export class Renderer {
   }
 
   /**
-   * One cell, hybrid path — three steps.
-   *
-   * EVERY blit is 1:1. The source rect is the destination rect's size, taken
-   * straight from the cell edges, and the atlas cell is one pixel larger than
-   * the ink extent on each axis to make that possible — the extension column
-   * repeats the glyph's own last column (fontscale.js extendMask()).
-   *
-   * That is what makes box-drawing and block glyphs meet their neighbours: a
-   * glyph whose ink reaches the cell edge keeps reaching it in a wide cell,
-   * because the extension is more of the same ink.
-   *
-   * ONLY A GLYPH THAT JOINS READS THAT COLUMN. A letterform's extension is a
-   * copy of its blank advance column, so taking it changed nothing on screen —
-   * but it put the source rect's right edge on the atlas cell boundary, which
-   * is where a sampler that overreaches finds the next glyph. Letterforms are
-   * therefore capped at inkW and the background covers the residue instead.
-   *
-   * It replaced scaling the glyph to the cell rect on any axis the classifier
-   * flagged. Scaling covered the residue but resampled the glyph: at inkW ->
-   * inkW+1 nearest-neighbour duplicates an arbitrary INTERIOR column, so a `┼`
-   * came out with its vertical bar a pixel off the `│` above it. Extension
-   * moves nothing and duplicates nothing but the edge.
+   * One cell, hybrid path. Every blit is 1:1 from an atlas cell one pixel larger
+   * than the ink, whose extension repeats the glyph's last column, so a joining
+   * glyph keeps reaching the edge of a wide cell. Letterforms are capped at
+   * inkW (see below).
    */
   _blitCellHybrid(ctx, col, row, ch, fg, bg) {
     const L = this._layout;
@@ -394,40 +265,19 @@ export class Renderer {
     // (This is also the blink-off case, which sets fg = bg.)
     if (fg === bg) return;
 
-    // An outline atlas is built asynchronously. Until the font file lands there
-    // is nothing to blit, so the frame is backgrounds only — a correctly-shaped
-    // blank terminal, which is the right thing to show for the few frames it
-    // takes. The cells are invalidated when the atlas installs, so they repaint.
+    // No atlas yet: backgrounds only; cells repaint when it installs.
     if (!this._scaledSheet) return;
 
-    // `ch` arrives as the ATLAS INDEX — byte in the low eight bits, charset
-    // page above them. Masking it back to a byte here would draw every shifted
-    // PETSCII cell from the unshifted page.
-    // The fallback is not defensive tidiness: `_stretch` is a single page until
-    // the async outline atlas lands, and a cell written under page 1 can be
-    // drawn in that window — as can one left over from a PETSCII call when the
-    // font has already changed back. Both must draw a real glyph rather than
-    // index off the end of the strip.
+    // `ch` is the atlas index (page above the byte). Fall back to the byte when
+    // `_stretch` is still one page (atlas pending, or a PETSCII cell left over).
     const code = ch < this._stretch.length ? ch : (ch & 255);
     const flags = this._stretch[code];
     if (!flags && this._isBlank(code)) return;
 
-    // The cell rect's own size, clamped to what the atlas may supply — and on
-    // X the cap depends on whether this glyph actually joins.
-    //
-    // A glyph the classifier did not flag has a BLANK extension column, so
-    // reaching for it gains nothing; and reaching for it puts the source
-    // rect's right edge exactly on the atlas cell boundary, where a sampler
-    // that overreaches by a fraction of a texel picks up the next glyph's
-    // first column. That is the reported one-pixel hairline: it appears only
-    // on cells that took the +1 px residue, because a cell without it stops a
-    // texel short and has nothing to overrun into. Capping at inkW gives every
-    // letterform the narrow cell's safety; the background fillRect above has
-    // already covered the residue, which is what it was always for.
-    //
-    // Y needs no such cap. The atlas is ONE row of cells tall, so a vertical
-    // overreach leaves the image entirely and is clamped to the edge, which
-    // repeats this glyph's own last row rather than borrowing a neighbour's.
+    // Cap a non-joining glyph at inkW: its extension is blank, and a source rect
+    // ending on the atlas cell boundary let a sampler pick up the next glyph's
+    // first column (a hairline on +1 px cells). Y needs no cap: the atlas is one
+    // row tall, so an overreach clamps to this glyph's own last row.
     const dw = Math.min(x1 - x0, (flags & STRETCH_X) ? L.padW : L.inkW);
     const dh = Math.min(y1 - y0, L.padH);
 
@@ -437,14 +287,7 @@ export class Renderer {
                   x0, y0, dw, dh);
   }
 
-  /**
-   * Glyphs with no ink at all — cached, since the test walks the bitmap.
-   *
-   * For an outline font the bitmap consulted is the thresholded design-grid
-   * rasterization, which is the only bitmap such a font has. Before it exists
-   * nothing can be classified, so nothing is skipped — the atlas is empty then
-   * anyway and _blitCellHybrid has already returned.
-   */
+  /** Glyphs with no ink, cached; an outline font is read from its derived bitmap. */
   _isBlank(code) {
     const src = this._derived || (isTTF(this.font) ? null : this.font);
     if (!src) return false;
@@ -462,12 +305,8 @@ export class Renderer {
   }
 
   /**
-   * Swap the active font. Cell height changes with it, so the backing canvas is
-   * re-sized, the glyph sheet rebuilt, and both caches (tinted sheets, keyed on
-   * colour pair but sized to the old cell; per-cell last-drawn) dropped — a
-   * stale tinted sheet would blit at the previous cell height.
-   *
-   * Callers must re-fit the canvas afterwards, since the aspect ratio changed.
+   * Swap the active font: resize the backing store, rebuild the sheet and drop
+   * the caches. Callers re-fit afterwards, since the aspect changed.
    */
   setFont(font) {
     if (!font || font.id === this.font.id) return false;
@@ -476,12 +315,8 @@ export class Renderer {
     this.cellH = font.cellH;
     this.canvas.width  = this.cols * this.cellW;
     this.canvas.height = this.rows * this.cellH;
-    // An outline font has no glyph bytes and so no legacy sheet — its atlas is
-    // built on the hybrid path once the file has loaded.
-    // The palette travels with the font, because "which sixteen colours" is the
-    // same kind of fact as "which 256 characters" — a PETSCII board's colour
-    // byte indexes the Commodore set and nothing else. Set BEFORE the sheets
-    // are dropped below, so nothing tinted with the old palette survives.
+    // An outline font has no legacy sheet. The palette changes before the
+    // sheets are dropped, so nothing tinted in the old one survives.
     this.palette = paletteFor(font);
     this._fontSheet = isTTF(font) ? null : buildFontSheet(font);
     this._probe = this._fontSheet
@@ -491,12 +326,7 @@ export class Renderer {
     this._prevCursorCol = -1;
     this._prevCursorRow = -1;
 
-    // Hybrid state belongs to the OUTGOING font — its masks, its atlas, its
-    // stretch table — so it is always dropped here. If the incoming font wants
-    // the hybrid path, main.js re-measures and calls setDeviceMetrics() as part
-    // of the re-fit it already has to do (the aspect changed), which rebuilds
-    // it. Dropping unconditionally is what guarantees that switching AWAY from
-    // a hybrid font restores the legacy backing store exactly.
+    // Hybrid state belongs to the outgoing font; main.js's re-fit rebuilds it.
     this._blankCache = null;
     this._layout = null;
     this._stretch = null;
@@ -552,11 +382,8 @@ export class Renderer {
         if (cell.bold) fg = (fg | 8) & 15;
         if (cell.blink && !blinkPhase) fg = bg; // blink-off
 
-        // The atlas index, not the byte: a multi-page font (PETSCII) holds one
-        // 256-cell strip per charset page and the cell records which page its
-        // byte was written under. `page` is 0 for every other font, so this is
-        // the byte it always was. The page is in the repaint key too — without
-        // it a charset switch over identical bytes would not repaint.
+    // Atlas index: the page is in the repaint key, so a charset switch over the
+    // same bytes repaints.
         const page = cell.page || 0;
         const code = (cell.ch & 255) | (page << 8);
         const pack = code | (fg << 12) | (bg << 16);
@@ -596,23 +423,10 @@ export class Renderer {
   }
 
   /**
-   * Come back from a page that was hidden: re-ink anything the browser emptied
-   * while it was, then invalidate so the next frame redraws the model.
-   *
-   * A canvas backing store is a discardable resource, and the browser does not
-   * only discard the one on screen — the glyph sheet and every tinted sheet
-   * are canvases too, and they come back present, correctly sized, and fully
-   * transparent. Invalidating cannot repair that: the cells are redrawn, each
-   * blit reads an empty atlas, and the terminal stays blank while the cursor —
-   * a fillRect, needing no atlas — still moves. That is the Android report.
-   *
-   * The base sheet is rebuilt from data still in hand (glyph bytes, or the
-   * thresholded outline bitmap plus a face that is still resident), so nothing
-   * here goes back to the network. Tinted sheets are derived from the base one
-   * and are simply dropped, to be rebuilt on demand by the frame that wants
-   * them.
-   *
-   * @returns {boolean} true if a sheet had actually been lost
+   * Back from a hidden page: the browser may have emptied the glyph and tint
+   * canvases (they return sized and transparent, so the terminal stays blank
+   * while the cursor moves). Rebuild the base sheet from data in hand and drop
+   * the lost tints. Returns true if a sheet had been lost.
    */
   restore() {
     const lost = this._sheetLost(this._layout ? this._scaledSheet : this._fontSheet);
@@ -623,14 +437,8 @@ export class Renderer {
   }
 
   /**
-   * Device-pixel point → [col, row], clamped to the grid.
-   *
-   * The inverse of the geometry _drawSelectionOverlay draws from, and it has to
-   * read the same source for the same reason: on the hybrid path the columns do
-   * not share a pitch, so dividing by cellW lands on the wrong one wherever the
-   * edge table widened a cell. Living here rather than in the caller is the
-   * point — the table is rebuilt on every resize and font change, and a copy of
-   * this arithmetic anywhere else would go stale at the next Aa press.
+   * Device-pixel point → [col, row], clamped. Reads the edge tables, since on the
+   * hybrid path columns do not share a pitch.
    *
    * @param {number} dx  x in device pixels, from the canvas's top-left
    * @param {number} dy  y in device pixels
@@ -652,9 +460,7 @@ export class Renderer {
   }
 
   /**
-   * Invalidate only the cells covered by a selection region so they are
-   * redrawn cleanly on the next frame (erasing the selection overlay).
-   * Called when the selection is cleared after mouseup.
+   * Invalidate the cells under a selection so the next frame erases its overlay.
    * @param {[number,number]|null} start  [row, col]
    * @param {[number,number]|null} end    [row, col]
    */
@@ -679,10 +485,7 @@ export class Renderer {
     this._tintedSheets.clear();
     this._prevCursorCol = -1;
     this._prevCursorRow = -1;
-    // The edge tables and masks are computed FROM the column count, so a resize
-    // invalidates them. Recompute against the device box we already hold rather
-    // than waiting for the next setDeviceMetrics, so the frame drawn between
-    // here and the re-fit is not blitted through a stale table.
+    // The tables derive from the column count: rebuild before the next frame.
     if (this._layout) this._rebuildHybrid();
   }
 
@@ -748,13 +551,7 @@ export class Renderer {
       ? this._findProbe(sheet, this._layout.padW, this._layout.padH) : null;
   }
 
-  /**
-   * Coordinates of one pixel `sheet` definitely inked, or null if none was
-   * found. Three candidate glyphs, because a font need not have all of them:
-   * the full block, X, and the lower-case o.
-   *
-   * Read once per build, so a per-frame check never has to scan.
-   */
+  /** One pixel the sheet inks (█, X or o), recorded at build for a cheap loss check. */
   _findProbe(sheet, cellW, cellH) {
     let cx;
     try { cx = sheet.getContext('2d'); } catch (_) { return null; }
@@ -773,11 +570,7 @@ export class Renderer {
     return null;
   }
 
-  /**
-   * Has this sheet's content been thrown away? Answered by reading the one
-   * pixel the build recorded as opaque. With no probe the answer is no — a
-   * false yes would rebuild an intact atlas on every return to the page.
-   */
+  /** Has the sheet been emptied? No probe means no: a false yes rebuilds every return. */
   _sheetLost(sheet) {
     const p = this._probe;
     if (!p || !sheet) return false;
@@ -809,12 +602,7 @@ export class Renderer {
     }
   }
 
-  /**
-   * A tinted sheet can be discarded on its own, with the base sheet left
-   * intact. Each is checked at the same probe — tinting preserves alpha — and
-   * the lost ones are dropped rather than all of them, so an ordinary return
-   * to the page costs no re-tint at all.
-   */
+  /** Drop only the tints that were lost; tinting preserves alpha, so the probe holds. */
   _dropLostTints() {
     if (!this._probe) return;
     const cache = this._layout ? this._fgSheets : this._tintedSheets;

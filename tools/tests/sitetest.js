@@ -1,17 +1,8 @@
 #!/usr/bin/env node
-// Unit test for lib/site.js — the branding/port configuration and the {{TOKEN}}
-// substitution the static handler applies to every .html under public/.
-//
-// Two things are worth asserting and neither needs a socket:
-//   1. The config itself: defaults when the file is absent or broken, the file's
-//      values when it is good, PORT still winning over the file.
-//   2. The substitution: every token replaced, an unknown token left visibly
-//      alone, and — the one that matters — that no .html in public/ still
-//      carries a hard-coded product name that a rebrand would miss.
-//
-// It writes a scratch config/site.json and restores the real one on exit, the
-// same pattern (and the same caveat) as tools/tests/logtest.js: if this dies mid-run,
-// check that file before wondering why the server is serving odd branding.
+// lib/site.js: defaults for an empty file, the file's values, PORT winning,
+// every fault fatal; {{TOKEN}} substitution (unknown tokens left visible, no
+// served .html with a hard-coded product name). Writes a scratch
+// config/site.json and restores it; if it dies mid-run, check that file.
 //
 //   node tools/tests/sitetest.js
 
@@ -126,11 +117,8 @@ withConfig(JSON.stringify({ idleDisconnectMinutes: -1 }), (site) => {
   eq(site.config().idleDisconnectMinutes, 30, 'a negative idle timeout falls back');
   ok(/idleDisconnectMinutes/.test(site.fatal() || ''), 'and is fatal, naming the setting');
 });
-// ── 2c. The telnet-bypass gates ─────────────────────────────────────────────
-// The listed-boards gate is the first boolean this file carries, and a security
-// gate that cannot be read out of the file is as bad as one that silently turns
-// itself off — so both directions are asserted, and so is a value of the wrong
-// type, which must warn rather than be taken as truthy.
+// ── 2c. The telnet-bypass gates: a security boolean is asserted both ways, and
+// a wrong type must warn rather than be taken as truthy.
 withConfig('{}', (site) => {
   eq(site.config().directRequireListed, true, 'telnet bypass is gated on the directory by default');
   eq(site.config().directMinIntervalSeconds, 10, 'and paced at one dial per 10s by default');
@@ -164,14 +152,9 @@ withConfig(JSON.stringify({ directMaxBitsPerSecond: -1 }), (site) => {
   ok(/directMaxBitsPerSecond/.test(site.fatal() || ''), 'and is fatal, naming the setting');
 });
 
-// ── 2b-bis. Every way a config can be wrong is fatal ────────────────────────
-// This file used to degrade to defaults and warn, on the reasoning that a server
-// which will not start over a stray comma in a cosmetic setting is the worse
-// failure. What that actually did was broader: a stray comma IS a JSON parse
-// error, and the answer to it was to discard the operator's entire
-// configuration — security settings included — and run on defaults without
-// stopping. There is no cosmetic exemption now, because a carve-out for the
-// harmless-looking settings is the cover a security setting slips through under.
+// ── 2b-bis. Every way a config can be wrong is fatal ───────────────────────
+// No cosmetic exemption: a stray comma once discarded the operator's whole
+// config, security settings included.
 console.log('\n── invalid configuration stops the server');
 
 // A typo'd key name is the cheapest way to end up with an unarmed control and a
@@ -212,11 +195,8 @@ withConfig(JSON.stringify({ brand: 42, maxSessions: '5', nonsense: true }), (sit
      'every problem in the file is reported at once');
 });
 
-// ── 2d. Dialling limits ─────────────────────────────────────────────────────
-// connectTimeoutMs MOVED here from config/logging.json: how long to wait for a
-// board is call behaviour, not a logging preference. The default also dropped
-// from 15s to 5s, because a failed connect is now answered with a reorder tone
-// and fifteen seconds of nothing is a long time to hold a caller for that.
+// ── 2d. Dialling limits: connectTimeoutMs (call behaviour, default 5 s; a
+// failed connect is answered with a reorder tone).
 withConfig('{}', (site) => {
   eq(site.config().connectTimeoutMs, 5000, 'connect timeout defaults to 5s');
   eq(site.config().maxSessions, 50, 'session ceiling has a default');
@@ -345,23 +325,10 @@ withConfig(JSON.stringify({ brand: 'Ma & Pa', tagline: 'Tag', titleSuffix: 's' }
   eq(site.apply('<title>{{TITLE}}</title>'), '<title>Ma &amp; Pa — s</title>', 'derived title token');
 });
 
-// ── 4. The front end carries no hard-coded product name ─────────────────────
-// The point of all of the above is that one edit rebrands the whole page. A
-// literal "SynthLink" left in a served .html would quietly survive that edit —
-// so this asserts it is not there, in the markup itself. Comments are stripped
-// first: the files explain the scheme in prose, and that prose is allowed to
-// name the default.
-//
-// UPSTREAM ATTRIBUTION IS EXEMPT, and it is a different thing that happens to
-// be spelled the same. "Powered by SynthLink", linked to the project's own
-// repository, names the OPEN-SOURCE PROJECT rather than this deployment: it
-// must NOT change when an operator rebrands, because renaming it would
-// misattribute the project. The brand in the tab title and the panel copy must
-// change, and still has to be a token.
-//
-// The exemption is therefore structural, not a hole in the pattern: only the
-// text inside a link to the repository is stripped, so the name pasted into a
-// heading, a paragraph or a title= attribute still fails here.
+// ── 4. The front end carries no hard-coded product name ────────────────────
+// Comments are stripped first. Exempt: the text of a link to the project's
+// repository ("Powered by SynthLink"), which names the open-source project and
+// must not change on a rebrand; the name anywhere else still fails.
 const NAME = /SynthLink/;
 const UPSTREAM = /<a\b[^>]*href="https:\/\/github\.com\/synexo\/synthlink"[^>]*>[\s\S]*?<\/a>/gi;
 for (const f of ['index.html', 'welcome.html', 'whatsnew.html', 'about.html', 'privacy.html']) {
@@ -370,12 +337,8 @@ for (const f of ['index.html', 'welcome.html', 'whatsnew.html', 'about.html', 'p
   ok(!NAME.test(markup), `public/${f} has no hard-coded product name in its markup`);
 }
 ok(fs.existsSync(path.join(PUBLIC, 'favicon.svg')), 'the default favicon file ships');
-// SVG is parsed as XML, not as HTML: it is well-formedness or nothing, and a
-// browser rejects the whole file rather than the offending part. The trap that
-// actually bit here was a double hyphen inside a comment (writing a CSS custom
-// property name, "- -" joined), which is a hard XML parse error. Checked with a
-// real strict parse rather than a regex, so anything else ill-formed — an
-// unclosed tag, a bare & — is caught too.
+// SVG is strict XML (a "- -" joined in a comment once broke one), so a real
+// strict parse rather than a regex.
 {
   const svg = fs.readFileSync(path.join(PUBLIC, 'favicon.svg'), 'utf8');
   let wellFormed = true, why = '';
@@ -405,16 +368,9 @@ ok(fs.existsSync(path.join(PUBLIC, 'favicon.svg')), 'the default favicon file sh
 const mainjs = fs.readFileSync(path.join(PUBLIC, 'main.js'), 'utf8');
 ok(/meta\[name="app-brand"\]/.test(mainjs), 'main.js reads the brand from the meta tag');
 
-// ── 5. No font a browser's font-visibility policy will refuse ───────────────
-// Firefox (privacy.resistFingerprinting) and Chrome both restrict which
-// installed families a page may name, to stop it fingerprinting a machine by
-// its font list. A refused family is not silently skipped — it is logged on
-// every single page load ("Request for font 'DejaVu Sans Mono' blocked at
-// visibility level 2 (requires 3)"), which is how this was noticed.
-//
-// So the page names only families every policy allows. This checks BOTH places
-// a font can be requested from: the stylesheet, and the canvas ctx.font strings
-// in main.js, which are font requests too and were the half easy to forget.
+// ── 5. No font a browser's font-visibility policy will refuse ──────────────
+// A refused family is logged on every load, so both the stylesheet and
+// main.js's canvas ctx.font strings name only families every policy allows.
 {
   // Distro/optional faces that these policies class as user-installed. Not
   // exhaustive — it is the set that plausibly gets typed into a monospace
@@ -423,11 +379,8 @@ ok(/meta\[name="app-brand"\]/.test(mainjs), 'main.js reads the brand from the me
     'DejaVu Sans Mono', 'DejaVu Sans', 'Liberation Mono', 'Ubuntu Mono',
     'Noto Sans Mono', 'Fira Code', 'Fira Mono', 'JetBrains Mono',
     'Source Code Pro', 'Cascadia Code', 'Inconsolata', 'Hack', 'Roboto Mono',
-    // Not restricted — worse. Android has no Courier New and aliases it to
-    // Cutive Mono, a small light face nothing like its default monospace, so
-    // naming it shrinks the whole UI on a phone while looking like the safe
-    // universal fallback. The generic `monospace` covers that platform (and
-    // every other) correctly, so this must stay out of the stack.
+    // Android aliases Courier New to Cutive Mono, a small light face that shrinks
+    // the UI; generic `monospace` is right everywhere, so these stay out.
     'Courier New', 'Courier',
   ];
   const files = ['index.html', 'main.js', 'terminal.js', 'renderer.js', 'music.js']

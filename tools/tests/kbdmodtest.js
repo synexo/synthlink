@@ -1,21 +1,6 @@
 #!/usr/bin/env node
-// Unit test for the keyboard's byte sequences and its sticky-modifier state
-// machine, both in public/main.js.
-//
-// Two things are under test and they matter for different reasons:
-//
-//  1. namedSeq() — the ONE place that decides what bytes a key sends. A
-//     duplicated table entry would make one F-key silently send another's
-//     bytes, so F1–F12 are asserted to be twelve distinct sequences.
-//
-//  2. modTap/modHold/modConsume/modClear — the tap/long-press/lock transitions.
-//     Pure functions over an explicit state object precisely so they can be
-//     driven with no DOM and no timers.
-//
-// main.js runs top-to-bottom against a live DOM and an AudioContext, so it
-// can't be required; the declarations are extracted by name, the same technique
-// tools/tests/sharelinktest.js uses. Rename one and the
-// extraction throws instead of silently testing a stale copy.
+// The keyboard's byte sequences (namedSeq(), F1-F12 distinct) and its sticky
+// modifier machine (modTap/modHold/modConsume/modClear), extracted from main.js.
 //
 //   node tools/tests/kbdmodtest.js
 
@@ -63,12 +48,8 @@ function extractLine(prefix) {
   return SRC.slice(start, SRC.indexOf('\n', start));
 }
 
-// namedSeq() consults TWO things main.js owns that are not part of the keyboard:
-// `activeFont`, and petsciiNamedSeq() from public/petsciiterm.js. Both are
-// supplied to the sandbox rather than stubbed out of the extracted source — a
-// harness that deleted the branch would assert the keyboard as it is NOT built.
-// `activeFont` starts null, which is the ANSI path, so every assertion below
-// this point is unchanged; the PETSCII wiring is exercised at the end.
+// namedSeq() reads `activeFont` and petsciiNamedSeq(); both are supplied rather
+// than stubbed out, so the branch is tested as built. null activeFont is ANSI.
 function buildApi(petsciiNamedSeq) {
   return new Function('petsciiNamedSeq', [
     'let activeFont = null;',
@@ -228,15 +209,9 @@ console.log('physical keyboard (keyToSeq)');
   eq(ev('a', { meta: true }), null, 'Meta+a sends nothing');
 }
 
-// ── 7. Layout geometry ──────────────────────────────────────────────────────
-// The bottom rows are sized in grid units because flex-grow alone could not
-// align them (a 5-key row has 5 fewer gaps to give away than a 10-key row, so
-// the arrows drifted, by an amount that varied with keyboard width). That only
-// holds if every explicitly-sized row sums to exactly 10 units — which is the
-// kind of thing that silently breaks when a key is added. Assert it.
-//
-// The key defs are pure data built by pure helpers, so the whole block from the
-// first helper through the end of `views` evaluates standalone.
+// ── 7. Layout geometry ─────────────────────────────────────────────────────
+// Explicitly-sized rows must sum to exactly 10 grid units, or the arrows drift.
+// The key defs are pure data and evaluate standalone.
 console.log('layout geometry');
 {
   const from = SRC.indexOf('  const chr   =');
@@ -368,20 +343,10 @@ console.log('layout geometry');
   eq(new Set(cycles.map((k) => k.t)).size, 1, 'all four are the same key def');
 }
 
-// ── A long press only completes while the finger is still down ──────────────
-// The reported failure: on a phone, embedded, the cycle key and both modifiers
-// latched on a single tap. All three are exactly the keys that arm a long
-// press, and `#` — the one view key with no hold — was never affected. Touch
-// implicitly captures the pointer to the BUTTON, and render() destroys that
-// button inside the same handler, so the release had nowhere to go and the
-// timer promoted a press nobody held.
-//
-// Two properties are asserted here. The hold is captured by the keyboard ROOT,
-// which render() empties but never replaces, so the timer can ask live state
-// (hasPointerCapture) rather than trust that a cancel event was delivered; and
-// one press supersedes the last, so a release that never arrived cannot poison
-// the presses after it. Both for the cycle key and for a modifier, since the
-// two paths reach this same plumbing.
+// ── A long press only completes while the finger is still down ─────────────
+// The hold is captured by the keyboard root (render() destroyed the button that
+// touch captured, so a tap latched), the timer asks hasPointerCapture(), and a
+// press supersedes the last. For the cycle key and a modifier.
 console.log('keyboard long press');
 {
   const makeHold = new Function('LOCK_MS', 'LOCK_SLOP', 'navigator', 'render',
@@ -455,12 +420,8 @@ console.log('keyboard long press');
   }
 }
 
-// ── 6. The PETSCII override, WIRED ──────────────────────────────────────────
-//
-// petsciitest.js proves the key table in isolation. That says nothing about
-// whether namedSeq() actually consults it — the same distinction throttletest
-// and directtest keep apart for the pacer. This drives the REAL namedSeq with
-// a PETSCII font in `activeFont` and the REAL petsciiNamedSeq behind it.
+// ── 6. The PETSCII override, WIRED: the REAL namedSeq with a PETSCII font in
+// `activeFont` and the REAL petsciiNamedSeq behind it (petsciitest has the table).
 (async () => {
   const { petsciiNamedSeq } = await import('../../public/petsciiterm.js');
   const p = buildApi(petsciiNamedSeq);

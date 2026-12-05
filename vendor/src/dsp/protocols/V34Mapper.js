@@ -15,49 +15,12 @@
  */
 
 /**
- * V34Mapper — the genuine V.34 encode/decode chain from ITU-T V.34 (02/98),
- * clean-room but for the parts named above: parser (§9.3.1), shell mapper (§9.4),
- * differential encoder (§9.5), and mapper + trellis encoder (§9.6). Config-driven so one implementation serves every
- * data-mode rate; four configurations are provided:
- *
- *   19200 / 2400 sym/s : b=64 SWP=FFFF; K=28 M=12 q=3 L=384
- *   28800 / 3200 sym/s : b=72 SWP=FFFF; K=28 M=12 q=4 L=768
- *   31200 / 3200 sym/s : b=78 SWP=FFFF; K=26 M=10 q=5 L=1280
- *   33600 / 3429 sym/s : b=79 SWP=14A5; K=27 M=11 q=5 L=1408   ← frame-switched
- *
- * The first three use SWP=all-high (constant b, no switching). 33600 uses the
- * genuine V.34 §8.2 mechanism: a 16-bit switching pattern (SWP) selects, per
- * mapping frame, whether it carries b (high) or b−1 (low) data bits — a low frame
- * inserts a forced 0 as the high-order shell-mapper bit (§9.3.1), so the shell
- * mapper always sees K bits while one fewer bit is drawn from the data stream. The
- * long-run average b (≈78.4 for 14A5) yields the 33600 payload rate that no
- * integer bits-per-frame at 3429 baud can hit; both ends run the identical
- * SWP-driven pattern from a frame counter reset at the start of the data burst, so
- * the split is deterministic and data round-trips exactly. A mapping frame
- * = 4 four-dimensional symbols = 8 two-dimensional symbols. Of the b scrambled
- * primary bits, the first K go to the shell mapper (→ 8 ring indices); the rest
- * split into 4 groups of (b−K)/4 = 3 + 2q bits, each carrying (I1,I2,I3) and two
- * q-bit Q-subgroups. Point index Q(n) = Qbits + 2^q·ring selects a point from the
- * Figure 5 quarter superconstellation, whose point set and numbering are the
- * Recommendation's (see quarterPoints); the two points of a 4D symbol are rotated by Z(m)·90°
- * and [Z(m)+2·I1+U0]·90° clockwise (U0 = trellis output).
- *
- * Clean-link simplifications (documented in PROTOCOLS §0 / §7), forced by
- * the lossless, ISI-free, drift-free transport:
- *   - No precoder ⇒ c(n)=0 ⇒ modulo-encoder C0(m)=0 ⇒ U0(m)=Y0(m) (pure trellis).
- *   - Superframe synchronisation IS on the wire: V0(m) is Table 12's bit-inversion
- *     pattern, inserted at the first 4D interval of each half data frame (§9.6.3,
- *     eq. 9-32), counted from B1 as "the last data frame in a superframe"
- *     (§10.1.3.1). The receiver discards U0, so it needs no knowledge of V0.
- *   - No auxiliary channel (AMP all-primary); no non-linear warping.
- *   - Receiver slices and inverts algebraically: Z=rot0, (2·I1+U0)=rot1−rot0, so
- *     I1=value>>1 with U0 discarded — the trellis genuinely runs at the transmitter
- *     (shaping the emitted signal) but needs no Viterbi at the receiver, exactly as
- *     V.32bis carries Y0. The 16-state convolutional encoder still evolves on TX.
- *
- * Genuinely present: shell-mapping constellation shaping, 4D differential coding,
- * the Figure-10 16-state 4D trellis on the wire, and the quarter-superconstellation
- * ring/point structure.
+ * V.34's encoder and its inverse (§9.3–9.7): parser, shell mapper, differential
+ * encoder, mapper with Figure 5's quarter superconstellation, the 16/32/64-state
+ * trellis codes, precoder and non-linear encoder the far receiver's MP selects, and
+ * a 16-state Viterbi decoder. Configs come from §8.2's and 9-1's rules and are held
+ * against Tables 7 and 10 at load. 33600/3429 is frame-switched (SWP 14A5: b or b−1
+ * bits a frame, the low frame's top shell bit a forced 0, §9.3.1).
  */
 
 const SYMS_PER_FRAME = 8;         // 4 4D symbols × 2  (fixed across all rates)
@@ -71,11 +34,8 @@ function rotCW(p, rot) {
   for (let r = 0; r < (rot & 3); r++) { const ni = q, nq = -i; i = ni; q = nq; }
   return { i, q };
 }
-// Residue class mod 4 of an odd-integer lattice point → the rotation that carries
-// the Figure 5 quarter onto it. The quarter is the (1,1) class (see quarterPoints);
-// one 90° clockwise step sends (1,1)→(1,3)→(3,3)→(3,1)→(1,1), so the four classes
-// are a single orbit and the class alone names the rotation. That is what makes the
-// quarter a system of orbit representatives with no boundary cases.
+// Residue class mod 4 of an odd lattice point → the rotation carrying Figure 5's
+// quarter, the (1,1) class, onto it: the four classes are one orbit.
 const m4 = v => ((v % 4) + 4) % 4;
 function rotOf(p) {
   const a = m4(p.i), b = m4(p.q);
@@ -88,19 +48,9 @@ function invRot(p) {
   return { rep: rotCW(p, (4 - rot) & 3), rot };
 }
 
-// ── Figure 5/V.34: the quarter superconstellation ────────────────────────────
-// §9.1, verbatim: the 1664-point superconstellation is the union of four
-// quarter-constellations, the quarter being the 416 points Figure 5 draws; "the
-// point with the smallest magnitude is labelled as 0 ... when two or more points
-// have the same magnitude, the point with the greatest imaginary component is
-// taken first"; and a constellation with L points is labels 0 … L/4−1 plus their
-// three rotations.
-//
-// The rule above only orders a point SET; the set is what Figure 5 fixes. Its
-// axes are ticked every 4 units over −43 … +45 on both, so the quarter is not a
-// quadrant at all: it is the sublattice Re ≡ Im ≡ 1 (mod 4) of the odd-integer
-// grid, spanning all four quadrants. Every label printed in Figure 5 was checked
-// against what this generator produces, row by row, all 416.
+// ── Figure 5/V.34 (§9.1): the quarter is the sublattice Re ≡ Im ≡ 1 (mod 4), not a
+// quadrant; labels by magnitude, ties to the greater imaginary part. Every printed
+// label was checked against this, all 416.
 function quarterPoints(count) {
   const pts = [];
   // radius that certainly holds `count` points of a lattice with one point per
@@ -120,9 +70,7 @@ function quarterPoints(count) {
   });
   if (pts.length < count) throw new Error('V.34: quarter-constellation search radius too small');
   const out = pts.slice(0, count);
-  // The search box must strictly contain the selected disc, or a point just
-  // outside it could have belonged inside and the tail of the numbering would be
-  // silently wrong — the ordering rule cannot detect that on its own.
+  // The search box must strictly contain the disc, or the numbering's tail is wrong.
   const last = out[count - 1];
   if (last.i * last.i + last.q * last.q >= R * R) {
     throw new Error('V.34: quarter-constellation search box does not contain the selected points');
@@ -130,15 +78,9 @@ function quarterPoints(count) {
   return out;
 }
 
-// ── Trellis (§9.6.3), rate-independent ───────────────────────────────────────
-// Figure 9/V.34, the subset labels of the sixteen odd-coordinate points nearest the
-// origin, rows Im = −3 … +3 and columns Re = −3 … +3. The labelling is periodic
-// under (4, 4) and (4, −4). Two properties the figure has to satisfy are asserted
-// at module load below: every point of Figure 5's quarter (Re ≡ Im ≡ 1 mod 4) has
-// low label bits 00, and a quarter turn clockwise adds one to the low two bits and
-// leaves the high bit alone. The Im = +1 row once had its middle two entries
-// swapped; both properties fail on that, and nothing else here could see it,
-// because the receiver discards U0.
+// ── Trellis (§9.6.3). Figure 9's subset labels, rows Im = −3 … +3, periodic under
+// (4, 4) and (4, −4). Checked at load: the quarter has low bits 00, and a quarter
+// turn adds one to them (a swapped Im = +1 row once passed everything else).
 const FIG9 = [
   [0, 7, 4, 3],   // Im=-3
   [5, 2, 1, 6],   // Im=-1
@@ -180,20 +122,14 @@ function conv16Next(state, Y1, Y2) {          // 16-state systematic encoder (Fi
   return ns >> 1;
 }
 
-// ── Config builder ───────────────────────────────────────────────────────────
-// ── Table 7/V.34: framing parameters. A superframe is 280 ms and holds J data
-// frames; a data frame holds P mapping frames. P is what the switching pattern's
-// period actually is (§8.2) — it is NOT 16.
+// ── Table 7/V.34: a superframe is 280 ms of J data frames of P mapping frames.
+// P, not 16, is the switching pattern's period (§8.2).
 const T7 = {
   2400: { J: 7, P: 12 }, 2743: { J: 8, P: 12 }, 2800: { J: 7, P: 14 },
   3000: { J: 7, P: 15 }, 3200: { J: 7, P: 16 }, 3429: { J: 8, P: 15 },
 };
 
-// ── Table 10/V.34: mapping parameters K, M and L, Minimum-shaping columns, for
-// the four rates this build runs. Transcribed literally, which is also what makes
-// MP bit 32 (constellation shaping) genuinely 0 rather than a guess: these are the
-// Minimum rows, not the Expanded ones. A config that does not match its row is a
-// mis-transcription, not a variant.
+// ── Table 10/V.34, Minimum-shaping rows (so MP bit 32 is 0), transcribed literally.
 const T10_MIN = {
   // Transcribed from the printed table (Minimum columns), for every row RATE_LADDER
   // below runs — the rule-derived framing must reproduce each one.
@@ -217,14 +153,9 @@ const T10_MIN = {
 };
 
 /**
- * One rate's mapping parameters from the rules printed beside Tables 7–10, not
- * from the tables: §8.2's N = R × 0.28 / J, b = ⌈N/P⌉, r = N − (b−1)P and the SWP
- * counter (add r at each of P frames, mark the frame when the count reaches P,
- * first frame most significant); 9-1's K = b − 12 − 8q with q the least that
- * brings K under 32; §9.2's minimum M = ⌈2^(K/8)⌉. makeConfig then holds the
- * result against T10_MIN's printed row, so a wrong rule fails at load.
- * Primary channel only (no auxiliary). A frame of 12 bits or fewer has no shell
- * mapper (K = 0, q = 0, one ring) and §9.3.2's parse instead.
+ * One rate's parameters from the rules beside Tables 7–10: §8.2's N = R × 0.28 / J,
+ * b = ⌈N/P⌉, r = N − (b−1)P and the SWP counter; 9-1's K = b − 12 − 8q; §9.2's
+ * M = ⌈2^(K/8)⌉. Primary channel only. 12 bits or fewer: §9.3.2's parse, no shell.
  */
 function framingFor(sRate, bitRate) {
   const { J, P } = T7[sRate];
@@ -239,9 +170,7 @@ function framingFor(sRate, bitRate) {
   return { sRate, bitRate, frameBits: b, kShell: K, mRings: M, swp: r === P ? 0xffff : swp };
 }
 
-// The data rates each symbol rate runs here: every one Table 8 has, in 2400 steps
-// from 2400 (4800 above 2400 baud) to the symbol rate's ceiling. A far end rates us
-// anywhere on it, and an MP with no rate both ends enable has nowhere to go.
+// Table 8's rates per symbol rate, in 2400 steps up to its ceiling.
 const RATE_LADDER = { 2400: [], 3200: [], 3429: [] };
 const RATE_SPAN = { 2400: [2400, 21600], 3200: [4800, 31200], 3429: [4800, 33600] };
 for (const sRate of Object.keys(RATE_SPAN)) {
@@ -249,25 +178,14 @@ for (const sRate of Object.keys(RATE_SPAN)) {
 }
 
 function makeConfig({ sRate, bitRate, frameBits, kShell, mRings, swp = 0xffff, expanded = false }) {
-  // frameBits is the HIGH-frame bit count b; a low frame carries b−1 (§8.2). q and
-  // the constellation derive from the high frame; low frames reuse the same parser
-  // and constellation, differing only in that the top shell-mapper bit is a forced
-  // 0 (§9.3.1). SWP=0xffff ⇒ every frame high ⇒ constant b (no switching).
-  // §9.3.2: 12 bits or fewer is I1 and I2 for each 4D symbol and I3 for some, no
-  // shell mapper and no q bits; 12, 11 and 9 bits carry I3 in the first 4, 3 and 1.
+  // frameBits is the high frame's b; a low frame carries b−1 (§8.2, §9.3.1).
   const small = frameBits <= 12;
   if (small && kShell !== 0) throw new Error('bad V.34 config: a frame of 12 bits or fewer has no shell mapper');
   const qBits = small ? 0 : ((frameBits - kShell) / 4 - 3) / 2;
   if (!Number.isInteger(qBits) || qBits < 0) throw new Error('bad V.34 config: q not integer');
   const i3Groups = (n) => (!small ? 4 : n === 12 ? 4 : n === 11 ? 3 : n === 9 ? 1 : 0);
-  // §8.2: "SWP is represented by 12- to 16-bit binary numbers where 0 and 1
-  // represent low and high frames, respectively. The left-most bit corresponds to
-  // the first mapping frame in a data frame. The right-most bit is always 1."
-  // So the pattern is P bits wide (Table 7), indexed MSB-first — NOT 16 bits
-  // LSB-first, which is what this code did before the tables were transcribed.
-  // Both ends drive it from a frame counter reset at data-burst start, so the
-  // high/low sequence is identical either way; only the spec-correct one
-  // interworks with a real V.34.
+  // §8.2: SWP is P bits wide, "the left-most bit corresponds to the first mapping
+  // frame", right-most always 1.
   const frame = T7[sRate];
   if (!frame) throw new Error(`V.34: no Table 7 framing parameters for ${sRate} baud`);
   const { J, P } = frame;
@@ -292,9 +210,7 @@ function makeConfig({ sRate, bitRate, frameBits, kShell, mRings, swp = 0xffff, e
   const ringSize = 1 << qBits;
   const quarterPts = ringSize * mRings;              // = L/4
 
-  // Table 10 cross-check. L is the full superconstellation, four times the
-  // quarter this mapper builds, so it is derived here rather than declared — a
-  // wrong kShell or mRings moves it and the row stops matching.
+  // Table 10 cross-check; L is derived (four quarters), so a wrong K or M fails it.
   const row = expanded ? null : T10_MIN[`${sRate}/${bitRate}`];
   if (row) {
     const L = 4 * quarterPts;
@@ -303,12 +219,7 @@ function makeConfig({ sRate, bitRate, frameBits, kShell, mRings, swp = 0xffff, e
                       `Table 10 minimum row is K=${row.K} M=${row.M} L=${row.L}`);
     }
   }
-  // For a constant-b config the frame arithmetic is exact: b bits per mapping
-  // frame, 8 two-dimensional symbols per frame. A switched-b config (33600) is
-  // covered by the §8.2 SWP one-count check above instead.
-  // In §8.2's own terms, which carry no symbol-rate rounding: with every frame
-  // high, a data frame's N bits are exactly P frames of b. (b × the printed 3429
-  // / 8 is not the bit rate — 3429 is 24000/7 rounded.)
+  // With every frame high, a data frame's N bits are exactly P frames of b.
   if (!switching && frameBits * P !== N) {
     throw new Error(`V.34: b=${frameBits} × P=${P} is not N=${N} for ${bitRate} at ${sRate} sym/s`);
   }
@@ -319,10 +230,7 @@ function makeConfig({ sRate, bitRate, frameBits, kShell, mRings, swp = 0xffff, e
   for (let k = 0; k < quarter.length; k++) labelMap.set(key(quarter[k]), k);
   const labelOf = rep => { const v = labelMap.get(key(rep)); return v === undefined ? -1 : v; };
 
-  // §9.1 quarter→full expansion: the four rotations of the quarter must be
-  // pairwise disjoint and together give the L points of this constellation, and
-  // invRot must recover (rep, rot) for every one of them. A quarter that is not a
-  // system of orbit representatives passes a bijection check and fails this.
+  // §9.1: the quarter's four rotations are disjoint and make L points; invRot inverts.
   {
     const full = new Set();
     for (const p of quarter) {
@@ -339,11 +247,7 @@ function makeConfig({ sRate, bitRate, frameBits, kShell, mRings, swp = 0xffff, e
     if (full.size !== 4 * quarterPts) throw new Error('V.34: expanded constellation is not L points');
   }
 
-  // §9.1 ordering and §9.2 rings: labels rise with magnitude, ties resolved by the
-  // greater imaginary component, and the M rings the shell mapper indexes are the
-  // consecutive blocks of 2^q labels — so ring order IS magnitude order. A
-  // relabelling that keeps the point set but loses this still round-trips against
-  // itself and puts the shaping gain on the wrong points.
+  // §9.1/§9.2: labels rise with magnitude, so ring order is magnitude order.
   {
     for (let k = 1; k < quarter.length; k++) {
       const a = quarter[k - 1], b = quarter[k];
@@ -399,11 +303,7 @@ function makeConfig({ sRate, bitRate, frameBits, kShell, mRings, swp = 0xffff, e
     return R1 + z8[A] + s1;
   }
 
-  /**
-   * How often each ring comes up at each of the eight places, over every value of
-   * `k` shell bits (BinModem's Shell::ring_shares): whole classes of total ring
-   * index counted exactly, the part-class at the end weighed as its class is.
-   */
+  /** Each ring's frequency at each place over every value of k shell bits (BinModem's ring_shares). */
   function ringShares(k) {
     const used = 2 ** k;
     let g7 = [1];
@@ -438,16 +338,10 @@ function makeConfig({ sRate, bitRate, frameBits, kShell, mRings, swp = 0xffff, e
 }
 
 const CONFIGS = {
-  // The four configurable top rates, written out as they always were and held
-  // against framingFor() below; RATE_CONFIGS has the whole ladder.
+  // The four top rates, held against framingFor(); RATE_CONFIGS has the ladder.
   '19200/2400': { sRate: 2400, bitRate: 19200, frameBits: 64, kShell: 28, mRings: 12 },
   '28800/3200': { sRate: 3200, bitRate: 28800, frameBits: 72, kShell: 28, mRings: 12 },
-  // 31200/3200: near drop-in on the proven 3200 front-end — larger 1280-pt
-  // constellation, still constant-b (all-high SWP), no frame switching.
   '31200/3200': { sRate: 3200, bitRate: 31200, frameBits: 78, kShell: 26, mRings: 10 },
-  // 33600/3429: the top V.34 rate. Needs the 3429 front-end (2.33 SPS, 1959 Hz)
-  // AND §8.2 frame switching (SWP=14A5 ⇒ mixed b/b−1 frames). b here is the HIGH
-  // frame bit count (79); low frames carry 78 via the §9.3.1 forced-0 shell bit.
   '33600/3429': { sRate: 3429, bitRate: 33600, frameBits: 79, kShell: 27, mRings: 11, swp: 0x14a5 },
 };
 
@@ -466,19 +360,12 @@ for (const [k, c] of Object.entries(CONFIGS)) {
 }
 
 /**
- * The mean energy of a configuration's data constellation, in lattice units², as
- * the shell mapper uses it — computed, not measured. The K shell bits are uniform,
- * over [0, 2^K) in a high frame and [0, 2^(K−1)) in a low one (§9.3.1's S_K = 0),
- * so a stratified pass over each range gives every ring's frequency; within a ring
- * the label bits are uniform; and §8.2's r high frames in P set the mix. This
- * scale is what §10.1.3's NOTE ties to training power, so a RECEIVER needs it for
- * the rate it receives. Cached per configuration (≈ 90 ms each).
+ * A configuration's mean energy in lattice units², computed from the shell bits'
+ * distribution and §8.2's high/low mix: §10.1.3's NOTE ties it to training power.
  */
 const MEAN_E_CACHE = new Map();
-// The same, for every configuration RATE_CONFIGS holds, as meanEnergyComputed()
-// gives it at the default sample count: about 90 ms each, so a call's first rate
-// estimate, which walks the whole ladder, cost 1.5 s of CPU in one half second on
-// a browser's page. v34-mean-energy-check holds the table to the computation.
+// meanEnergyComputed() per RATE_CONFIGS entry, precomputed (90 ms each);
+// v34-mean-energy-check holds it to the computation.
 const MEAN_E_TABLE = {
   '2400/2400': 2,
   '4800/2400': 3.375,
@@ -548,21 +435,15 @@ function meanEnergyComputed(cfg, samples = 1 << 16, bend = null) {
   return v;
 }
 
-// ── Table 12/V.34 — bit inversion patterns for superframe synchronisation ────
-// "The left-most bit corresponds to the first half data frame of a superframe."
-// One bit per half data frame, so the period is 2J: 16 when J = 8, 14 when J = 7.
+// ── Table 12/V.34: one inversion bit per half data frame, period 2J.
 const T12 = {
   8: '0111011111111010',
   7: '01110111111110',
 };
 
 /**
- * V0(m), §9.6.3: the inversion bit for 4D symbol interval m, where m = 0 is the
- * first 4D interval of B1. Inversions are introduced only "when m is an integer
- * multiple of 2P" — the first 4D interval of each half data frame — and B1 is sent
- * "as if the data frame were the last data frame in a superframe" (§10.1.3.1), so
- * B1's two half data frames take the pattern's last two bits and data begins on
- * its first.
+ * V0(m), §9.6.3: inversions at multiples of 2P; B1 is sent as the last data frame
+ * of a superframe (§10.1.3.1), so data begins on the pattern's first bit.
  */
 function superframeV0(J, P, m) {
   const pat = T12[J];
@@ -572,14 +453,9 @@ function superframeV0(J, P, m) {
   return pat.charCodeAt((h + 2 * J - 2) % (2 * J)) === 49 ? 1 : 0;
 }
 
-// ── What a far end's MP may ask of this transmitter ─────────────────────────
-// Ported from BinModem's datapump v34 (trellis.rs, data.rs) at rev 623f935, and
-// held to its encoder by v34-encoder-vector-check's feature vectors.
-//
-// §9.6.3.2's three convolutional codes, a state's bit i being the output of the
-// figure's delay i+1 from the left. Y0 is the last delay's output; y carries
-// Table 13's [Y4 Y3 Y2 Y1] as bits 3..0, of which the 16-state code takes Y1 and
-// Y2, the 32-state adds Y4, and the 64-state takes all four.
+// ── What a far end's MP may ask of this transmitter: BinModem's trellis.rs and
+// data.rs, held by v34-encoder-vector-check. §9.6.3.2's codes: state bit i is delay
+// i+1's output; y is Table 13's [Y4 Y3 Y2 Y1].
 const TRELLIS_CODES = {
   16: {
     inputs: 0b0011, output: (s) => (s >> 3) & 1,
@@ -612,12 +488,7 @@ const TRELLIS_CODES = {
 };
 // §9.7's Φ(ζ).
 function projection(z) { return 1 + z / 6 + (z * z) / 120; }
-/**
- * The mean energy of the points the mapper makes, in grid units², and of the same
- * after the non-linear encoder (BinModem's `energies`): rings as often as the shell
- * mapper uses them, a low frame's zero top bit included, points within a ring
- * evenly. Exact, because §9.7's Φ divides by it, point by point.
- */
+/** Mean energy of the mapper's points, and after the non-linear encoder (§9.7's Φ divides by it). */
 function exactEnergies(cfg, theta) {
   let shares;
   if (cfg.kShell > 0) {
@@ -656,13 +527,7 @@ function moduloCarry(c0, c1) {
 const NO_RINGS = [[0, 0], [0, 0], [0, 0], [0, 0]];
 
 class V34Coder {
-  /**
-   * @param {object} cfg  makeConfig's
-   * @param {object} [tx] what the far end's MP selected for this transmitter:
-   *   code 16|32|64, nonlinear (Θ = 0.3125), precoding [[re, im] ×3] in 2⁻¹⁴.
-   *   Expanded shaping is the config's own (makeConfig's `expanded`). With all at
-   *   their defaults the original §9 path runs unchanged.
-   */
+  /** tx: the far end's MP for this transmitter: code, nonlinear (Θ 0.3125), precoding (2⁻¹⁴). */
   constructor(cfg, tx = {}) {
     this.cfg = cfg;
     this.code = tx.code || 16;
@@ -680,10 +545,7 @@ class V34Coder {
     } else { this._energy = null; this.powerScale = 1; }
     this.reset();
   }
-  // §10.1.3.1: "Prior to transmission of B1, the scrambler, trellis encoder,
-  // differential encoder, and the precoding filter tap delay line are initialized
-  // to zeroes" — and B1's first mapping frame is time index i = 0 (§8), which is
-  // what the 4D counter m = 4i + j counts from.
+  // §10.1.3.1: all zeroed before B1, whose first frame is i = 0 (§8).
   reset() { this.zPrev = 0; this.conv = 0; this.rxZPrev = 0; this.m = 0; this.state = 0; this.px = [[0, 0], [0, 0], [0, 0]]; }
 
   /** p(n) and c(n) for the next symbol, in FINE units (§9.6.2). */
@@ -742,10 +604,7 @@ class V34Coder {
     return pts;
   }
 
-  // high=true → b data bits (K shell bits); high=false → b−1 data bits, with a
-  // forced 0 inserted as the top shell bit (§9.3.1) so the shell mapper still sees
-  // K bits. `bits` therefore has length bitsForFrame(idx): K+4·groupBits (high) or
-  // (K−1)+4·groupBits (low). The I/Q parser and constellation are identical.
+  // A low frame (high=false) takes b−1 bits; the forced-0 top shell bit is added here.
   encodeFrame(bits, high = true) {                 // -> symsPerFrame points
     if (!this.plain) return this._encodeFrameFull(bits, high);
     const cfg = this.cfg, K = cfg.kShell, q = cfg.qBits, RS = cfg.ringSize;
@@ -805,21 +664,9 @@ class V34Coder {
 }
 
 /**
- * V34Viterbi — the receiver's half of §9.6's 16-state trellis code: from received
- * 2D symbols (in lattice units, as the slicer sees them) to the most likely
- * transmitted points, a fixed DEPTH of 4D symbols late.
- *
- * Built from the transmitter's own definitions, nothing restated:
- *  - each 2D point's subset label is Figure 9's (subsetLabel);
- *  - a 4D symbol's pair of labels names Table 13's 4D subset y, whose two low bits
- *    drive Figure 10's encoder (conv16Next);
- *  - the redundant bit is in the pair, (s0 ⊕ s1) & 1 = Y0 ⊕ V0 — equation (9-32)'s
- *    U0, with V0 the superframe inversion — on every 4D symbol the encoder makes.
- * So from state s the branches allowed are the label pairs of parity (s & 1) ⊕ V0,
- * and the metric of a branch is the nearest pair of points in its two subsets. It
- * depends on the state only through that parity, so each 4D symbol costs 64 pair
- * evaluations and 64 add-compare-selects. Points are nearest-in-coset, ignoring
- * the constellation's edge; a decision outside it falls back to the hard slice.
+ * V34Viterbi: §9.6's 16-state code, decoded DEPTH 4D symbols late. Branches from
+ * state s are the label pairs of parity (s & 1) ⊕ V0 (eq. 9-32); a branch's metric is
+ * its nearest pair of points. A decision off the constellation falls back to the slice.
  */
 const VIT_DEPTH = 40;                               // 4D symbols of traceback
 // For a coordinate v and Figure 9's residue index k (0..3, the (p+3)/2 mod 4 of
@@ -844,13 +691,7 @@ const VIT_OFF = new Int32Array(9), VIT_A = [], VIT_B = [];
 for (let g = 0; g < 8; g++) { VIT_OFF[g] = VIT_A.length; for (const [a, b] of VIT_GROUPS[g]) { VIT_A.push(a); VIT_B.push(b); } }
 VIT_OFF[8] = VIT_A.length;
 
-/**
- * §9.6's 16-state trellis, decoded. Allocation-free per symbol: the survivors live in
- * a ring of preallocated typed arrays, and each 4D symbol's candidate points are its
- * two 2D symbols' nearest point per label, kept by label rather than as objects. It
- * made the same decisions in the same order as the version it replaced, which
- * allocated a dozen arrays and objects a symbol and was a fifth of a V.34 call's CPU.
- */
+/** Allocation-free: survivors in a ring of typed arrays, candidates kept by label. */
 class V34Viterbi {
   constructor(J, P) {
     this.J = J; this.P = P;

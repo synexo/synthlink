@@ -23,50 +23,11 @@
  */
 
 /**
- * FskCommon — shared classes for FSK-based modem protocols.
- *
- * Two demodulators live here:
- *
- *   - `FskDemodulator` — incoherent: bandpass + envelope detection +
- *     UART framing with majority-of-3 mid-bit sampling. Used by V.21
- *     and Bell 103 at 300 baud, where it works very well.
- *
- *   - `CoherentFskDemodulator` — quadrature DDS correlators + sliding
- *     dot-product matched filter + spandsp-style UART framing with
- *     central-bit stability check. Used by V.23 (both the 1200-baud
- *     forward channel and the 75-baud backward channel), where the
- *     short symbol period (forward) and the narrow tone separation
- *     (backward) make incoherent BPF + envelope marginal. This is a
- *     port of spandsp's `fsk.c` (LGPL 2.1) by Steve Underwood.
- *
- * Both demodulators emit:
- *   'data' — Buffer of UART-framed bytes (start + 8 data LSB-first + stop)
- *   'bit'  — raw bit stream (used by V.8 octet decoder for V.21)
- *
- * One modulator class is shared by everyone:
- *
- *   - `FskModulator` — DDS-style continuous-phase frequency switcher
- *     with sub-sample-accurate baud timing (1/100-bps fractional
- *     accumulator, same approach as spandsp's `fsk_tx`). Works for
- *     any (mark, space, baud) triple.
- *
- * ── Demodulator design notes (incoherent / FskDemodulator) ─────────
- *
- * Three improvements over the pre-shared V.21/Bell103 implementations:
- *
- *   1. **Majority-of-3 mid-bit sampling.** Each data bit is decided
- *      from three (mark > space) comparisons taken at samples
- *      mid-bit-1, mid-bit, and mid-bit+1, and the byte uses the
- *      majority. A single noise spike at the precise mid-bit moment
- *      no longer flips the bit. On clean signal all three agree so
- *      the result is identical to single-sample decoding.
- *
- *   2. **Stop-bit majority-of-3.** Same idea applied to the stop bit
- *      so a bit-error there doesn't drop an otherwise-good byte.
- *
- *   3. **Reset parity.** `reset()` now clears every piece of state
- *      that `process()` mutates, including `_cdWarmup`, `_dataBits`,
- *      `_bitCount` — fields the prior code forgot to reset.
+ * Shared FSK classes. FskDemodulator is incoherent (bandpasses, envelopes, UART
+ * framing with majority-of-3 votes at mid-bit and stop bit): V.21 and Bell 103.
+ * CoherentFskDemodulator (spandsp fsk.c port) is for V.23, whose 1200-baud
+ * symbols are too short and 75-baud tones too close for that. Both emit 'data'
+ * (bytes) and 'bit' (V.8's octet decoder reads V.21's). FskModulator serves all.
  */
 
 const { TONE_AMP, rmsAt } = require('../LineLevel');
@@ -80,14 +41,8 @@ const LVL_A = 0.01;                 // CoherentFskDemodulator's per-tone level, 
 // ─── Modulator base ────────────────────────────────────────────────────────
 
 /**
- * Generic UART-framed FSK modulator.
- *
- * Per-symbol audio is a constant-amplitude continuous-phase tone at
- * either markFreq or spaceFreq. UART framing is start (0) + 8 data
- * LSB-first + stop (1). Fractional-sample symbol timing keeps the
- * long-term baud rate exact regardless of whether SR/baud is integral.
- *
- * Subclasses pass `markFreq`, `spaceFreq`, `baud`, `amplitude`.
+ * UART-framed continuous-phase FSK modulator, start + 8 data LSB first + stop,
+ * with fractional symbol timing so the baud rate is exact whatever SR/baud is.
  */
 class FskModulator {
   constructor({ markFreq, spaceFreq, baud, amplitude = TONE_AMP }) {   // −10 dBm0 (LineLevel.js)
@@ -163,20 +118,9 @@ class FskModulator {
 // ─── Demodulator base ──────────────────────────────────────────────────────
 
 /**
- * Generic FSK demodulator with UART framing.
- *
- * Pipeline per sample:
- *   1. Bandpass-filter at mark and space frequencies (Q parameterised)
- *   2. Envelope-detect each via abs() + single-pole LPF
- *   3. Update slow envelope for CD hysteresis
- *   4. CD on/off transitions, with hold time and warmup
- *   5. Per-sample bit decision: mark > space → 1
- *   6. Start-bit detection: stableNeeded consecutive 0s after mark idle
- *   7. Per-bit majority-of-3 sampling at mid-bit ± 1 sample
- *   8. UART byte assembly + stop-bit check + emit
- *
- * Subclasses pass `markFreq`, `spaceFreq`, `baud`. Filter Q defaults
- * to 15 (V.21/Bell103 norm). Override via `q` if needed for V.23.
+ * FSK demodulator with UART framing: mark/space bandpasses (Q 15 by default),
+ * envelopes, a slow envelope for carrier-detect hysteresis, then start-bit
+ * detection and majority-of-3 votes at each mid-bit.
  */
 class FskDemodulator extends EventEmitter {
   constructor({ markFreq, spaceFreq, baud, q = 15 }) {
@@ -237,18 +181,12 @@ class FskDemodulator extends EventEmitter {
     this._voteOnes  = 0;          // count of 1-votes among collected
   }
 
-  /** Schedule the next bit-sampling point at the canonical mid-bit. We
-   *  collect three (mark>space) votes at timer = 1, 0, -1 (one sample
-   *  before, at, and one sample after center) and majority-vote them.
-   *  Centering on the original target keeps clean-signal behavior
-   *  identical to single-sample decoding (all three votes agree). */
+  /** Next vote point at the mid-bit; three votes at one sample before, at and
+   *  after it, which on a clean signal all agree. */
   _scheduleNextBit(initialOffset) {
     if (initialOffset != null) {
-      // First bit: from the falling edge (start of start bit), the
-      // canonical mid-bit-0 center is SPS/2 + SPS samples. We've
-      // already consumed `initialOffset` samples confirming start-bit
-      // stability, so the remaining distance to bit-0 center is
-      //   SPS/2 + SPS - initialOffset.
+      // Bit 0's centre is SPS/2 + SPS from the falling edge, less what confirming
+      // the start bit has used.
       this._bitPhase += this._samplesPerSym / 2 + this._samplesPerSym - initialOffset;
     } else {
       this._bitPhase += this._samplesPerSym;
@@ -396,125 +334,16 @@ class FskDemodulator extends EventEmitter {
 
 // ─── Coherent FSK demodulator (spandsp-port) ───────────────────────────────
 
-/**
- * CoherentFskDemodulator — quadrature-correlator FSK demodulator with
- * UART framing.
- *
- * Algorithm (port of spandsp's fsk.c, LGPL 2.1, by Steve Underwood):
- *
- *   For each input sample:
- *     1. Multiply by quadrature DDS reference (cos + j*sin) at each of
- *        the two tone frequencies (mark, space).
- *     2. Maintain a sliding-window dot product over `correlation_span`
- *        samples = one symbol period. Subtract oldest, add newest.
- *     3. Compute |dot|² for each tone — this is the matched-filter
- *        energy at that frequency over the last symbol period.
- *     4. Bit decision: each tone's energy against that tone's own level.
- *
- *   Carrier-presence is tracked separately via a power meter on the
- *   channel's own band, ON −44 / OFF −48 dBm0 (V.23 §8.4).
- *
- *   UART framing after spandsp's `FSK_FRAME_MODE_FRAMED`, read at bit centres:
- *     - frame_pos == -2: looking for any start-bit edge (baudstate=0)
- *     - frame_pos == -1: continuous zero from the edge to the start bit's centre.
- *     - frame_pos >= 0:  each bit by a vote over the fifth of it ending at its centre.
- *
- *   This is more robust than incoherent BPF + envelope at low SNR,
- *   especially at high baud rates where envelope detectors blur over
- *   adjacent symbols, and at narrow tone-pair separations where BPFs
- *   bleed energy between mark and space.
- *
- * Why this is for V.23 specifically:
- *
- *   - V.23 forward (1200 baud, 1300/2100 Hz): only 6.67 samples per
- *     symbol at 8 kHz. The incoherent envelope detector's LPF time
- *     constant struggles to track that fast, and the bandpass filters
- *     (Q=15 → ~100 Hz bandwidth at 1700 Hz) admit too much adjacent-
- *     symbol energy. Coherent matched filtering over exactly one
- *     symbol period is the right tool.
- *   - V.23 backward (75 baud, 390/450 Hz): 60 Hz tone separation —
- *     too narrow for a Q=15 bandpass to distinguish reliably. Coherent
- *     correlation against quadrature references resolves it cleanly.
- *
- * Constructor opts:
- *   markFreq, spaceFreq, baud  — required.
- *
- * Emits 'bit' (raw 0/1 stream) and 'data' (UART-framed bytes).
- */
-// ─── Coherent FSK demodulator (spandsp port) ───────────────────────────
+// ─── Coherent FSK demodulator (spandsp fsk.c port) ─────────────────────────
+// Per sample: quadrature correlators at mark and space over a one-symbol sliding
+// window, |dot|² each the matched-filter energy; each tone against its own level
+// decides the bit. A power meter on the channel's band is carrier detect (ON −44,
+// OFF −48 dBm0, V.23 §8.4), and the framer is silent without it. Framing as
+// spandsp's FSK_FRAME_MODE_FRAMED, read at bit centres, with the fractional
+// symbol period carried across bits. V.23 forward is 6.67 samples a symbol and
+// its backward tones 60 Hz apart: too much for bandpasses, not for correlation
+// over exactly one symbol.
 
-/**
- * CoherentFskDemodulator — coherent quadrature-correlator FSK
- * demodulator with UART-character framing. Port of the relevant
- * portion of spandsp's `fsk.c` (LGPL 2.1, Steve Underwood, 2003).
- * Used by V.23.
- *
- * Original: https://github.com/freeswitch/spandsp/blob/master/src/fsk.c
- *
- * Why coherent / spandsp port instead of the BPF+envelope approach
- * used for V.21 and Bell 103:
- *
- *   - V.23 forward (1200 baud) has only 6.67 samples per symbol at
- *     8 kHz. A bandpass-filter envelope detector cannot follow that
- *     fast cleanly, and adjacent-symbol energy bleeds heavily into
- *     each decision. Coherent quadrature correlation against the
- *     target tones over exactly one symbol period is the textbook
- *     answer for short-symbol FSK demodulation.
- *
- *   - V.23 backward (75 baud) puts mark and space only 60 Hz apart
- *     (390 vs 450 Hz). Bandpass filters with practical Q have
- *     overlapping passbands at that separation, but quadrature
- *     correlation against pure tones discriminates cleanly because
- *     orthogonal frequencies are uncorrelated over a full symbol
- *     interval (one-baud integration is a matched filter).
- *
- *   - V.21 and Bell 103 work fine on the BPF+envelope path; we
- *     don't change them.
- *
- * Algorithm overview (per-sample loop):
- *
- *   1. Quadrature DDS at each tone (mark, space). Multiply input by
- *      cos and sin references; maintain a sliding-window sum over
- *      `winLen = round(SR / baud)` samples for each I/Q component.
- *      `|dot[j]|² = re[j]² + im[j]²` is the matched-filter energy
- *      at frequency j over the last symbol period.
- *
- *   2. Bit decision: `mark_energy > space_energy → 1, else 0`.
- *
- *   3. Carrier-presence: independent power meter on the channel's
- *      band, ON −44 / OFF −48 dBm0. While
- *      carrier is absent the framer is silent; it cannot emit
- *      garbage from noise during silence.
- *
- *   4. UART framing (spandsp `FSK_FRAME_MODE_FRAMED`):
- *      - frame_pos == -2: idle. On `baudstate==0` (a 0 might be a
- *        start bit), seed `baudPhase = 0.3 * samplesPerSym` and
- *        advance to frame_pos == -1.
- *      - frame_pos == -1: stable-zero verification. Each sample
- *        with `baudstate != 0` aborts back to -2. Otherwise advance
- *        baudPhase by 1 per sample; when it crosses
- *        `samplesPerSym`, the start bit is confirmed and we move
- *        to frame_pos == 0 (subtracting samplesPerSym to keep the
- *        sub-sample fractional remainder).
- *      - frame_pos == 0..7: data bits, then the stop bit (must be 1),
- *        each by the vote at its centre.
- *
- * Sub-sample-accurate baud timing: the fractional `SR/baud`
- * (e.g. 6.667 at 1200 baud / 8 kHz) is preserved across bits by
- * subtracting `samplesPerSym` (a float) from `baudPhase` rather
- * than resetting it to 0 between bits. Over many bits, the actual
- * symbol period stays exactly `SR/baud` samples on average — same
- * approach spandsp uses with its `SAMPLE_RATE*100 / baud_rate*100`
- * integer-scaled phase.
- *
- * Constructor opts:
- *   markFreq, spaceFreq, baud  — required.
- *
- * Emits:
- *   'data' — Buffer of UART-decoded bytes.
- *   'bit'  — raw demodulated bits (used by V.8 octet framers if any
- *            external code wants them; V.23 generally doesn't).
- */
 const CD_ON_DBM0 = -44, CD_OFF_DBM0 = -48;
 // RBJ band-pass, 0 dB at f0: { coefficients, state }.
 function bandpass(f0, bw) {
@@ -550,15 +379,8 @@ class CoherentFskDemodulator extends EventEmitter {
     this._phaseIncMark   = TWO_PI * markFreq  / SR;
     this._phaseIncSpace = TWO_PI * spaceFreq / SR;
 
-    // Sliding-window length = one symbol period rounded DOWN (matches
-    // spandsp's `correlation_span = SAMPLE_RATE*100/baud_rate` which
-    // is C integer division = truncation). For V.23 forward at
-    // 8 kHz this gives 6 samples, leaving a small fraction of each
-    // symbol outside the window — a deliberate trade-off in spandsp
-    // that reduces inter-symbol energy bleeding at the cost of
-    // slightly less integration energy. The bit-period timing in the
-    // framer uses exact `baud` units so baud accuracy is preserved
-    // independent of this rounding.
+    // One symbol rounded down, as spandsp's integer correlation_span (6 at 1200
+    // baud): less bleed from neighbours. Framer timing stays exact regardless.
     this._winLen = Math.max(2, Math.floor(SR / baud));
     this._winRe  = [new Float64Array(this._winLen), new Float64Array(this._winLen)];
     this._winIm  = [new Float64Array(this._winLen), new Float64Array(this._winLen)];
@@ -637,13 +459,7 @@ class CoherentFskDemodulator extends EventEmitter {
     for (let i = 0; i < samples.length; i++) {
       const x = samples[i];
 
-      // ── Sliding-window quadrature correlation ─────────────────
-      //
-      // For each of mark (j=0) and space (j=1):
-      //   subtract the oldest contribution at winPtr
-      //   compute new I/Q against the current DDS phase
-      //   add the new contribution
-      // Then |dot|² = re² + im² is the matched-filter output.
+      // Sliding-window quadrature correlation, mark (j=0) and space (j=1).
       for (let j = 0; j < 2; j++) {
         this._dotRe[j] -= this._winRe[j][winPtr];
         this._dotIm[j] -= this._winIm[j][winPtr];
@@ -690,11 +506,8 @@ class CoherentFskDemodulator extends EventEmitter {
           if (++winPtr >= winLen) winPtr = 0;
           continue;
         }
-        // Carrier is rising — wait for the correlation window to fill
-        // about halfway before declaring signal_present and trusting
-        // bit decisions. Spandsp's heuristic: correlation_span/2 - 30
-        // (the 30 is in 1/100-baud units, i.e. negligible for short
-        // windows); in our sample units that's roughly winLen/2.
+        // Window about half full before decisions are trusted (spandsp's
+        // correlation_span/2 − 30).
         if (this._preRoll < (winLen >> 1)) {
           this._preRoll++;
           if (++winPtr >= winLen) winPtr = 0;
@@ -725,16 +538,7 @@ class CoherentFskDemodulator extends EventEmitter {
     this._winPtr = winPtr;
   }
 
-  /**
-   * Per-sample UART character framer.
-   *
-   * After spandsp fsk.c's FSK_FRAME_MODE_FRAMED case, read at bit centres.
-   *
-   * Sub-sample accuracy is preserved by subtracting (not zeroing)
-   * the SR threshold at each bit boundary, carrying the fractional
-   * remainder into the next bit. Over many bits the actual symbol
-   * period is exactly SR/baud samples on average.
-   */
+  /** Per-sample UART framer, spandsp's FSK_FRAME_MODE_FRAMED at bit centres. */
   _processFrameBit(baudstate) {
     if (this._framePos === -2) {
       // Idle: any 0 is a candidate start bit, verified to its centre.

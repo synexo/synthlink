@@ -212,11 +212,14 @@ harness that needs other settings writes its own scratch copy and restores it.
 
 ## Testing: `npm test`
 
-`npm test` (tools/run-tests.js) runs each harness in its own process in two lanes,
-and reports a skip as a skip: the SOLO set (real time, a browser, a listener or a
-scratch config) one at a time, the rest alongside it in a pool of
-min(4, CPUs − 2) (`TEST_JOBS=1` runs everything one at a time). **A new harness that
-paces in real time, opens a browser or a port, or writes config goes on SOLO.**
+`npm test` (tools/run-tests.js) runs each harness in its own process in three lanes,
+and reports a skip as a skip: the SOLO set (real time, a listener or a scratch
+config) one at a time, the scratch-config writers first; the BROWSER set
+(Playwright) one at a time on one slot of the pool once those writers are done; the
+rest on the pool's other slots, min(4, CPUs − 2) in all (`TEST_JOBS=1` runs
+everything one at a time). **A new harness that paces in real time, opens a port
+or writes config goes on SOLO (a writer also on WRITERS); one that opens a browser
+goes on BROWSER.**
 `npm test -- v34 bm-` runs the ones whose name contains either, `--list` names
 them, `TEST_TIMEOUT_S` sets the per-harness limit.
 

@@ -1,49 +1,17 @@
 'use strict';
 
 /**
- * V34Phase4 — the Modulation Parameter (MP) sequence of ITU-T V.34 §10.1.3.9,
- * built to Table 20/V.34 (Type 0) rather than to an invented control frame.
+ * V.34 §10.1.3.9's Modulation Parameter sequence, Type 0 (Table 20), and the
+ * modulation that carries MP, E and V.90's CP. Type 0: both directions' rate
+ * maxima, shaping, trellis, Θ, auxiliary channel and the rate mask. Type 1 adds
+ * precoder coefficients (Table 21): parsed, never sent. MP′ is MP with the ack bit.
  *
- * §10.1.3.9: "Modulation Parameter (MP) sequences are exchanged between modems
- * during start-up and rate renegotiation and contain modulation parameters to be
- * used for data mode transmission." Type 0 carries the two directional rate
- * maxima, the shaping and trellis selections, the non-linear encoder parameter,
- * the auxiliary-channel enable and the rate capability mask; Type 1 adds precoder
- * coefficients (Table 21) and is not built here — there is no precoder on this
- * link (V34Mapper's clean-link simplifications), so Type 0 is the honest one.
- * "An MP sequence with the acknowledge bit set to 1 is denoted by MP′", which is
- * why `ack` is the only difference between the two directions' second exchange.
- *
- * ── Table 20/V.34, Type 0 ───────────────────────────────────────────────────
- *   0:16   frame sync, 11111111111111111    17     start bit 0
- *   18     type = 0                         19     reserved (0)
- *   20:23  max call→answer rate,  N·2400, N a 4-bit integer 1..14
- *   24:27  max answer→call rate,  N·2400, N a 4-bit integer 1..14
- *   28     auxiliary channel select (used only if BOTH modems set it)
- *   29:30  trellis encoder select: 0 = 16 state, 1 = 32, 2 = 64, 3 reserved
- *   31     non-linear encoder Θ for the remote transmitter: 0 = 0, 1 = 0.3125
- *   32     constellation shaping for the remote transmitter: 0 = minimum,
- *          1 = expanded (Table 10)
- *   33     acknowledge: 1 = MP received from the far end (this is MP′)
- *   34     start bit 0
- *   35:49  rate capability mask, bit 35 = 2400 … bit 48 = 33 600,
- *          bit 49 reserved
- *   50     asymmetric data signalling rate enable
- *   51     start bit 0
- *   52:67  reserved (0)                     68     start bit 0
- *   69:84  CRC                              85:87  fill bits 000
- *
- * ── The honest gap ──────────────────────────────────────────────────────────
- * **Transport.** A real MP is modulated by the Phase 4 signalling — symbols from
- * a 4- or 16-point constellation keyed to signal J (§10.1.3.9). Here the finished
- * 88-bit sequence is packed into 11 bytes and carried over the already-running
- * link inside the existing DLE-delimited control channel. The CONTENT is bit-exact
- * to Table 20; the carriage is not. Same shape of gap as V.90's CP/MP, and the
- * same reason: Phase 4 signalling has no counterpart on a lossless socket.
- * Recorded in PROTOCOLS.md.
- *
- * The CRC convention is BitFrame's — §10.1.2.3.2/V.34, which is this document's
- * own clause rather than a deferred one.
+ * Table 20, Type 0: 0:16 sync (17 ones), 17 start, 18 type, 20:23 call→answer
+ * max N·2400, 24:27 answer→call max, 28 aux channel (both must set it), 29:30
+ * trellis 16/32/64, 31 Θ (0 or 0.3125) for the remote transmitter, 32 shaping
+ * (minimum / expanded, Table 10), 33 ack, 34 start, 35:48 rate mask 2400..33 600,
+ * 50 asymmetric rates, 51 start, 52:67 reserved, 68 start, 69:84 CRC, 85:87 fill.
+ * CRC is BitFrame's (§10.1.2.3.2).
  */
 
 const {
@@ -143,39 +111,12 @@ function parseMP(bits) {
 }
 
 
-// ── §10.1.3.2 and §10.1.3.9 — how MP, E and CP actually cross the wire ───────
-//
-// The bit layouts above are the CONTENT of a parameter sequence; this is the
-// modulation that carries it, and until now nothing here had it — MP travelled as
-// a DLE-framed byte payload on the established link, which is bit-exact content
-// arriving by the wrong means. §10.1.3.9 defines two forms and the peer's signal J
-// chooses between them:
-//
-//   4-point.  "The 4-point MP sequence is generated as described in 10.1.3.3",
-//             which is J's own chain: two scrambled bits I1n, I2n per 2D symbol
-//             interval with I1n first in time, In = 2·I2n + I1n differentially
-//             encoded to Zn = (In + Zn−1) mod 4, and the transmitted point is
-//             point 0 of Figure 5's quarter rotated CLOCKWISE by Zn·90°.
-//
-//   16-point. Four scrambled bits I1n, I2n, Q1n, Q2n per 2D symbol interval, I1n
-//             first in time. "Integer 2 * Q2n + Q1n selects the point from the
-//             quarter-superconstellation of Figure 5" — points 0 to 3 of §9.1's
-//             own numbering — and In = 2 * I2n + I1n is differentially encoded to
-//             Zn exactly as above, the selected point then being rotated clockwise
-//             by Zn·90°.
-//
-// "The differential encoder shall be initialized using the final symbol of the
-// transmitted TRN sequence", which is why both encoders take a starting Z rather
-// than assuming zero. §10.1.3.2's E rides the same two forms: "E is a 20-bit
-// sequence of binary ones used to signal the end of MP ... The 4-point E sequence
-// is generated as described in 10.1.3.3. The 16-point E sequence is generated as
-// described in 10.1.3.9."
-//
-// §8.5.2/V.90 points CP at this same clause ("CP sequences are modulated according
-// to 10.1.3.9/V.34"), and §8.5.3 points E at §10.1.3.2, so one implementation
-// serves V.34's MP and V.90's CP and E alike. Nothing is wired to any of it yet:
-// these are the spec-defined blocks, built and round-trip verified on their own
-// before anything is wired to them.
+// ── §10.1.3.2 and §10.1.3.9 — the modulation, chosen by the peer's J ─────────
+// 4-point: J's chain (10.1.3.3), I1n then I2n each 2D, Zn = (2·I2n + I1n + Zn−1)
+// mod 4, point 0 rotated CW by Zn·90°. 16-point: I1n, I2n, Q1n, Q2n, 2·Q2n + Q1n
+// picks Figure 5's point 0-3, rotated by Zn·90° the same way. The encoder starts
+// from TRN's last symbol. E (20 ones, §10.1.3.2) uses the same two forms, and V.90
+// points its CP (§8.5.2) and E (§8.5.3) here.
 const P3 = require('./V34Phase3');
 const { quarterPoints } = require('./V34Mapper');
 
@@ -194,15 +135,9 @@ const MP16_POINTS = quarterPoints(4);
 const MP_BITS_PER_SYMBOL = { 4: 2, 16: 4 };
 
 /**
- * One parameter sequence, modulated. `points` is 4 or 16; `z0` is the differential
- * encoder's starting state, which §10.1.3.9 takes from TRN's final symbol.
- *
- * The bits are consumed in the clause's order — I1n first in time, then I2n, then
- * (16-point only) Q1n and Q2n — and a sequence whose length is not a whole number
- * of symbol intervals is a caller error rather than something to pad over: MP's own
- * fill bits exist to make it come out even, and V.90's Table 16 says so explicitly
- * ("Fill bits: 0s to extend the MP sequence length to the next multiple of 6
- * symbols").
+ * One parameter sequence, modulated; points 4 or 16, z0 from TRN's last symbol.
+ * Bits in the clause's order; a length that is not whole symbols is a caller
+ * error, since MP's fill exists to make it even.
  */
 function modulateParams(bits, points = 4, z0 = 0) {
   const per = MP_BITS_PER_SYMBOL[points];
@@ -224,12 +159,8 @@ function modulateParams(bits, points = 4, z0 = 0) {
 }
 
 /**
- * Its inverse. Rotation-differential, so it needs no absolute phase reference —
- * but it does need a PREDECESSOR for the first symbol's In, and the clause says
- * where that comes from: "the differential encoder shall be initialized using the
- * final symbol of the transmitted TRN sequence". Pass that rotation as `z0`.
- * Omitted, the first symbol's two I bits are unrecoverable and come back as zeros,
- * which is the honest answer rather than a guess.
+ * Its inverse. Needs z0, TRN's last rotation, for the first symbol's In; without
+ * it those two bits come back as zeros.
  */
 function demodulateParams(symbols, points = 4, z0 = null) {
   const per = MP_BITS_PER_SYMBOL[points];

@@ -1,30 +1,9 @@
 /*
- * fonts/latin1.js - ISO-8859-1 (Latin-1) to Unicode, all 256 positions.
- *
- * The Amiga's character set, and so the one an Amiga board's art is drawn
- * against. Same job as cp437.js and the same shape: the OUTLINE path needs the
- * character a byte MEANS before fillText can draw it. See FONTS.md.
- *
- * GENERATED MECHANICALLY, not hand-typed - Latin-1 is the identity map, which
- * is exactly what Python's `latin_1` codec produces:
- *
- *     [ord(bytes([i]).decode('latin_1')) for i in range(256)]
- *
- * tools/tests/ttftest.js re-derives it independently and compares, as it does
- * for CP437, so a slip fails a test rather than shipping.
- *
- * ONE position is not the identity. 0xAD is U+00AD SOFT HYPHEN, which every
- * text shaper draws as nothing at all - the glyph is in the file, and fillText
- * still produces an empty cell, which would read as a font bug rather than as
- * the deliberate invisibility it is. It maps to U+2010 HYPHEN instead, and the
- * shipped face carries a cmap entry pointing that codepoint at the same glyph.
- *
- * The blank positions are policy rather than lookup, handled at the atlas
- * builder exactly as CP437's two are: 0x00-0x1F and 0x7F-0xA0 have no printable
- * character in this encoding, and must come out blank rather than as .notdef
- * boxes. 0x7F is the one that is a real loss - Topaz draws a diagonal shading
- * glyph there and Amiga artists used it - but the shipped face has no codepoint
- * for it, so it is blank until one exists.
+ * fonts/latin1.js - ISO-8859-1 (the Amiga's set) to Unicode, for fillText.
+ * The identity map (Python's `latin_1` codec; ttftest re-derives it) except 0xAD:
+ * a SOFT HYPHEN draws as nothing, so it maps to U+2010 HYPHEN, which the shipped
+ * face points at the same glyph. 0x7F is blank: the face has no codepoint for
+ * Topaz's shading glyph there.
  *
  * SynthLink's own code, GPL-3.0-or-later.
  */
@@ -65,8 +44,5 @@ export const LATIN1_TO_UNICODE = new Uint16Array([
   0x00F8, 0x00F9, 0x00FA, 0x00FB, 0x00FC, 0x00FD, 0x00FE, 0x00FF,   // 0xF8
 ]);
 
-/**
- * The Latin-1 byte as a JS string, ready for fillText.
- * Cached, for the same reason CP437_CHARS is.
- */
+/** The Latin-1 byte as a JS string, for fillText, built once. */
 export const LATIN1_CHARS = Array.from(LATIN1_TO_UNICODE, (c) => String.fromCharCode(c));

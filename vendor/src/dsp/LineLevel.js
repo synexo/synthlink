@@ -1,15 +1,10 @@
 'use strict';
 
 /**
- * LineLevel.js — the one transmit level every protocol puts on the line.
- *
- * A modem transmits at about −9 to −15 dBm0, customarily −10, and −9 is the usual
- * regulatory ceiling. Every transmitter here derives its gain from LINE_DBM0, so
- * what a user hears on the WebSocket is a real modem's level, and a far end on a
- * real line receives what it would from one.
- *
- * The scale is G.711 μ-law's: a full-scale sine is +3.17 dBm0. So a signal of RMS r
- * is 3.17 + 20·log10(r / 0.7071) dBm0.
+ * The one transmit level every protocol uses. Modems send −9 to −15 dBm0,
+ * customarily −10 (−9 the usual regulatory ceiling); every transmitter derives its
+ * gain from LINE_DBM0. μ-law scale: a full-scale sine is +3.17 dBm0, so RMS r is
+ * 3.17 + 20·log10(r / 0.7071) dBm0.
  */
 
 const FULL_SCALE_DBM0 = 3.17;

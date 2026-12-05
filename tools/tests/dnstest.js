@@ -2,26 +2,11 @@
 // server.js's name resolution: the IPv4 preference and the deadline.
 //
 //     node tools/tests/dnstest.js
-//
-// Why this exists and why in this shape. `lookupWithDeadline()` is the ONE
-// place either half of the server turns a name into an address — the dial
-// (`openSocket`) and the `resolve` message the browser shows both come through
-// it — so what it picks is what gets dialled, quoted to the caller, and handed
-// to netguard's address policy. It is also the kind of thing a round trip
-// cannot check: a server that always took the AAAA would connect perfectly to
-// every board that has one listening, and only fail on the ones that do not.
-//
-// The function is extracted from server.js BY NAME and given a stub `dns` and
-// a stub `site`, the same technique txflowtest uses for the flow-control pair:
-// server.js cannot be required for one function, and a copy of the logic here
-// would be a test of the copy. Rename it and this throws rather than testing
-// something that no longer runs.
-//
-// The ORDER the stub returns is always AAAA-first, because that is the case
-// that matters: Node has passed the resolver's order through unchanged since
-// v17 (`verbatim` defaults true), so a bare dns.lookup() on a dual-stacked
-// board usually hands back the v6. Boards are old machines on home connections
-// and the v4 is the one that answers.
+// lookupWithDeadline() is the one place the server turns a name into an
+// address (the dial and the `resolve` reply), so its pick is what is dialled
+// and policed. Extracted from server.js by name with stub `dns` and `site`.
+// The stub answers AAAA-first, as Node's verbatim order usually does on a
+// dual-stacked board, whose v4 is the one that answers.
 
 const fs = require('fs');
 const path = require('path');

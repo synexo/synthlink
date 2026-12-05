@@ -3,19 +3,10 @@
 // public/main.js, the speed menu the share panel's embed view clones from the
 // header, the sub-view markup in public/index.html, and public/embed.js itself.
 //
-// Same extraction trick as tools/tests/sharelinktest.js — main.js is a browser
-// module that runs top-to-bottom against a live DOM and an AudioContext, so it
-// can't be required. The pure builders are pulled out of the source by name and
-// run here; `fillSpeeds` lives inside the share panel's IIFE and closes over
-// `protocolEl`, `eSpeed` and `DEFAULT_SPEED`, so it is extracted and handed
-// those as parameters. Rename any of them and the extraction throws rather than
-// quietly testing a stale copy.
-//
-// The negative cases carry the brief: an embed must never be handed the telnet
-// bypass speed (it is gated one dial server-wide, so an embed dialling through
-// it queues behind every other embed anywhere), the snippets are MARKUP and must
-// be escaped as such, and `allow="autoplay; fullscreen"` must survive on both —
-// without it the speaker and the fullscreen toggle stay gated inside the frame.
+// The builders are extracted from main.js by name (fillSpeeds with its
+// closed-over names as parameters); a rename throws. An embed must never get
+// the telnet bypass speed, snippets are escaped markup, and both keep
+// `allow="autoplay; fullscreen"`.
 //
 //   node tools/tests/embedtest.js
 
@@ -34,13 +25,8 @@ const EJS = fs.readFileSync(EMBED, 'utf8');
 const EJS_CODE = EJS.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 
 // `const NAME = <expression>;` over any number of lines, or `function NAME(…){}`.
-//
-// The const arm grows the slice a line at a time until it PARSES, rather than
-// hunting for the terminating ';' with a character scan. embedAttr is a
-// multi-line arrow chain whose regex literals contain a quote character
-// (`/"/g`), and a hand-rolled scanner reads that as the start of a string and
-// runs off the end of the file. The parser is already the authority on where a
-// statement ends, so ask it.
+// The const arm grows the slice until it PARSES: embedAttr's regex literals
+// hold a quote that fooled a character scan.
 function extract(name) {
   const cd = SRC.indexOf(`const ${name} = `);
   if (cd >= 0) {
@@ -115,13 +101,8 @@ eq(new URL(url({ host: 'a.org', port: '23' })).searchParams.get('speed'),
 eq([...new URL(url({ host: 'a.org', connect: 'auto' })).searchParams.keys()].sort(),
    ['connect', 'host', 'port', 'speed'], 'no key beyond the four main.js parses');
 
-// ── The default box ─────────────────────────────────────────────────────────
-// A percentage HEIGHT resolves only against a containing block with a definite
-// height; a frame dropped into an article has a parent of `auto`, so it would
-// compute to `auto` and collapse to 150px. And a pixel height at or under 600
-// trips the app's own short-viewport rule — a frame IS the viewport for the
-// document inside it — after which the page scrolls and the on-screen keyboard
-// stops shrinking the terminal.
+// ── The default box: a percentage height collapses in an `auto` parent, and
+// a pixel height of 600 or less trips the short-viewport rule ─────────────
 ok(/vh$/.test(EMBED_HEIGHT), 'the default height is a viewport unit, not a percentage or a pixel count');
 ok(parseInt(EMBED_HEIGHT, 10) * 10 > 600, 'and is tall enough to clear the short-viewport rule on a normal screen');
 ok(EMBED_WIDTH.endsWith('%'), 'the default width is a percentage — widths resolve where heights do not');

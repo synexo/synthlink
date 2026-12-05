@@ -1,14 +1,8 @@
 'use strict';
 
 // ═══════════════════════════════════════════════════════════════════════════
-// V.22 / V.22bis shared constants and helpers
-// ───────────────────────────────────────────────────────────────────────────
-// Pulled out of V22Demodulator.js in v22-fix-phase5 (April 2026) when the
-// demodulator was rewritten as a faithful port of spandsp's v22bis_rx.c.
-// V22.js (the modulator) imports these for its own pulse shaping; the new
-// demodulator no longer uses them — it has its own bandpass-RRC tables in
-// V22RxRRC.js (also a port from spandsp). Keeping these here means the
-// modulator continues to work unchanged through the rewrite.
+// V.22 / V.22bis shared constants and helpers, used by V22.js's modulator (the
+// demodulator has its own tables in V22RxRRC.js).
 //
 // Licensing
 // ---------
@@ -39,13 +33,7 @@ const CARRIER_LOW  = 1200;            // call/originate carrier
 const CARRIER_HIGH = 2400;            // answer carrier
 const GUARD_FREQ   = 1800;            // high-channel guard tone (§2.1)
 
-// Differential phase encoding — first 2 bits of each symbol per V.22bis
-// Table 1.
-//   Dibit (Q1 Q2) | Phase change
-//     0 0         | +90°
-//     0 1         |   0°
-//     1 1         | +270°
-//     1 0         | +180°
+// Table 1/V.22bis: dibit Q1Q2 00 +90°, 01 0°, 11 +270°, 10 +180°.
 const PHASE_CHANGE = [
   Math.PI / 2,        // 00 → +90°
   0,                  // 01 →   0°
@@ -53,13 +41,8 @@ const PHASE_CHANGE = [
   3 * Math.PI / 2,    // 11 → +270°
 ];
 
-// Quadrant-point offsets for V.22bis (last 2 bits Q3,Q4).
-// Per Figure 2/V.22bis, within quadrant 1 (upper right, +I +Q):
-//     Q3 Q4 | (I, Q)
-//     0  0  | (1, 1)
-//     0  1  | (3, 1)  ← V.22-compatible point
-//     1  0  | (1, 3)
-//     1  1  | (3, 3)
+// Figure 2/V.22bis, quadrant 1, by Q3Q4: 00 (1,1), 01 (3,1) the V.22 point,
+// 10 (1,3), 11 (3,3).
 const QUADRANT_POINT = [
   { i: 1, q: 1 },     // 00 → inner
   { i: 3, q: 1 },     // 01 → V.22 compatible

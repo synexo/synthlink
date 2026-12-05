@@ -1,24 +1,13 @@
 'use strict';
 
 /**
- * SymbolEqualizer.js — a fractionally spaced (T/2) complex adaptive equaliser.
- *
- * A telephone line is not flat: its loss rises toward the top of the band and its
- * group delay rises toward both edges, so each symbol arrives smeared across its
- * neighbours. The equaliser is an FIR over the matched filter's outputs, at the
- * symbol instant and half a symbol after it, from `L` symbols before to `L` after,
- * that learns the line's inverse by normalised LMS. T/2 spacing makes it
- * insensitive to where in the symbol the timing loop has put the instant.
- *
- * The caller supplies the inputs through `get(m, half)`, the matched filter's
- * output m symbols from the one being decided (half a symbol later when `half`),
- * and decides what each output should have been: `update(target)` after `run()`.
- * It starts as the identity, which is the right answer on a flat line, so a call
- * that never trains it is a call without one.
- *
- * The same structure as V34.js's receive equaliser, which caches its inputs per
- * polyphase bank. V.32's timing loop moves the instant every symbol, so this one
- * reads them afresh each time: 4L + 1 short filters a symbol.
+ * A fractionally spaced (T/2) complex adaptive equaliser: an FIR over the matched
+ * filter's outputs from L symbols before to L after, at the instant and half a
+ * symbol on, learning the line's inverse by NLMS (a line's loss and group delay
+ * smear each symbol). T/2 makes it indifferent to where timing puts the instant.
+ * The caller supplies inputs by get(m, half) and the target by update(target)
+ * after run(). It starts as the identity, right for a flat line. As V34.js's,
+ * but reading inputs afresh each symbol since V.32's timing moves every symbol.
  */
 class SymbolEqualizer {
   /** @param {number} L  symbols either side; 4L + 1 taps */

@@ -1,16 +1,9 @@
 'use strict';
 // §8.2/V.90's Phase 2 INFO sequences before any of them is on a wire: Tables 7, 8,
 // 9 and 10 at their literal bit positions, through the same builder the wire sees.
-//
-// Same job as v90-phase3-check and v34-phase2-check, and written to fail on a
-// MIS-TRANSCRIPTION rather than on a broken round trip — a sequence whose fields
-// are all in the wrong place round-trips perfectly against itself.
-//
-// Two of the four tables are claimed by the Recommendation to be V.34's own
-// (Table 8 reprints Table 14/V.34, Table 9 reprints Table 15/V.34) and those
-// claims are checked here against the printed definitions rather than taken on
-// trust, because "identical ... and given here for convenience" is exactly the
-// sentence a transcription would be tempted to skip past.
+// Same job as v90-phase3-check and v34-phase2-check: fails on a
+// MIS-TRANSCRIPTION, which round-trips perfectly. Tables 8 and 9's claim to
+// reprint V.34's Tables 14 and 15 is checked against the printed definitions.
 //
 //   node tools/tests/v90-phase2-check.js
 
@@ -206,15 +199,10 @@ section('§8.2.3.3 — INFOMARKSd and INFOMARKSa');
 
 // ── §9.2 on the wire: negotiated, not agreed ────────────────────────────────
 section('§9.2 — the procedure, and U_INFO carried rather than shared');
-// The one thing a table check cannot see. U_INFO, the upstream symbol rate and MD's
-// length were all values both ends read from the same constant, and such a value
-// cannot be caught by any round trip: both ends agree however wrong it is. So the
-// analogue modem is given a U_INFO that is NOT the default and the digital modem's
-// §8.4.4 W is read back: it can only follow if the value crossed the wire.
-//
-// Driven synchronously, which is right here. This asserts that the procedure
-// COMPLETES and what it carried; §11.2's timing under a real-time pump is
-// v34-phase2-recovery's job and needs a different harness entirely.
+// Values both ends read from one constant (U_INFO, the upstream rate, MD's
+// length) pass any round trip, so the analogue modem gets a non-default U_INFO
+// and the digital modem's §8.4.4 W must follow it. Synchronous: timing is
+// v34-phase2-recovery's.
 {
   const { V90 } = require('../../vendor/src/dsp/protocols/V90');
   const P3 = require('../../vendor/src/dsp/protocols/V90Phase3');

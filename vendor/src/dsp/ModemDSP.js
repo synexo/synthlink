@@ -1,31 +1,11 @@
 'use strict';
 
 /**
- * ModemDSP — top-level DSP coordinator
- *
- * Sits between the RTP session (Float32Array audio) and the modem protocols.
- * Responsibilities:
- *  - Drive HandshakeEngine generate/receive cycle
- *  - Emit 'data' events when decoded bytes arrive (post-connect)
- *  - Accept write(buf) calls and modulate them to audio
- *  - Emit 'audioOut' events with Float32Array to be sent via RTP
- *  - Detect silence/hangup
- *
- * ── TX pacing note ──────────────────────────────────────────────────────
- *
- * On Windows, Node.js setInterval with short intervals (≤20 ms) has poor
- * timer resolution — Win32 default timer resolution is 15.6 ms and the
- * actual inter-firing interval is highly variable. A naive
- * setInterval(_txTick, 20) produces TX output at only 65-75% of wall-
- * clock rate, which manifests as gaps and compressions on the RTP wire
- * and destroys the bit timing of the modem's V.21 demodulator.
- *
- * The TX path now uses a wall-clock catch-up loop: on each timer fire,
- * compute how much audio *should* have been produced by now based on
- * the elapsed wall-clock time, and generate exactly that much. If a
- * previous tick was late, the next tick produces a longer block to
- * catch up. If ticks fire early, we generate nothing. This keeps
- * long-term throughput locked to real-time regardless of timer jitter.
+ * Top-level DSP coordinator between the audio transport and the protocols: drives
+ * the handshake, emits 'data' and 'audioOut', takes write(buf), detects hangup.
+ * TX is a wall-clock catch-up loop, generating each tick exactly what real time
+ * says is due: a plain 20 ms setInterval (on Windows, 15.6 ms resolution) ran at
+ * 65-75% of real time and broke V.21's bit timing.
  */
 
 const { EventEmitter }    = require('events');
@@ -84,15 +64,7 @@ class ModemDSP extends EventEmitter {
   // ─── Start / stop ────────────────────────────────────────────────────────────
 
   /**
-   * Start the modem DSP.
-   *
-   * @param {object} [opts] — passed through to HandshakeEngine.start.
-   *     Notable fields:
-   *       skipV8:    boolean — skip V.8/ANSam, jump to V.25 legacy probe
-   *       skipAnsam: boolean — skip ANSam in V.8 mode (typically with skipV8)
-   *     See HandshakeEngine.start for full documentation. Used by the
-   *     `auto` backend in CallSession when falling through from a failed
-   *     slmodemd-pjsip V.8 attempt.
+   * @param {object} [opts] passed to HandshakeEngine.start (skipV8, skipAnsam).
    */
   start(opts) {
     if (this._started) return;
@@ -161,12 +133,9 @@ class ModemDSP extends EventEmitter {
   }
 
   /**
-   * Emit a `phase` event when the signal on the wire changes. Polled once per
-   * block rather than pushed from inside the state machines, deliberately: the
-   * V.34 Phase 2 procedure's timing is load-sensitive, and a poll that reads
-   * state after generateAudio has returned cannot lengthen the path that builds
-   * it. The cost is 20 ms of resolution, which is below anything worth naming —
-   * the sub-100 ms guard and reversal steps are not reported at all.
+   * A `phase` event when the signal on the wire changes, polled per block after
+   * generateAudio so it cannot lengthen V.34 Phase 2's load-sensitive path; 20 ms
+   * resolution.
    */
   _reportPhase() {
     let d = null;

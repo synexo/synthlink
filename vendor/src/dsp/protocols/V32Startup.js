@@ -1,72 +1,27 @@
 'use strict';
 
 /**
- * V32Startup — the start-up signals of ITU-T V.32 (11/88) §§5.2–5.4 and of
- * V.32bis (02/91) §§5.2–5.3, 6: the receiver conditioning signal's three segments
- * (S, S̄, TRN), the 16-bit rate signals R1/R2/R3 and the sequence E that ends them.
+ * The start-up signals of V.32 (11/88) §§5.2-5.4 and V.32bis (02/91) §§5.2-5.3, 6:
+ * the conditioning signal (S, S̄, TRN), rate signals R1/R2/R3 and sequence E.
+ * One module for both: §5.2 is word for word the same in each, golden vectors
+ * included, and Table 5/V.32 is Table 4/V.32bis; only the rate bits differ
+ * (Table 6/V.32, Table 5/V.32bis), so two codecs from one builder. The procedure
+ * stays in the protocol classes.
  *
- * One module serves both Recommendations because §5.2 and §5.2.3 are word for word
- * the same in each, down to the two scrambler golden vectors printed in them, and
- * Table 5/V.32 and Table 4/V.32bis are the same four rows. What differs is only
- * which BITS of the 16-bit sequence carry which rate — Table 6/V.32 against Table
- * 5/V.32bis — so those are two codecs built from one builder rather than two
- * implementations. This is the same division V34Phase3.js makes for V.34 and V.90:
- * the signals live here, the per-modem PROCEDURE stays in the protocol class.
+ * §5.2.1 S: A/B alternations, 256 symbols. §5.2.2 S̄: C/D, 16 symbols; the change
+ * is a 180° reversal, the receiver's time reference. §5.2.3 TRN: scrambled ones at
+ * 4800, differential coding off, scrambler from zero; the first 256 states from
+ * each dibit's first bit alone (0 → A, 1 → C), then dibits straight to states by
+ * Table 5; 1280-8192 symbols. §5.3: whole repeated 16-bit sequences, scrambled,
+ * differentially encoded from TRN's last symbol; detected on two identical
+ * conforming sequences (§5.3.1), ended by one E (§5.3.2).
  *
- * It replaces `_buildAATrain()` — 250 ms of alternating corner points standing in
- * for the whole start-up — and with it the project-invented `DLE 'R' hi lo` rate
- * frame that rode the byte stream after training, exactly as V34Phase4's Table 20
- * MP replaced V.34's copy of that frame.
- *
- * ── The signals, from the clauses ────────────────────────────────────────────
- *   §5.2.1  Segment 1, S:   alternations between states A and B, 256 symbols
- *   §5.2.2  Segment 2, S̄:   alternations between states C and D, 16 symbols.
- *           "The transition from segment 1 to segment 2 provides a well-defined
- *           event in the signal that may be used for generating a time reference
- *           in the receiver." C and D are A and B rotated 180°, so that event is a
- *           phase reversal at either parity — asserted at load below.
- *   §5.2.3  Segment 3, TRN: binary ones scrambled at 4800 bit/s, differential
- *           quadrant encoding DISABLED, scrambler initialised to all zeros. The
- *           first 256 signal states come from the FIRST bit of each dibit alone —
- *           zero → A, one → C — and the rest map dibits straight onto states by
- *           Table 5/V.32 (Table 4/V.32bis). At least 1280 and at most 8192 symbols.
- *   §5.3    Rate signal:    a whole number of repeated 16-bit sequences, scrambled
- *           and transmitted at 4800 bit/s with dibits differentially encoded as in
- *           Table 1/V.32 (Table 2/V.32bis). "The differential encoder shall be
- *           initialized using the final symbol of the transmitted TRN segment."
- *   §5.3.1  Detection: "the receipt of two consecutive identical 16-bit sequences
- *           each with bits B0-3, B7, 11 and 15 conforming to Table 6/V.32."
- *   §5.3.2  Ending it: complete the current 16-bit sequence, then transmit one
- *           sequence E (Table 7/V.32, Table 6/V.32bis).
- *
- * ── States A, B, C, D ───────────────────────────────────────────────────────
- * "as shown in Figure 1/V.32" (Figure 2-5/V.32bis), the subset of states used at
- * 4800 bit/s and for training. Figure 1's point labels are Y1 Y2 Q3 Q4 and the four
- * circled states read A = 0001, B = 0101, C = 1101, D = 1001 — so Q3Q4 = 01 and the
- * four points are
- *
- *      A = (−3, −1)    B = (1, −3)    C = (3, 1)    D = (−1, 3)
- *
- * NOT the outer corners (±3, ±3), which is the natural guess and is wrong. Three
- * things pin it. Table 3/V.32's nonredundant column gives those exact coordinates
- * for those exact labels, cell for cell. Table 1/V.32's own "signal state" column
- * makes A = Y1Y2 00, B = 01, C = 11, D = 10, which is the quadrant each of those
- * four points is in. And their mean energy is 10, which is the mean energy of the
- * whole 16-point nonredundant constellation — so the conditioning signal is already
- * at the data burst's power, where the corners would be 2.5 dB over it.
- *
- * Figure 2-5/V.32bis is the same four points, measured off the scan against its own
- * ±2/±4 ticks: A and C and D land within 0.05 of those coordinates and B is drawn
- * about half a unit off, which the rotational closure the differential coding
- * requires rules out as a real value. V.32bis's data constellation is on a
- * different lattice at a different scale (Figure 2-1, mean energy 41), so a caller
- * whose data points are not Figure 1's scales these — see meanEnergy().
- *
- * ── Rotation order ──────────────────────────────────────────────────────────
- * A, B, C, D are one orbit under 90° counter-clockwise rotation, in that order:
- * B = jA, C = jB, D = jC. That is Table 1's +90° row, and it is what lets a
- * receiver classify every symbol of the whole start-up against two reference points
- * taken from S — the other two being their negations.
+ * A, B, C, D (Figure 1/V.32, labels 0001, 0101, 1101, 1001) are (−3,−1), (1,−3),
+ * (3,1), (−1,3), not the corners: Table 3's coordinates, Table 1's signal-state
+ * quadrants and a mean energy of 10 (the data constellation's) all say so.
+ * Figure 2-5/V.32bis is the same points. They are one orbit under +90° in that
+ * order (Table 1's +90° row), so two references taken from S classify every
+ * start-up symbol.
  */
 
 // ── §5.2 / Figure 1/V.32 — the four states, in rotation order ────────────────
@@ -99,13 +54,9 @@ const S_SYMBOLS = 256;
 const SBAR_SYMBOLS = 16;
 
 /**
- * §5.2.1's segment 1. The Recommendation says "alternations between states A and
- * B" and does not fix which comes first; this starts on A. Nothing downstream
- * depends on the choice — the segment-1-to-segment-2 event is a 180° reversal at
- * either parity, and a receiver resolves which parity it sampled by asking which way
- * the PAIR of averaged states turns — (A, B) counter-clockwise, (B, A) clockwise —
- * not from where the segment began. Note that the step direction cannot answer it:
- * S alternates A B A B, so its steps alternate +90° and −90°.
+ * §5.2.1's segment 1, starting on A (the Recommendation does not say). A receiver
+ * resolves parity from which way the averaged pair turns, not from the start, and
+ * not from the step, which alternates ±90°.
  */
 function buildS(count = S_SYMBOLS) {
   if (count % 2 !== 0) throw new Error(`V.32 S must be an even number of symbols: ${count}`);
@@ -133,16 +84,10 @@ const TRN_MAX_SYMBOLS = 8192;     // "and not exceed 8192"
 const TRN_TABLE = [A, B, D, C];
 
 /**
- * One TRN symbol as a ROTATION index. `nextBit()` must return the next SCRAMBLED
- * bit; the caller owns the scrambler because §5.2.3 fixes its initial state (all
- * zeros) and its input (binary one) for this segment specifically, and because the
- * rate signal that follows continues the same register — §8/V.32bis is the clause
- * that re-initialises it, and it does so only for rate renegotiation, which is why
- * the start-up procedure must not.
- *
- * Both branches consume a whole dibit. Before symbol 256 only the first of the two
- * bits reaches the wire, which is why a receiver cannot recover the scrambler
- * stream from that stretch and does not try to.
+ * One TRN symbol as a rotation index; nextBit() gives the next scrambled bit. The
+ * caller owns the scrambler: §5.2.3 fixes its start for this segment and the rate
+ * signal continues the same register. Before symbol 256 only each dibit's first
+ * bit reaches the wire, so a receiver cannot recover the scrambler there.
  */
 function trnRotation(index, nextBit) {
   const b1 = nextBit() & 1;                 // first in time
@@ -193,10 +138,8 @@ class DiffEncoder {
 }
 
 /**
- * Its inverse. Differential DECODING needs no initial state — the change is
- * (rot − rotPrev) mod 4 whatever rotPrev was — which is what lets a receiver read a
- * rate signal without having seen the TRN symbol the encoder was initialised from,
- * and what makes the whole decode invariant to a 90° error in the reference.
+ * Its inverse, which needs no initial state: (rot − rotPrev) mod 4, so a receiver
+ * reads a rate signal without TRN's last symbol, invariant to a 90° reference error.
  */
 class DiffDecoder {
   constructor() { this.prev = null; }
@@ -311,27 +254,13 @@ const V32_RATES = makeRateCodec('Table 6/V.32', V32_TABLE6, V32_RATE_BITS);
 const V32BIS_RATES = makeRateCodec('Table 5/V.32bis', V32BIS_TABLE5, V32BIS_RATE_BITS);
 
 /**
- * §5.3.1's detector, and then the sequence frame it establishes.
- *
- * HUNTING, it applies §5.3.1 literally: "the receipt of two consecutive identical
- * 16-bit sequences each with bits B0-3, B7, 11 and 15 conforming". It is fed the
- * descrambled bit stream and finds its own alignment, because nothing on the wire
- * marks where a sequence begins — which is exactly what those seven fixed cells are
- * for.
- *
- * LOCKED, it reads aligned 16-bit groups. That second mode is not an optimisation:
- * §5.3.2 sends sequence E exactly ONCE, "marking and following the end of a whole
- * number of 16-bit rate sequences", so §5.3.1's two-consecutive-identical rule
- * cannot detect it and nothing else in the Recommendation needs to — by then the
- * receiver has been reading that modem's rate signal and knows where a sequence
- * begins.
- *
- * LOCKED, a RATE sequence still counts only when it repeats the group before it,
- * which is §5.3.1's own rule carried onto the frame. Without it the last group of
- * a burst, read as the far carrier falls away, could conform with the wrong rate
- * cells and replace a dozen good ones: BinModem's R1 at 90-100 ppm became
- * [4800, 7200], our R2 offered only those, and the call came up at 7200 at one end
- * and 14 400 at the other. E is exempt (it is sent once), as above.
+ * §5.3.1's detector, then the frame it finds. Hunting: two consecutive identical
+ * sequences with B0-3, B7, 11 and 15 conforming, aligning itself, since nothing
+ * else marks a sequence's start. Locked: aligned 16-bit groups, because E comes
+ * once (§5.3.2) and two-identical cannot detect it. A locked rate sequence still
+ * counts only when it repeats the one before: a burst's last group, read as the
+ * far carrier fell, replaced a dozen good ones and the two ends came up at 7200
+ * and 14 400.
  */
 class RateFramer {
   constructor(codec) { this.codec = codec; this.reset(); }
@@ -358,10 +287,8 @@ class RateFramer {
         if (!prev || prev.some((b, k) => b !== bits[k])) return null;
       }
       const dec = this.codec.decode(bits);
-      // E "shall" indicate one rate only, the one that follows it (Table 6/V.32bis,
-      // §5.3.2/V.32). A group read as E that names several is a corrupted rate
-      // sequence: on a dispersive line, while the equaliser was still settling, one
-      // such took us into data with the far end still waiting for our E.
+      // E names one rate only (Table 6/V.32bis, §5.3.2/V.32); one naming several
+      // is a corrupted rate sequence, which once took this end into data early.
       if (kind === 'e' && dec.advertised.length !== 1) { this.lastRate = null; return null; }
       return { kind, bits, ...dec };
     }
@@ -380,19 +307,16 @@ class RateFramer {
 
 // ── Power ───────────────────────────────────────────────────────────────────
 /**
- * Mean symbol energy of the conditioning signal's states, which is 10 — the mean
- * energy of Figure 1/V.32's whole 16-point constellation, so a V.32 modem needs no
- * scaling at all. V.32bis draws its data points from Figure 2-1, a different
- * diagram at a different scale, and scales by sqrt(dataMeanE / 10) so that the
- * start-up and the data it precedes reach the line at one power.
+ * The states' mean energy, 10, is Figure 1's whole constellation's, so V.32 needs
+ * no scaling. V.32bis's data (Figure 2-1) is another scale: sqrt(dataMeanE / 10)
+ * brings start-up and data to one power.
  */
 const STATE_MEAN_E = ROT.reduce((t, p) => t + p.i * p.i + p.q * p.q, 0) / ROT.length;
 function gainFor(dataMeanE) { return Math.sqrt(dataMeanE / STATE_MEAN_E); }
 
-// ── Structure the Recommendations fix, asserted at load ──────────────────────
-// The rule PROTOIMPROVE.md sets for anything transcribed: a mis-transcription
-// should fail at require() rather than produce a link that works only against
-// itself. Every check below is a property a clause or a table states.
+// ── Structure the Recommendations fix, asserted at load ────────────────────
+// A mis-transcription fails at require() rather than making a link that only
+// works against itself. Each check is a property a clause or table states.
 (function assertStructure() {
   const bad = (m) => { throw new Error(`V.32 start-up: ${m}`); };
 

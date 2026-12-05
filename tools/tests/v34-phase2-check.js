@@ -1,14 +1,8 @@
 'use strict';
-// §10.1.2/V.34's Phase 2 signals before any of them is on a wire: Tables 14, 15
-// and 16 at their literal bit positions, Table 17's probing tones at their literal
-// frequencies and initial phases, §10.1.2.3.1's DPSK rule, §10.1.2.3.2's CRC over
-// the coverage that clause defines, and §10.1.2.4's L1/L2 construction.
-//
-// Same job as v34-phase3-check and v32-startup-check: hold the transcription where
-// a mis-transcription fails as a test rather than as a link that works only against
-// itself. The probing signal is checked as a SIGNAL — its spectrum measured back
-// out of the samples — because a table of 21 frequencies that is transcribed
-// correctly and then synthesised wrongly looks identical to one that is not.
+// §10.1.2/V.34's Phase 2 signals before any is on a wire: Tables 14-16 at their
+// literal bit positions, Table 17's tones at their frequencies and phases (checked
+// as a SIGNAL, measured back from the samples), §10.1.2.3.1's DPSK rule,
+// §10.1.2.3.2's CRC coverage, and §10.1.2.4's L1/L2.
 //
 //   node tools/tests/v34-phase2-check.js
 
@@ -158,19 +152,11 @@ checkTable(P2.INFO1A, TABLE16, 'INFO1a');
 
 // ── §10.1.2.3.2 — the CRC ───────────────────────────────────────────────────
 section('Figure 14/V.34 — the CRC register itself');
-// The clause fixes the polynomial, the all-ones preset and the output convention
-// and says nothing about the register's ORIENTATION; that lives only in Figure 14,
-// and the two orientations give different remainders over the same bits. Both
-// round-trip perfectly against themselves, so nothing else in this repository can
-// tell them apart — every INFO, MP and CP sequence is generated and checked by the
-// same function at both ends. Only the figure can, and this is the figure.
-//
-// Read off the page image at pf21 (printed p. 27), cross-checked against the text
-// layer's own labels: sixteen stages numbered 15 down to 0 from left to right, in
-// blocks of FIVE, SEVEN and FOUR, an adder between each pair of blocks, and a third
-// adder at the right-hand end where "Information Bits In" arrives. So the bit
-// leaving stage 0 is summed with the information bit, and that feedback enters
-// stage 15 and both interior adders — taps at 15, 10 and 3.
+// The clause fixes polynomial, preset and output but not the register's
+// ORIENTATION, which only Figure 14 gives; both orientations round-trip against
+// themselves. Read off the page image (printed p. 27): stages 15..0 in blocks of
+// five, seven and four with adders between, and the stage-0 bit summed with the
+// information bit feeding stage 15 and both interior adders — taps 15, 10, 3.
 {
   /** Figure 14 as sixteen cells, moved one at a time. Deliberately not clever. */
   const figure14 = (bits) => {

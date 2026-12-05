@@ -14,8 +14,8 @@
 // not running.
 //
 // Needs Playwright: npm install --no-save playwright-core, PW_CHROMIUM=<binary>.
-// Serves public/ over HTTP and closes the server on exit; this is not the
-// WebSocket listener CLAUDE.md warns about, and it does not hang the sandbox.
+// Serves public/ over plain HTTP and closes it on exit, which does not hang the
+// sandbox (only a persistent WS listener does).
 const http = require('http'), fs = require('fs'), path = require('path'), os = require('os');
 const PKG = ['playwright', 'playwright-core'].find((p) => { try { require.resolve(p); return true; } catch (_) { return false; } });
 if (!PKG) { console.error('sinktest: needs Playwright. Run:  npm install --no-save playwright-core'); process.exit(2); }

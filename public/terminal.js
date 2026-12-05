@@ -67,16 +67,8 @@ export class Cell {
     this.bg    = 0;
     this.bold  = false;
     this.blink = false;
-    // WHICH CHARSET PAGE THIS BYTE WAS WRITTEN UNDER. 0 for every font but
-    // PETSCII, whose two sets are switched IN BAND and mid-screen — so the byte
-    // alone stops naming a character and the set in force at the moment it
-    // arrived has to travel with it. Recorded rather than inferred, for the same
-    // reason `_wrapped[]` is: it cannot be recovered from the grid afterwards.
-    //
-    // A PAGE, NOT A DECODED CHARACTER. `ch` stays the raw byte, which is what a
-    // menu-key click sends and what the copy path decodes; storing the character
-    // instead would truncate everything above 0x7F and lose which of PETSCII's
-    // aliased codes actually arrived.
+    // The charset page the byte was written under (PETSCII switches sets in
+    // band); `ch` stays the raw byte, which clicks send and copy decodes.
     this.page  = 0;
     this.dirty = true;
   }
@@ -113,19 +105,8 @@ export class ScreenBuffer {
   }
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   TelnetFilter — MOVED
-   ═══════════════════════════════════════════════════════════════
-   Telnet is no longer terminated in the browser. It is terminated at the
-   server, which keeps every IAC negotiation byte off the modem link and lets
-   the server answer TTYPE/NAWS on this terminal's behalf (CP437/ANSI, and the
-   real window size — 25 rows by 80 or 40 columns, the latter when the 9×14 font
-   is active; it rides the dial message, see server.js). The single
-   implementation now lives in `lib/telnet.js`.
-   If a direct browser-to-BBS mode is ever wanted, import it from there rather
-   than reintroducing a copy here — two copies would drift.
-   See the telnet-termination session in DEVLOG.md.
-   ═══════════════════════════════════════════════════════════════ */
+/* Telnet is terminated at the server (lib/telnet.js), which answers TTYPE and
+   NAWS for this terminal; import it from there rather than copy it here. */
 
 /* ═══════════════════════════════════════════════════════════════
    ANSIParser  — state machine
@@ -295,28 +276,19 @@ export class Terminal {
     this._savedCX=0; this._savedCY=0;
     this.fgColor=7; this.bgColor=0;
     this.bold=false; this.blink=false; this.reverse=false;
-    // Which charset page putChar stamps on a cell. Only a PETSCII call ever
-    // moves it off 0 — 0x0E selects the shifted set and 0x8E the unshifted one
-    // — and it is SESSION state: it survives a clear, exactly as the C64's does,
-    // and is put back by reset() when the call ends.
+    // Session state: survives a clear, as the C64's does; reset() restores it.
     this.charPage=0;
     this._scrollTop=0; this._scrollBottom=rows-1;
     this.cursorVisible=true;
     this._autoWrap=true;
     this._insertMode=false;
     this._wrapPending=false;
-    // Per-row: did this row's content run off the right margin and continue on
-    // the next one? Recorded at the moment putChar auto-wraps, because it
-    // cannot be recovered from the grid afterwards — see reflow(). Travels with
-    // rows through every scroll and insert/delete, and is cleared when a row's
-    // tail is erased. Scrollback rows carry the same fact as a `wrapped`
-    // property on the snapshot array.
+    // Did this row run off the margin into the next? Recorded at the wrap, since
+    // the grid cannot tell afterwards; moves with rows, cleared when a tail is
+    // erased. Scrollback snapshots carry it as `wrapped`.
     this._wrapped=new Array(rows).fill(false);
-    // How many rows the LAST re-flow had to push off the top of the screen
-    // because the page no longer fitted at the new width. They are the top of
-    // the page the user is still looking at, so the next re-flow claims them
-    // back — see reflow(). Any scroll or clear moves the page on and the claim
-    // is void, so those paths zero it.
+    // Rows the last reflow pushed off the top; the next reflow claims them
+    // back. Any scroll or clear voids the claim.
     this._reflowPushed=0;
     this.onSend=null;
     this.onANSIMusic=null;
@@ -340,91 +312,26 @@ export class Terminal {
   }
 
   /**
-   * Resize AND re-flow everything already on screen (and in scrollback) to the
-   * new width, instead of throwing it away like resize() does. This is what a
-   * font change that also changes the column count uses, so switching 80 ⇄ 40
-   * keeps the session readable rather than blanking it.
-   *
-   * The whole history is one stream: scrollback rows followed by the live
-   * screen. Each stored row is trimmed of its trailing blanks, unwrapped, and
-   * re-wrapped at the new width. The SCREEN THEN KEEPS ITS OWN LINES, from row 0
-   * down, and the rest goes back into scrollback — it does not take the tail of
-   * the stream, which would borrow history to fill rows the page does not use.
-   *
-   * A page that no longer fits at a narrower width has to spill off the top, and
-   * the ring is the only place for it. `_reflowPushed` counts what was spilled
-   * so the next re-flow can claim it back as screen rows, which is what makes
-   * 80 -> 40 -> 80 a round trip. The claim is void once the page has moved on:
-   * a scroll, a clear or a reset zeroes it.
-   *
-   * UNWRAPPING IS RECORDED, NOT INFERRED. `_wrapped[r]` is set at the moment
-   * putChar runs off the right margin, so a row that continues into the next
-   * one says so. Nothing here guesses.
-   *
-   * IT USED TO GUESS, AND THE GUESS WAS WRONG IN THE COMMON CASE. The rule was
-   * "a row with no trailing blank — one that filled its width exactly — is a
-   * continuation", which is what xterm and iTerm use. It fails whenever the
-   * wrap point lands inside a run of SPACES, because the trim two steps below
-   * deletes the very evidence the rule reads. That is not an edge case in a BBS:
-   * column-aligned art is mostly spaces, and an 80-column header wrapped at 40
-   * routinely breaks in the gap between two columns of text. The reported
-   * symptom was a 40 -> 80 switch scattering the header of a Worldgroup board —
-   * the second half of each line stranded at column 0 on a row of its own,
-   * because its first half had been trimmed to 24 characters and no longer
-   * looked "full". Every joined-up line was one whose wrap point happened to
-   * land on a printing character.
-   *
-   * TWO CONSEQUENCES OF USING THE FLAG, both load-bearing:
-   *
-   *   - A WRAPPED ROW IS NOT TRIMMED. Its trailing blanks are interior to the
-   *     logical line, and dropping them would close the gap between two columns
-   *     of an aligned layout. Only the row that ENDS a logical line is trimmed.
-   *     Fixing the join without this turns the stranded text into text jammed
-   *     against the line above it, which looks even more like a re-flow bug.
-   *   - A line that ends flush with the margin and is then hard-broken still
-   *     works, by the same mechanism as before. Eager wrapping means such a line
-   *     sets the flag, but the CRLF that follows feeds again and leaves a blank
-   *     row, and that blank row is absorbed as the (empty) continuation — the
-   *     join stops there because a blank row is not itself wrapped. The
-   *     evidence is structural, not a heuristic, and it cannot be separated
-   *     from its line: the ring drops its oldest entry first, so the flush row
-   *     always leaves before the blank one that follows it.
-   *
-   * The re-wrap sets the flag on the rows it creates, so the FLAGS are
-   * idempotent and a second switch reads the same evidence as the first. The
-   * screen's ORIGIN is not carried by them and never was — that is what
-   * `_reflowPushed` is for, and assuming otherwise is what made two fixes to
-   * this method look finished while the header was still being eaten.
-   *
-   * `tools/tests/reflowtest.js` pins all of it, including the space-run case with a
-   * printing-character control beside it.
-   *
-   * Attributes travel with each cell, so colour and bold survive the move.
+   * Resize AND re-flow screen and scrollback to the new width, so 80 ⇄ 40 keeps
+   * the session readable. Rows are joined by the recorded `_wrapped[]` flags
+   * (inferring from a full row fails when the wrap lands in a run of spaces),
+   * re-wrapped, and the screen keeps its own lines from row 0. A wrapped row is
+   * not trimmed: its trailing blanks are inside the line. `_reflowPushed` makes
+   * 80 -> 40 -> 80 a round trip. reflowtest pins it.
    *
    * @param {number} cols new width
    * @param {number} rows new height
    */
   reflow(cols,rows) {
     const oldCols=this.cols;
-    // 1. The stream. Live rows come from the screen buffer; scrollback rows are
-    //    already plain snapshots. Trailing blanks are dropped so a mostly-empty
-    //    row does not re-wrap into a screenful of nothing — but a cell with a
-    //    non-default background is INK, not blank: trimming it would erase a
-    //    coloured bar, which is most of what BBS art is made of.
+    // 1. The stream, trailing blanks trimmed; a coloured background is ink.
     const blank=(c)=>c.ch===32&&c.bg===0&&!c.bold&&!c.blink;
     const trim=(row)=>{ let e=row.length; while(e>0&&blank(row[e-1])) e--; return row.slice(0,e); };
     // A wrapped row keeps its full width — its trailing blanks sit INSIDE the
     // logical line and are the column alignment of the layout. Only a row that
     // ends a logical line is trimmed.
     const take=(row,wrapped)=>wrapped?row.slice(0,oldCols):trim(row);
-    // The page did not start at the top of the screen if a previous re-flow
-    // spilled it: those rows are sitting at the end of the ring, and they are
-    // STILL PART OF WHAT IS BEING LOOKED AT. Reading them back as screen rows
-    // is what makes 80 -> 40 -> 80 a round trip instead of a one-way trim — the
-    // narrow pass has nowhere to put the overflow but the ring, and without
-    // this the wide pass rebuilds the page from its middle and the header is
-    // gone. Only rows this terminal itself spilled, and only while the page has
-    // not moved since: a scroll or a clear zeroes the count.
+    // Rows a previous reflow spilled are still the page: claim them back.
     const claim=Math.min(this._reflowPushed,this._scrollback.length);
     const lines=[];
     for (let i=0;i<this._scrollback.length;i++) {
@@ -444,12 +351,7 @@ export class Terminal {
     while (lastInk>=0&&lines[lastInk].live&&lines[lastInk].cells.length===0) lastInk--;
     lines.length=lastInk+1;
 
-    // 2. Unwrap: join each run of rows that ran off the right margin.
-    //
-    //    `live` travels with the joined line. A logical line any part of which
-    //    was ON SCREEN is a screen line: it cannot be half in the scrollback ring
-    //    and half on the display once it is one row again. Step 4 needs that
-    //    boundary.
+    // 2. Unwrap. A line any part of which was on screen is a screen line.
     const logical=[];
     for (let i=0;i<lines.length;i++) {
       let cells=lines[i].cells,live=!!lines[i].live;
@@ -470,22 +372,9 @@ export class Terminal {
       }
     }
 
-    // 4. Rebuild — and the screen keeps its OWN lines, starting at row 0. What
-    //    was on screen goes back on screen; what was scrollback stays
-    //    scrollback, and the rows the screen does not need stay BLANK.
-    //
-    //    This used to fill the screen with the last `rows` lines of the whole
-    //    stream, which is a different thing whenever the screen holds fewer
-    //    logical lines than it has rows — which is every BBS page that ends
-    //    above the last row. The tail then reached back into the ring for the
-    //    difference and dragged history onto the display: everything the board
-    //    had drawn slid DOWN by the number of rows borrowed, with old lines
-    //    above it and the page jammed against the bottom margin. Content
-    //    correct, position wrong.
-    //
-    //    Overflow still behaves like a terminal: if the screen's own lines no
-    //    longer fit (80 -> 40 roughly doubles them) the ones off the TOP scroll
-    //    into scrollback, which is where they would have gone anyway.
+    // 4. Rebuild: the screen keeps its own lines from row 0 and blank rows stay
+    //    blank (taking the stream's tail dragged history onto the display).
+    //    Lines that no longer fit scroll off the top into scrollback.
     this.cols=cols; this.rows=rows;
     this.screen=new ScreenBuffer(cols,rows);
     this._wrapped=new Array(rows).fill(false);
@@ -497,11 +386,7 @@ export class Terminal {
     this._reflowPushed=split-firstLive;             // what the page lost off the top
     const screenLines=out.slice(split);
     this._scrollback=out.slice(0,split).map((o)=>{
-      // Padded to full width, and this is REQUIRED rather than tidiness: on a
-      // SECOND re-flow `take()` reads a wrapped row as `slice(0, oldCols)`, so
-      // a short row would silently drop the interior blanks that carry the
-      // layout's column alignment. Scrollback rows are full-width snapshots
-      // everywhere else for the same reason.
+      // Full width: a second reflow reads wrapped rows as slice(0, oldCols).
       const row=o.cells.slice();
       while (row.length<cols) row.push({ch:32,fg:7,bg:0,bold:false,blink:false,page:0});
       row.wrapped=o.wrapped;
@@ -599,34 +484,11 @@ export class Terminal {
       // flag.
       for(let r=0;r<cy;r++) this._wrapped[r]=false;
     } else if (mode===3) {
-      // ESC[3J — xterm extension for "erase saved lines" (clear
-      // scrollback).  Intentionally a no-op here.  Scrollback in this
-      // client is a single-session continuous log: SCROLL-mode output
-      // scrolls into it naturally, FIXED-mode apps don't (they redraw
-      // in place), and on FIXED→SCROLL transition the post-FIXED final
-      // frame scrolls into the ring as the next SCROLL output pushes
-      // it off the top.  Honouring 3J would erase the SCROLL history
-      // every time the engine entered FIXED mode (screen.setMode emits
-      // ESC[2J ESC[3J as part of its enter sequence) — losing exactly
-      // the content the user most wants to scroll back to.  SyncTerm
-      // takes the same position against the same byte stream and the
-      // history survives there, so we match that behaviour.
+      // ESC[3J (erase saved lines) is a no-op, as in SyncTERM: apps send it on
+      // entering fixed mode, which would erase the history worth scrolling back to.
     } else {
-      // mode 2 (full screen erase, the common case) and any unhandled
-      // mode value fall here.  For mode 2: snapshot every visible row
-      // into scrollback BEFORE clearing, so the content that was on
-      // display at the moment of the clear can still be reviewed.
-      // SyncTerm preserves this content; the natural-scroll-into-
-      // scrollback machinery alone doesn't (rows that hadn't scrolled
-      // off the top aren't anywhere except the live screen, and the
-      // clear would wipe them).  Snapshotting here closes that gap.
-      //
-      // BBS games drawing fixed-mode animation typically don't issue
-      // 2J between frames (they reposition with CUP and overwrite
-      // cells in place), so this doesn't flood scrollback with redraw
-      // frames in practice — the SynthDoor engine's setMode(FIXED)
-      // path emits 2J exactly once on entry, and external BBSes emit
-      // it at coarse-grained transitions.
+      // Mode 2 snapshots the visible rows into scrollback before clearing, as
+      // SyncTERM keeps them; animation repositions rather than clearing.
       if (mode===2) {
         for(let r=0;r<rows;r++) this._scrollback.push(this._snapRow(r));
         while (this._scrollback.length>this.MAX_SCROLLBACK) this._scrollback.shift();
@@ -838,33 +700,16 @@ export class Terminal {
   getURLAt(col,row) { return this._urls.find(u=>u.row===row&&col>=u.col&&col<u.col+u.len)||null; }
 
   /**
-   * Text of a selection, for the clipboard.
-   *
-   * `chars` is the 256-entry table of the ACTIVE FONT's charset. A byte only
-   * means a character once an encoding says so, and the encoding belongs to the
-   * font (fonts/charsets.js), which this class has no business knowing about —
-   * so the caller supplies it. Omitted, it is CP437, which is what every font
-   * that predates altfonts resolves to and exactly what this returned before.
-   * Supplied, an Amiga board on Topaz copies as Latin-1 rather than as the
-   * CP437 mojibake reading its high bytes through the wrong table produces.
+   * Text of a selection, for the clipboard. `chars` is the active font's charset
+   * table (or one per page); omitted, CP437.
    */
   getSelectionText(start,end,chars) {
-    // `chars` may be ONE table or an ARRAY of them, one per charset page. The
-    // array form is what a PETSCII call needs: the two sets disagree about what
-    // most of the high range means, and a single-table decode would get half a
-    // screen wrong. A cell that carries no page reads page 0, so every caller
-    // that predates pages is unchanged.
+    // A cell with no page reads page 0.
     const tbls = Array.isArray(chars && chars[0]) ? chars : null;
     const tbl = tbls ? null : (chars || CP437);
     let [r1,c1]=start,[r2,c2]=end;
     if (r1>r2||(r1===r2&&c1>c2)) { [r1,c1,r2,c2]=[r2,c2,r1,c1]; }
-    // Selection coordinates from app.js are viewport-relative — the row
-    // number is "what the user sees at the top of the canvas" + offset
-    // down. When scrollback is active that's a mixture of scrollback
-    // rows (top of viewport) and possibly live rows (bottom). The
-    // renderer pulls its cells from getDisplayCells() to honour that;
-    // we have to do the same here or copy would silently pull from the
-    // live screen and produce content the user did not select.
+    // Selection rows are viewport rows, which may be scrollback.
     const cells = this.getDisplayCells();
     let text='';
     for(let r=r1;r<=r2;r++) {

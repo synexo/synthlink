@@ -698,11 +698,8 @@ section('flow control');
   // transport is full stops mid-file and finishes correctly once it drains —
   // not merely that one pump() returned early.
   //
-  // Without this, a 10 MB upload feeds the DSP faster than a carrier can empty
-  // it and FskModulator._bits grows until V8 refuses the array. That is the
-  // crash server.js's modemFlow() was written for, reproduced in the tab, and
-  // the queue is again the only record of the difference between a file and a
-  // carrier. → HANDOFF.md.
+  // Without flow control a 10 MB upload outruns the carrier and FskModulator._bits
+  // grows until V8 refuses the array (modemFlow()'s crash, in the tab).
   for (const proto of ['ymodem-g', 'zmodem']) {
     const data = new Uint8Array(120000);
     for (let i = 0; i < data.length; i++) data[i] = (i * 13) & 0xFF;

@@ -20,63 +20,19 @@
  */
 
 /**
- * V8Sequencer — ITU-T V.8 (05/99) negotiation sequencer.
+ * V.8 (05/99) negotiation sequencer, a port of spandsp's v8.c; V8.js holds the
+ * byte builders and parsers. Ported rather than written from the spec because
+ * V.8's gaps (CM repetition, part-decoded CMs, ANSam into JM, flushing on CJ)
+ * are where implementations differ, and v8.c's choices interoperate. State names
+ * are v8.c's; tx()/rx() mirror v8_tx/v8_rx, sample-counted. Two identical
+ * messages accept a CM/JM (§7.4); CJ flushes the V.21 queue.
  *
- * Faithful port of spandsp's `src/v8.c` (LGPL 2.1, Steve Underwood, 2004).
- * The byte-level builders and parsers live in V8.js; this module is the
- * sample-accurate state machine that drives ANSam / V.21 transmission and
- * timing.
+ * ANSam always carries phase reversals (ANSam-PR), the superset. V.91/V.92/T.66
+ * octets pass through but are not advertised. Hearing plain ANS emits 'non-v8'
+ * rather than v8.c's connect-tone fallback.
  *
- * ──────────────────────────────────────────────────────────────────────────
- * Why a faithful port instead of "implement to spec"
- *
- * V.8 is small and the spec is short, but timing is exacting and every
- * implementation that "follows the spec" tends to differ in the gaps the
- * spec leaves open: how often to repeat CM, how to tolerate a partly-
- * decoded CM, how to bridge ANSam into JM, when exactly to flush the JM
- * queue on CJ. spandsp's v8.c is a battle-tested reference that has
- * interoperated with a wide range of real modems for two decades. By
- * porting it line-for-line we inherit the choices that matter without
- * having to re-discover them by capture analysis.
- *
- * The port is structured to mirror v8.c's flow exactly:
- *
- *   - State enum names match (V8_WAIT_1S, V8_CI_ON, V8_CI_OFF,
- *     V8_HEARD_ANSAM, V8_CM_ON, V8_CJ_ON, V8_CM_WAIT, V8_SIGC,
- *     V8_JM_ON, V8_SIGA, V8_PARKED).
- *   - `tx()` and `rx()` mirror v8.c's `v8_tx` and `v8_rx`, called once
- *     per audio block. Sample counts drive every transition.
- *   - CM/JM acceptance follows spandsp's "two byte-identical messages"
- *     rule (spec §7.4) — no merging across CMs.
- *   - On CJ, the V.21 TX queue is flushed immediately (queue_flush in
- *     v8.c). No half-sent JM trailing into the silence gap.
- *   - The 75 ms post-ANSam silence and 75 ms post-CJ silence are
- *     sample-counted, not setTimeout-driven.
- *
- * ──────────────────────────────────────────────────────────────────────────
- * What this module does NOT do
- *
- *   - Echo cancellation. spandsp uses ANSam-PR (phase-reversed) when echo
- *     cancellation needs disabling on a PSTN path. We always emit
- *     phase-reversed ANSam (matching ANSAM_PR) since it's the safer
- *     superset for VoIP. Real modems treat AM-only and AM+PR identically.
- *   - V.91 / V.92 / T.66 octets. We decode and pass through if present
- *     but never advertise them.
- *   - The non-V.8 connect-tone fallback inside v8.c (handle_modem_-
- *     connect_tone). That's the originate-side path where we hear plain
- *     ANS and bail out of V.8. We emit `'non-v8'` instead and let the
- *     caller decide what to do.
- *
- * ──────────────────────────────────────────────────────────────────────────
- * Events emitted
- *
- *   'result'    Negotiation succeeded. Argument is a parms-like object:
- *                 { call_function, modulations, callFn, modes }
- *   'failed'    Negotiation failed.   Argument is a reason string:
- *                 'timeout-no-cm', 'timeout-no-cj', 'timeout-no-ansam',
- *                 'no-deal' (intersection empty)
- *   'non-v8'    Plain ANS detected (originate side only). The peer is not
- *               V.8 capable. Caller should fall back to V.25 automode.
+ * Events: 'result' { call_function, modulations, callFn, modes }; 'failed'
+ * 'timeout-no-cm' | 'timeout-no-cj' | 'timeout-no-ansam' | 'no-deal'; 'non-v8'.
  */
 
 const { EventEmitter } = require('events');
@@ -129,19 +85,9 @@ const POST_SIG_MS = 75;
 // Spandsp uses 10. We follow.
 const MAX_CI_COUNT = 10;
 
-// V.8 §8.2: after starting ANSam, the answerer waits for CM. Spec
-// gives no hard ceiling but spandsp uses 5s. We follow spandsp.
-//
-// History: this was briefly raised to 8s for VoIP-induced-delay
-// margin, but with the addition of V.25 legacy automode probing
-// (when V.8 fails — see Handshake._advanceProbe) we need every
-// available millisecond inside the caller-side software's S7
-// "wait for carrier" register, which is hardcoded to 30 s in most
-// terminal programs (HyperTerminal, Procomm, etc.). Total budget
-// after pickup: ~2 s ring/connect + ~4.5 s ANSam + 5 s V.8 wait +
-// 5 s V.22bis probe + 3 s V.21 probe + 5 s Bell103 probe = ~24.5 s,
-// leaving margin for the final CONNECT-string emission inside the
-// 30 s window.
+// §8.2 sets no limit; spandsp's 5 s. Longer eats into the 30 s a caller's
+// terminal program typically allows for carrier, which V.25 automode's probes
+// after a failed V.8 also need.
 const CM_WAIT_TIMEOUT_MS = 5000;
 
 // V.8 §7.4: after starting JM, the answerer waits for CJ. Spandsp
@@ -153,12 +99,8 @@ const JM_WAIT_TIMEOUT_MS = 5000;
 // the caller gone quiet after a CJ this receiver lost.
 const CM_ABSENT_MS = 200;
 
-// ─── Streaming ANSam generator (stateful) ───────────────────────────────────
-//
-// Spandsp uses modem_connect_tones_tx() which is a stateful sample-by-sample
-// generator. We re-implement here as a streaming Float32 producer so the
-// sequencer can synthesize exactly N samples per block and stop precisely
-// when a state-machine sample-count expires.
+// ─── Streaming ANSam generator ─────────────────────────────────────────────
+// Exactly N samples a block, so a sample-counted state can stop it precisely.
 
 const TWO_PI = 2 * Math.PI;
 const ANS_FREQ = 2100;
@@ -346,11 +288,8 @@ class V8Sequencer extends EventEmitter {
       }
     }
 
-    // Drive answer-side ANSam logic: if we're in CM_WAIT and ANSam transmit
-    // counter has expired, listen for CM. Spandsp keeps ANSam running
-    // throughout CM_WAIT — we do too — but ANSam may also auto-terminate
-    // at its full duration if no CM heard, transitioning to a timeout.
-    // Here we just decrement the negotiation timer and check for expiry.
+    // ANSam runs on through CM_WAIT, as spandsp's; this only counts the
+    // negotiation timer down.
     if (this._negTimer > 0) {
       this._negTimer -= len;
       if (this._negTimer <= 0) {
@@ -719,26 +658,13 @@ class V8Sequencer extends EventEmitter {
       return;
     }
 
-    // Send CJ (3 zero bytes) per V.8 §7.
-    //
-    // We additionally prepend 10 mark bits before CJ. That is NOT in the V.8
-    // spec — V.8 §5.2.2 says CJ is "three consecutive octets of binary 0"
-    // with no preamble. But our `FskModulator`+`FskDemodulator` pair needs
-    // ~30 ms of mark idle for the demod's bandpass-filter envelope state and
-    // CD warmup counter to settle BEFORE the first start-bit edge, otherwise
-    // the demod locks onto the start bit a few samples late and frames the
-    // first byte as 0xE0 (the leftover CM-sync byte signature) instead of
-    // 0x00. Spandsp's FSK demod doesn't have this sensitivity because its
-    // bandpass filters are wider and its bit-recovery uses a different
-    // decision metric. The preamble is invisible to peers (mark idle is
-    // indistinguishable from "no transmission" to a UART-framing demod) so
-    // it costs us nothing in interop terms.
-    // V.8 §8.2: "the call DCE shall complete the current octet and associated
-    // start and stop bits and then signal CJ shall be transmitted" — on the same
-    // carrier. The queue holds whole 10-bit frames (preamble included) behind the
-    // one in flight, so its length mod 10 is what is left of that one. A fresh
-    // modulator here cut the octet and the carrier's phase together, and under a
-    // 2-wire echo the far receiver lost CJ's first two octets to it.
+    // CJ (§7), after 10 mark bits that V.8 does not have: the FSK demodulator
+    // needs ~30 ms of mark to settle before the first start edge, or frames CJ's
+    // first byte as 0xE0. Mark idle is invisible to a UART receiver.
+    // §8.2: "complete the current octet ... and then signal CJ", on the same
+    // carrier: the queue's length mod 10 is what remains of the frame in flight.
+    // A fresh modulator cut octet and phase, and under 2-wire echo the far end
+    // lost CJ's first two octets.
     const q = this._v21tx ? this._v21tx._bits : null;
     if (q) q.splice(q.length % 10);
     else this._initV21Tx('originate');
@@ -905,24 +831,10 @@ class V8Sequencer extends EventEmitter {
   }
 
   /**
-   * The two categories V.90 §9.1.1 requires alongside modn0 b5: "This also
-   * indicates that at least one bit shall be set in the V.90 availability
-   * category", and "a modem that indicates V.90 capability shall indicate its
-   * PSTN access type using a bit in the PSTN access category".
-   *
-   * WHICH bit of the availability category is what establishes the pair, and
-   * the assignment is not a guess: §9.1.1's own tie-break is "the call modem
-   * shall become the analogue modem and the answer modem shall become the
-   * digital modem", which is the role split V90.js already makes. So the
-   * originate side declares analogue availability on an analogue access and
-   * the answer side digital availability on a digital one — the advertisement
-   * now states what the link was already doing.
-   *
-   * The V.34 bit rides along because V.8 §6.3 requires it: "If either bit b5
-   * or b6 in octet pcm0 is set, the V.34 availability bit in the modulation
-   * category shall also be set." That is honest here rather than merely
-   * obligatory — V.90's upstream IS V.34 (§6/V.90), so a V.90-capable modem
-   * is by construction a V.34 modem.
+   * V.90 §9.1.1 requires, with modn0 b5, a bit in the V.90 availability category
+   * and the PSTN access type. Its tie-break makes the call modem analogue and the
+   * answer modem digital, so each side declares that half. §6.3 then requires the
+   * V.34 bit, which is true anyway: V.90's upstream is V.34.
    */
   _v90Categories(advertised) {
     if (!advertised.includes('V90')) return {};

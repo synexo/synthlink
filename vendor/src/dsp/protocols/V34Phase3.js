@@ -1,73 +1,25 @@
 'use strict';
 
 /**
- * V34Phase3 — the Phase 3 segments of ITU-T V.34 (02/98) §10.1.3: S, S̄, MD, PP,
- * TRN and the J / J′ sequences that terminate a modem's own Phase 3. Built to the
- * Recommendation's own definitions the way V34Phase4 is built to Table 20 and
- * V90Phase3 to Tables 12 and 13, rather than to the 250 ms alternation that stood
- * in for the whole of Phase 3 before this.
+ * V.34 (02/98) §10.1.3's Phase 3 signals: S, S̄, MD, PP, TRN, and J / J′ that end
+ * a modem's Phase 3. V.90 §9.3.2 uses V.34's, so its analogue modem's Phase 3 is
+ * this too; the digital modem's (Sd, TRN1d, Jd, J′d, DIL) is V90Phase3.js.
  *
- * V.90 §9.3.2 does not redefine these — it references V.34's, and its analogue
- * modem's Phase 3 IS this sequence — so one implementation serves both. The
- * digital modem's half (Sd, TRN1d, Jd, J′d, DIL) is a different set of signals
- * and lives in V90Phase3.js.
+ * Order per §11.3's prose (Figure 19 is not followed where it differs):
+ *   answer modem (§11.3.1.2): after INFO1a 70 ± 5 ms silence, S 128T, S̄ 16T,
+ *     [MD, S 128T, S̄ 16T], PP, TRN ≥ 512T, then J until it hears S → S̄, then
+ *     silence; after the far J, up to 500 ms, then S into Phase 4.
+ *   call modem (§11.3.1.1): silent until S → S̄; trains on PP (and TRN); after
+ *     J, up to 500 ms, then S 128T, S̄ 16T, [MD, S, S̄], PP, TRN ≥ 512T, then J
+ *     until it hears S, into Phase 4.
+ * The call modem is gated on a signal, not a timer: V.8 hands the two ends their
+ * protocol at different instants, a skew a detector absorbs.
  *
- * ── The order, from §11.3 ───────────────────────────────────────────────────
- * Figure 19/V.34 draws it, but the prose is what this follows (CLAUDE.md's rule,
- * and the same trap Figure 5/V.90 set for the digital modem):
- *
- *   §11.3.1.2.1  the ANSWER modem, after INFO1a, transmits silence for 70 ± 5 ms,
- *                then S for 128T and S̄ for 16T. If its MD length is zero it goes
- *                to .2.2; otherwise MD, then S for 128T and S̄ for 16T again
- *   §11.3.1.2.2  it then transmits PP
- *   §11.3.1.2.3  then TRN, four constellation points, for at least 512T
- *   §11.3.1.2.4  then J, while conditioning its receiver for S and the S-to-S̄
- *                transition; on detecting it, silence
- *   §11.3.1.2.6  after receiving the far end's J it may wait up to 500 ms, then
- *                begins transmitting S and proceeds to Phase 4
- *
- *   §11.3.1.1.1  the CALL modem is INITIALLY SILENT, conditioning its receiver to
- *                detect S and the subsequent S̄
- *   §11.3.1.1.2  after the S-to-S̄ transition it trains its equaliser on PP and may
- *                refine it on the first 512T of TRN
- *   §11.3.1.1.3  after that it receives J; having received J it may wait up to
- *                500 ms and then transmits S for 128T and S̄ for 16T
- *   §11.3.1.1.4  MD if its length is non-zero, then S 128T and S̄ 16T again
- *   §11.3.1.1.5  then PP
- *   §11.3.1.1.6  then TRN, four constellation points, at least 512T
- *   §11.3.1.1.7  then J, conditioning its receiver to detect S; on detecting S it
- *                proceeds to Phase 4
- *
- * So the answer modem leads and the call modem is gated on a SIGNAL rather than on
- * a timer. That is what replaced `ORIG_LEAD`, a 0.60 s originate-side silence with
- * no basis in the Recommendation: the V.8 sequencer hands the two ends their
- * protocol at measurably different instants (the originate side leaves CJ when its
- * transmit queue drains, the answer side when it has DEMODULATED CJ), so a fixed
- * lead is a guess at a skew that a detector simply absorbs.
- *
- * ── Power ───────────────────────────────────────────────────────────────────
- * §10.1.3's NOTE: "the transmitter should compensate for modulation factors ... so
- * that the average signal power transmitted in Phases 3 and 4 is maintained in
- * segment B1 and the subsequent data mode." Every segment here is drawn from a
- * unit-scale point set — S, TRN and J from the four rotations of point 0, which has
- * energy 2, and PP from the unit circle — so the caller scales each segment to the
- * data burst's mean symbol energy. `meanEnergy()` is what it scales by, and the
- * clause above is why it is a requirement rather than a convenience: a Phase 3 that
- * is quieter than the data it precedes is a receiver that trains at the wrong gain.
- *
- * ── What this does not do ───────────────────────────────────────────────────
- * PP exists so the far end can train an equaliser and TRN so it can refine one;
- * MD exists to train an echo canceller. On this transport there is no ISI, no echo
- * and no drift, so the segments are transmitted faithfully and nothing is measured
- * from them — the same division V90Phase3 makes for DIL. A later interop receiver
- * ADDS a measurement behind a transmitter that is already the Recommendation's,
- * instead of having to replace an invented one.
- *
- * MD is length zero here and that is not an omission: §10.1.3.5 makes MD optional
- * and says "if the signal is not present, the MD length indication will be 0". Its
- * length is carried in INFO1, which does not exist until the line-probing item, so
- * a modem that has no manufacturer-defined signal declares none. The procedure
- * branch that would emit it is present and exercised.
+ * Every segment is unit-scale (S, TRN, J from point 0's rotations, energy 2; PP on
+ * the unit circle); the caller scales by meanEnergy(), because §10.1.3's NOTE
+ * keeps Phases 3-4 at data power and a receiver trained at the wrong gain is wrong.
+ * MD is length 0: §10.1.3.5 makes it optional and this modem defines none; the
+ * branch that would send it exists and is exercised.
  */
 
 // Point 0 of the Figure 5 quarter superconstellation. §9.1 orders the quarter by
@@ -89,20 +41,11 @@ function rotCW(p, rot) {
 const P0_CW = [0, 1, 2, 3].map((r) => rotCW(POINT0, r));
 const CW = { R0: 0, R90: 1, R180: 2, R270: 3 };
 
-// ── §10.1.3.7 — S and S̄ ─────────────────────────────────────────────────────
-// "Signal S is transmitted by alternating between point 0 of the quarter-
-// superconstellation of Figure 5 and the same point rotated counterclockwise by
-// 90 degrees. Signal S̄ is transmitted by alternating between point 0 rotated by
-// 180 degrees and point 0 rotated counterclockwise by 270 degrees. The signal S
-// shall end with the transmission of point 0 rotated counterclockwise by 90
-// degrees. Signal S̄ shall begin with the transmission of point 0 rotated by 180
-// degrees."
-//
-// CCW 90° = CW 270°, and CCW 270° = CW 90°. So S alternates rotations {0, 270}
-// starting at 0, and S̄ alternates {180, 90} starting at 180 — and the two end/begin
-// rules are then automatic for any even length, which is what makes the S-to-S̄
-// transition a clean 180° phase reversal a receiver can find without timing
-// recovery of the data kind.
+// ── §10.1.3.7 — S and S̄ ───────────────────────────────────────────────────
+// S alternates point 0 and point 0 rotated CCW 90°, ending on the latter; S̄
+// alternates 180° and CCW 270°, starting on 180°. In CW terms {0, 270} from 0 and
+// {180, 90} from 180, which makes both end rules automatic at any even length and
+// the S → S̄ change a clean 180° reversal.
 const S_ROTS = [CW.R0, CW.R270];
 const SBAR_ROTS = [CW.R180, CW.R90];
 
@@ -145,19 +88,10 @@ function buildPP() {
   return out;
 }
 
-// ── §10.1.3.8 — TRN (4-point) ───────────────────────────────────────────────
-// "Signal TRN is a sequence of symbols generated by applying binary ones to the
-// input of the scrambler described in clause 7 ... The 4-point TRN signal is
-// generated by using two scrambled bits, I1n and I2n, which are transmitted every
-// 2D symbol interval, where I1n is the first bit in time. The transmitted points
-// are obtained by rotating point 0 from the quarter-superconstellation of Figure 5
-// clockwise by In · 90 degrees, where In = 2 · I2n + I1n. The scrambler is
-// initialized to zero prior to transmission of the TRN signal."
-//
-// The 16-point form (§10.1.3.8's second half, four scrambled bits selecting a point
-// from the quarter and then rotating it) is what J requests when it asks for a
-// 16-point Phase 4. J here always asks for 4-point, so the 16-point branch is not
-// built — and it is J's own bit pattern that says so, not an assumption.
+// ── §10.1.3.8 — TRN (4-point) ─────────────────────────────────────────────
+// Scrambled ones, scrambler from zero; I1n then I2n each 2D, point 0 rotated CW
+// by (2·I2n + I1n)·90°. The 16-point form is what J asks for with bit 5 set; J
+// here always asks for 4-point, so it is not built.
 const TRN_MIN_SYMBOLS = 512;   // §11.3.1.1.6 / §11.3.1.2.3 — "at least 512T"
 
 /**
@@ -171,17 +105,9 @@ function trnSymbol(nextBit) {
   return P0_CW[(2 * i2 + i1) & 3];
 }
 
-// ── §10.1.3.3 / §10.1.3.4, Tables 18 and 19 — J and J′ ──────────────────────
-// Table 18/V.34, "Definition of bits in J sequence":
-//   4-point  0000100110010001, where the left-most bit is first in time.
-//   16-point 0000110110010001, where the left-most bit is first in time.
-// Table 19/V.34, "Definition of bits in J′ sequence":
-//   bits 0-15  1111100110010001, where the left-most bit is first in time.
-//
-// Held as strings so the transcription reads as the table prints, and turned into
-// bit arrays once. The two J patterns differ in exactly one bit (position 5), which
-// is the constellation-size request and the reason J is what selects Phase 4's
-// constellation rather than a separate signal.
+// ── §10.1.3.3 / §10.1.3.4, Tables 18 and 19 — J and J′ ───────────────────────
+// Left-most bit first in time, as the tables print. The two J patterns differ only
+// in bit 5, the constellation request for Phase 4.
 const J_PATTERN_4POINT = '0000100110010001';
 const J_PATTERN_16POINT = '0000110110010001';
 const JPRIME_PATTERN = '1111100110010001';
@@ -196,15 +122,9 @@ const jPattern = (constellation) => {
 const jPrimePattern = () => toBits(JPRIME_PATTERN);
 
 /**
- * §10.1.3.3's differential encoder, as a small object because both J and J′ run it
- * and J′ "is generated as described in 10.1.3.3" — including continuing from where
- * J left it. "Integers In = 2 · I2n + I1n are differentially encoded to generate the
- * integer Zn as the modulo 4 sum of In and Zn−1. The transmitted points are obtained
- * by rotating point 0 ... clockwise by Zn · 90 degrees. The differential encoder
- * shall be initialized using the final symbol of the transmitted TRN sequence."
- *
- * So `z0` is the ROTATION of TRN's last symbol, not zero — which is why the caller
- * has to hand it over and why trnSymbol returns a point the caller can invert.
+ * §10.1.3.3's differential encoder: Zn = (In + Zn−1) mod 4, point 0 rotated CW by
+ * Zn·90°, initialised from TRN's last symbol (so z0 is that rotation, not 0). J′
+ * continues it from where J left it.
  */
 class JEncoder {
   constructor(z0 = 0) { this.z = z0 & 3; }
@@ -234,21 +154,10 @@ class JDecoder {
 }
 
 /**
- * §8.3.5/V.90 — SCR. "Signal SCR is defined as binary ones modulated according to
- * 10.1.3.9/V.34 except that neither the scrambler nor the differential encoder need
- * be initialized at the beginning of its transmission. During Phase 3 and Phase 4
- * start-up procedures the constellation size depends on bit 47 of Jd."
- *
- * 10.1.3.9's 4-point MP "is generated as described in 10.1.3.3", which is J's
- * modulation — so SCR is J's chain fed binary ones, with both the scrambler and the
- * differential encoder CONTINUING rather than restarting. The caller therefore hands
- * in its live scrambler and its live JEncoder, and that continuation is the whole of
- * what distinguishes SCR from TRN.
- *
- * The analogue modem transmits it, at its discretion, only to hold line energy up
- * while it receives DIL (§9.3.2.9, and the NOTE at the foot of §8.3.1: "The analogue
- * modem may also continuously transmit SCR during the reception of DIL to maintain
- * line energy"). Nothing reads it.
+ * §8.3.5/V.90 SCR: binary ones by 10.1.3.9/V.34 (J's modulation), with scrambler
+ * and differential encoder continuing, not restarted, so the caller hands in its
+ * live ones. Sent at the analogue modem's discretion to keep line energy up while
+ * it receives DIL (§9.3.2.9, §8.3.1 NOTE); nothing reads it.
  */
 function scrSymbol(scramble, jenc) {
   const i1 = scramble(1);                       // first in time

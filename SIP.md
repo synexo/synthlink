@@ -1,13 +1,11 @@
 # SynthLink — SIP calling
 
-**Status: built, passing on loopback (`tools/tests/sip-server-check.js`).
+**Status: built, passing on loopback (`tools/tests/sip-server-check.js`) and live.
 Inbound works on a real modem (2026-12-02: Conexant through an SPA2102 on the LAN,
-V.90 49 333, menu, telnet board). Outbound reaches Netstalgia (407 answered,
-NAT, audio both ways, V.8 to V.90) and V.34 connects (31 200, LAPM/V.44,
-Netstalgia's board directory on screen). V.90 failed at the start of Phase 3:
-our analogue modem asked for a 3429 upstream nsdiald (libv90modem) had said it
-cannot receive. Fixed and negotiated now; untried live. sip2sip's test number
-answers 404 User not found.**
+V.90 49 333, menu, telnet board). Outbound reaches Netstalgia from the page at V.90
+(56 000) and V.34 (31 200), with the simulated dial and the call's audio heard, and
+from dial.js at V.32bis and V.22bis (2026-12-05). sip2sip's test number answers 404
+User not found.**
 Two goals:
 
 1. **Inbound SIP:** a caller with a real modem behind a SIP line (an ATA such as a
@@ -111,14 +109,13 @@ Documented in config/site.json.example.
 
 | # | Phase | Size (sessions) |
 |---|---|---|
-| 1 | **Outbound V.90 to Netstalgia — tabled by the owner.** Works against libv90modem locally (`lv-v90`, `tools/libv90/sipboard.js`); live, nsdiald's JM has offered no PCM on every call since the fix (its choice: our CM checked identical, and libv90modem answers that CM with PCM). Revisit with the operator. `dial.js --proto V90` forces it | later |
 | 2 | **Jitter buffer — built** (`lib/sip/JitterBuffer.js`, `sipJitterBufferMs`, default 60): nsdiald's shape as the upstream libv90modem's notes describe it (github.com/v9x-labs/libv90modem): fixed depth, no concealment, timing never moved, one tick for both directions slaved to the far clock (PI, ±500 ppm). `lv-v90` §6: over 40 ms + 40 ms jitter, 0.5 % loss and clocks 100 ppm apart, V.90 connects buffered and never unbuffered. Live across the internet outbound (Netstalgia). Next from the same notes: telling the modem where fill was played (their `v90m_line_gap`), and the calling V.90 echo search on a long round trip | done |
 | 3 | **The no-V.8 answerer — built**: during the CM wait the answerer listens for AA and for bare V.21, Bell 103 and V.23 marks (`AutomodeListen`, role 'answer'); V.22/V.22bis callers, which are silent, still meet the probe chain | done |
 | 4 | **Audio to a web caller on a SIP board — built, heard live and working**: G.711 forwarded, one-byte frame tag, into the existing bus, stopping at CONNECT unless the speaker is on Listen (`sip-server-check` 2c2, `bustest`, `uitest`) | done |
-| 4a | **A simulated dial before a SIP board's audio — built** (`uitest`): dial tone, then the touch tones of the dial string's number, or where it has no digits the host's address (asked of the server with `resolve`), then the dial and the far end's own audio (no synthetic ringback). Still to hear live | done; listen |
+| 4a | **A simulated dial before a SIP board's audio — built** (`uitest`): dial tone, then the touch tones of the dial string's number, or where it has no digits the host's address (asked of the server with `resolve`), then the dial and the far end's own audio (no synthetic ringback). Heard live and working | done |
 | 5 | **REGISTER client — built** (`lib/sip/register.js`, `sipRegister`: names in `sipAccounts`; `sip-server-check` 1b against a registrar that checks the digest, with a wrong password as the control): digest on 401/407, refreshed at 80 % of the grant, backoff 30 s to 15 min, the `received`/`rport` address registered behind NAT unless `sipPublicHost` is set, a CRLF keepalive every 25 s on UDP, Expires 0 at shutdown. Callers through a registrar count against `sipMaxCallsPerSource` by their From. Still to try with a real account (sip2sip) | done; live test |
 | 6 | **The dial-string helper — built** (the directory panel, `uitest`); `sip:` boards in curated.txt — **built**, with saved accounts (§1) | done |
-| 6b | **Built** (`ModemLeg.callOffer`, the page's `AT+MS` parser, `AutomodeListen`). **The caller's chosen modulation on dial-out**, as a modem given `AT+MS=<carrier>,<automode>,<min>,<max>`. The menu's choice is the modem's highest: with V.8 (automode 1) it offers that and every modulation below it, and V.8 settles on the best both ends have (V.90 is a consumer 56k modem; V.34, a 33.6k one). V.8 and V.42 follow the site's `webSkip*` lists, as a web call's do (V.42 now on for V.32 and V.32bis by default); Bell 103 never has V.8. Typed `AT+MS` overrides them for the calls that follow: `AT+MS=V21,0` is V.21 alone without V.8, `AT+MS=V34,1,9600,33600` nothing below 9600, `<max>` caps V.34; automode 0 is an ERROR for V.34 and V.90. A far end without V.8 sends plain ANS: our caller tells it from ANSam by ANSam's 15 Hz modulation, sends no CM, and listens for what follows (AC: V.32bis, USB1: V.22bis, the V.21 or V.23 mark), as a real modem's automode does. "Telnet, max speed" offers everything. `dial.js --menu P[@max] [--min bps] [--v8 off] [--ec off]` is the test form | done |
+| 6b | **Built** (`ModemLeg.callOffer`, the page's `AT+MS` parser, `AutomodeListen`). **The caller's chosen modulation on dial-out**, as a modem given `AT+MS=<carrier>,<automode>,<min>,<max>`. The menu's choice is the modem's highest: with V.8 (automode 1) it offers that and every modulation below it, and V.8 settles on the best both ends have (V.90 is a consumer 56k modem; V.34, a 33.6k one). V.8 and V.42 follow the site's `webSkip*` lists, as a web call's do (V.42 on from V.22 up by default, compressing only on V.34 and V.90); Bell 103 never has V.8. Typed `AT+MS` overrides them for the calls that follow: `AT+MS=V21,0` is V.21 alone without V.8, `AT+MS=V34,1,9600,33600` nothing below 9600, `<max>` caps V.34; automode 0 is an ERROR for V.34 and V.90. A far end without V.8 sends plain ANS: our caller tells it from ANSam by ANSam's 15 Hz modulation, sends no CM, and listens for what follows (AC: V.32bis, USB1: V.22bis, the V.21 or V.23 mark), as a real modem's automode does. "Telnet, max speed" offers everything. `dial.js --menu P[@max] [--min bps] [--v8 off] [--ec off]` is the test form | done |
 | 7 | **The paid trunk**: listed boards only, per-caller and per-board limits, call length and daily minute caps — **built** (saved accounts, §1; `sip-server-check` 2i). Still to do: sysop visibility of the 24 h record; a provider's account tried live; then real phone-line boards | 1 |
 
 ## 4b. Testing a LAN ATA as if it were far away

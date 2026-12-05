@@ -20,70 +20,14 @@
  */
 
 // ═══════════════════════════════════════════════════════════════════════════
-// V.22 / V.22bis demodulator
-// ───────────────────────────────────────────────────────────────────────────
-// Faithful port of spandsp's v22bis_rx.c (Steve Underwood, 2004), with
-// algorithm structure, constants, and per-stage state machine preserved.
-//
-// What was ported
-// ---------------
-// The receive pulse-shaping/bandpass filter, the AGC formula, the Costas-style
-// carrier tracking, the complex T/2 LMS equalizer, the Gardner symbol-
-// synchronisation detector, and the multi-stage RX training state machine — all
-// reproducing spandsp's behaviour with matching constants and time budgets. The
-// bandpass-RRC filter coefficients are in V22RxRRC.js, a derived port likewise.
-// Licence and attribution are the header block above.
-//
-// What is preserved from prior phases of the synthmodem rework
-// ------------------------------------------------------------
-// Where spandsp uses fixed-point math we use IEEE float (the float
-// alternate-build path of spandsp is what we follow most closely; the
-// arithmetic of int16 power-meter values is reproduced by scaling input
-// floats by 32768 before squaring so that dbm0 thresholds work as
-// written).
-//
-//   - The UART framer's stop-bit-resync improvement (phase 1). spandsp
-//     itself does not have a UART layer — it emits raw bits through a
-//     put_bit callback, which our async layer used to feed into a separate
-//     UART class. We have a small UART framer integrated here so the
-//     async data interface is `emit('data', Buffer)` like before.
-//   - The carrier-presence gate concept. spandsp's `signal_present` flag
-//     and our `enableCarrierGate` are equivalent — when carrier is off,
-//     no bytes flow. We keep the constructor flag for diagnostic A/B.
-//
-// One deliberate deviation from spandsp's RX
-// ------------------------------------------
-//   - On a carrier-down edge, spandsp's v22bis_rx_restart zeros the rrc
-//     filter buffer and resets the power meter to zero. In our specific
-//     RX environment our own TX guard tone (1800 Hz) leaks into the RX
-//     path and causes the carrier-presence threshold to flap during
-//     early-call ramp-up. Zeroing the buffer/meter on every flap turns
-//     each transient dip into a multi-millisecond re-acquisition cycle,
-//     producing a self-sustaining ~85 Hz flap. We instead keep the
-//     filter and power state across transient down-edges, resetting only
-//     the higher-level training/equalizer/UART state. See
-//     `_softCarrierDownReset` for the full rationale.
-//
-// What is new (replacing my phase-4 ad-hoc work):
-//   - The full RX training state machine (SYMBOL_ACQUISITION through
-//     NORMAL_OPERATION) per spandsp. Bytes only flow through `decode_baud`
-//     in NORMAL_OPERATION. Pre-NORMAL stages descramble for state-machine
-//     bookkeeping via `decode_baudx` but do not emit.
-//   - The bandpass-RRC filter approach (27-tap, 12 phase-shifted coeff
-//     sets) instead of mix-then-LPF. Tables in V22RxRRC.js.
-//   - One-shot AGC during SYMBOL_ACQUISITION, locked thereafter.
-//   - Costas-style carrier tracking (`track_carrier`) running every symbol
-//     decision, with per-stage `carrier_track_p` / `carrier_track_i`.
-//   - Complex T/2 LMS equalizer with 17 taps, `EQUALIZER_DELTA = 0.25`,
-//     initial coefficient (3.0, 0.0) at PRE_LEN=8.
-//   - Gardner timing recovery rotated to 45° (spandsp's `symbol_sync`),
-//     two-step convergence (256 → 32 → 4 over the SYMBOL_ACQUISITION
-//     stage), integrate-and-dump with threshold 16.
-//
-// Reference for line-by-line verification:
-//   /home/claude/synthmodem-github/src/native/spandsp/src/v22bis_rx.c
-//   /home/claude/synthmodem-github/src/native/spandsp/src/v22bis_rx_*.h
-//   /home/claude/synthmodem-github/src/native/spandsp/src/spandsp/private/v22bis.h
+// V.22 / V.22bis demodulator: a port of spandsp's v22bis_rx.c, its structure,
+// constants and training state machine kept. Bandpass-RRC front end (27 taps,
+// 12 phase sets; V22RxRRC.js), one-shot AGC, Costas-style carrier tracking,
+// complex T/2 LMS equaliser, Gardner sync at 45°, and the RX training stages;
+// bytes flow only in NORMAL_OPERATION. Float throughout, with input scaled by
+// 32768 where spandsp's int16 power meter needs it. Added: a UART framer (spandsp
+// stops at bits). One deviation: a carrier-down edge keeps the filter and power
+// meter (_softCarrierDownReset).
 // ═══════════════════════════════════════════════════════════════════════════
 
 const { EventEmitter } = require('events');
@@ -106,11 +50,7 @@ const {
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 
-// Scaling: spandsp processes int16 (full-scale 32767). Our pipeline is
-// normalized float (full-scale ~1.0). To keep spandsp's dbm0 power-meter
-// math working unchanged, we scale input samples by 32768 before squaring
-// in the power meter. AGC then produces a small `agc_scaling` value as in
-// spandsp; we apply it the same way.
+// spandsp is int16; scaling input by 32768 keeps its power-meter math as written.
 const RX_AMP_SCALE = 32768;
 
 // Equalizer
@@ -124,20 +64,9 @@ const LMS_LEAK_RATE     = 0.9999;        // spandsp complex_vector_float.c #199
 // Power meter
 const POWER_METER_SHIFT = 5;             // spandsp v22bis_rx.c v22bis_rx_restart power_meter_init(s, 5)
 
-// dbm0 thresholds (spandsp v22bis_rx_set_signal_cutoff with -45.5)
-//   carrier_on  = -45.5 + 2.5 = -43 dBm0
-//   carrier_off = -45.5 - 2.5 = -48 dBm0
-//
-// power_meter_level_dbm0(level) returns: db_to_power_ratio(level - DBM0_MAX_POWER) * 32767²
-// where DBM0_MAX_POWER = 3.14 (spandsp telephony.h). Then it's multiplied by 0.232.
-// For -43:  level - 3.14 = -46.14 dB → ratio = 10^(-46.14/10) = 2.434e-5
-//           value = 2.434e-5 * 32767² * 0.232 = 6063
-// For -48:  level - 3.14 = -51.14 dB → ratio = 7.694e-6
-//           value = 7.694e-6 * 32767² * 0.232 = 1917
-// Those are spandsp's front end's, and on ours the gate came on at −38 dBm0, not
-// −43 (measured: symbolMag, which is √power / RX_AMP_SCALE, reads 0.00237 at −38
-// where 6063 is). So the two are set from this receiver's own reading of a V.22
-// signal, 0.0595 at −10 dBm0: ON at −43 and OFF at −48, §4.4/V.22bis.
+// spandsp's cutoffs (−45.5 ± 2.5 dBm0, i.e. 6063 and 1917 on its meter) came on at
+// −38 on this front end, not −43. So they are set from this receiver's own reading
+// of V.22, 0.0595 at −10 dBm0: ON at −43, OFF at −48 (§4.4/V.22bis).
 const MAG_AT_MINUS10    = 0.0595;
 const powerAt = (dbm0) => (MAG_AT_MINUS10 * Math.pow(10, (dbm0 + 10) / 20) * RX_AMP_SCALE) ** 2;
 const CARRIER_ON_POWER  = powerAt(-43);
@@ -170,16 +99,8 @@ const AGC_SCALING_NUMERATOR = 0.18 * 3.60;
 // line 1029: `s->rx.agc_scaling = 0.0005f * 0.025f`)
 const AGC_INITIAL_SCALING = 0.0005 * 0.025;
 
-// Carrier-tracking PI loop constants. Spandsp uses int32 phase units where
-// 2^32 = one cycle, with track_p/track_i in those units. Our NCO uses
-// floating-point phase in radians (0..2π). Convert by 2π/2^32 ≈ 1.4628e-9.
-//
-// spandsp v22bis_rx_restart (line 1048-1050):
-//   carrier_track_i = (calling_party) ? 8000.0f : 40000.0f
-//   carrier_track_p = 8000000.0f
-// spandsp track_carrier updates carrier_phase += track_p*error in int32
-// units. In our radians: carrier_phase += track_p * error * (2π/2^32).
-// Pre-bake the conversion.
+// spandsp's carrier loop works in int32 phase (2^32 a cycle); its track_p/track_i
+// (v22bis_rx_restart: i = 8000 calling / 40000 answering, p = 8e6) convert by this.
 const PHASE_UNITS_TO_RADIANS = (2 * Math.PI) / 4294967296;  // 2π / 2^32
 const CARRIER_TRACK_P                 = 8000000.0 * PHASE_UNITS_TO_RADIANS; // ≈ 0.01170
 const CARRIER_TRACK_I_CALLER          =    8000.0 * PHASE_UNITS_TO_RADIANS; // ≈ 1.170e-5
@@ -187,24 +108,13 @@ const CARRIER_TRACK_I_ANSWERER        =   40000.0 * PHASE_UNITS_TO_RADIANS; // �
 // spandsp also slows track_i to 8000 once NORMAL_OPERATION is reached (line 728).
 const CARRIER_TRACK_I_NORMAL          =    8000.0 * PHASE_UNITS_TO_RADIANS;
 
-// Pulse-shaper coefficient sets — spandsp uses 12 phase positions across
-// one symbol. eq_put_step is decremented by COEFF_SETS each sample; when
-// it crosses zero a half-baud worth of work happens. The reload value
-// `40 * COEFF_SETS / (3 * 2)` = 80, which advances the equalizer by one
-// half-symbol worth of fractional phase. Why 40/(3*2)? It's the number
-// of input samples per half-baud expressed in coeff-set units:
-//   (SR / BAUD / 2) * COEFF_SETS = (8000/600/2) * 12 = (20/3) * 12 = 80
-// So with COEFF_SETS = 12 and the multiplier convention spandsp uses, it
-// works out to integer 80 (i.e. 40*12/6).
+// eq_put_step falls by COEFF_SETS a sample; the reload is half a baud in
+// coeff-set units: (8000/600/2)·12 = 80.
 const RX_EQ_STEP_PER_HALF_BAUD = (40 * RX_PULSESHAPER_COEFF_SETS) / (3 * 2); // = 80
 
 // Gardner timing recovery
 const GARDNER_THRESHOLD = 16;            // |integrate| ≥ 16 → kick the timing
-// Step sizes (spandsp v22bis_rx_restart line 1040 + SYMBOL_ACQUISITION
-// transitions in process_half_baud):
-//   restart:                gardner_step = 256
-//   training_count == 30:   gardner_step =  32
-//   training_count >= 40:   gardner_step =   4
+// Gardner step: 256 at restart, 32 at training_count 30, 4 from 40 (spandsp).
 const GARDNER_STEP_INITIAL  = 256;
 const GARDNER_STEP_COARSE   =  32;
 const GARDNER_STEP_NORMAL   =   4;
@@ -270,25 +180,17 @@ class PowerMeter {
 }
 
 // ─── QAMDemodulator ────────────────────────────────────────────────────────
-//
-// Outer loop: per-sample work (carrier tracking, RRC filter, power meter).
-// Inner loop: every half-baud (when eq_put_step crosses 0), compute the
-// AGC-scaled and frequency-shifted complex sample, push it into the
-// equalizer buffer; on alternate insertions, run the full symbol pipeline
-// (Gardner sync, equalizer get, slicer, training state machine).
-// ═══════════════════════════════════════════════════════════════════════════
+// Per sample: carrier, RRC filter, power meter. Per half baud: AGC'd baseband
+// into the equaliser; every other one, the symbol pipeline (Gardner, equaliser,
+// slicer, training).
 
 class QAMDemodulator extends EventEmitter {
   constructor({
     carrier,
     bitsPerSymbol = 2,
     bitRate = 1200,           // 1200 (V.22) or 2400 (V.22bis); affects S1 detection.
-                              // When 2400, the demod actively listens for an S1
-                              // pattern from the remote and can promote
-                              // _negotiatedBitRate to 2400 internally. When 1200,
-                              // S1 detection is suppressed and the demod stays
-                              // committed to 1200 — the right behaviour for plain
-                              // V.22.
+                              // 2400 listens for S1 and may promote to 2400;
+                              // 1200 (plain V.22) stays committed to 1200.
     enableCarrierGate = true,
     debugSink = null,
   }) {
@@ -391,12 +293,8 @@ class QAMDemodulator extends EventEmitter {
     this._totalSamples = 0;
     this._symbolsSeen  = 0;
 
-    // Smoothed magnitude of the post-RRC, pre-AGC complex filter output
-    // (in normalized-input units, i.e. divided back by RX_AMP_SCALE).
-    // Exposed as `symbolMag` for the V22 protocol module's carrier-
-    // detection logic, which is independent of this demodulator's own
-    // training state machine. Threshold V22_REMOTE_MAG_THRESHOLD = 0.02
-    // in V22.js is calibrated to this scale.
+    // symbolMag: post-RRC, pre-AGC magnitude in input units, for V22.js's own
+    // carrier detection (V22_MAG_AT_LINE is on this scale).
     this._symbolMagSmoothed = 0;
     this._symbolMagLevel    = 0;
 
@@ -409,13 +307,8 @@ class QAMDemodulator extends EventEmitter {
   get gatedBytes()    { return this._gatedBytes; }
   get trainingStage() { return this._training; }
   get totalSamples()  { return this._totalSamples; }
-  /** Smoothed RMS-ish magnitude of the post-RRC complex carrier signal,
-   *  in normalized-audio units. Calibrated to match the prior demodulator's
-   *  `symbolMag` scale (~0.05-0.15 on real V.22 signal); the V22 protocol
-   *  module's carrier-detection threshold (V22_REMOTE_MAG_THRESHOLD = 0.02)
-   *  is set against this scale. Independent of the demodulator's own
-   *  carrier-presence gate and training state machine — it gives the V22
-   *  protocol layer a separate handshake-time signal-quality estimate. */
+  /** Smoothed post-RRC carrier magnitude in input units (0.057 for a far end at
+   *  −10.9 dBm0), independent of this demodulator's gate and training. */
   get symbolMag()     { return this._symbolMagSmoothed; }
   /**
    * The same reading averaged over 20 ms, for the receive-level detectors: the 4 ms
@@ -514,17 +407,7 @@ class QAMDemodulator extends EventEmitter {
     this._eqDelta = EQUALIZER_DELTA / EQUALIZER_LEN;
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  // Equalizer get / tune
-  //
-  // The buffer is a circular dot-product: for each tap k, the buffer
-  // position is (eqStep + k) % EQUALIZER_LEN. spandsp's
-  // cvec_circular_dot_prodf does the same.
-  //
-  // For tune, the LMS update is:
-  //   coeff[k] += eq_delta * conj(buf[k]) * err
-  // where err = target - z. spandsp's cvec_circular_lmsf.
-  // ─────────────────────────────────────────────────────────────────────
+  // ─── Equaliser: circular dot product and LMS, coeff += δ·conj(buf)·err ────
 
   _equalizerGet() {
     let zRe = 0, zIm = 0;
@@ -544,14 +427,8 @@ class QAMDemodulator extends EventEmitter {
     const eRe = (tRe - zRe) * this._eqDelta;
     const eIm = (tIm - zIm) * this._eqDelta;
     let p = this._eqStep;
-    // LMS update with leak. spandsp's cvec_lmsf (complex_vector_float.c:201)
-    // applies a per-step leak factor of 0.9999 to all coefficients to
-    // prevent unbounded drift in the absence of strong driving error. Without
-    // the leak our equalizer drifts during long noisy training periods (e.g.
-    // when the slicer is making decisions on a partially-converged
-    // constellation, the residual error is small but consistently biased,
-    // and integrated noise grows the coefficients unbounded over thousands
-    // of symbols).
+    // spandsp's cvec_lmsf leak, 0.9999 a step: a small but biased error from a
+    // part-converged slicer otherwise grows the coefficients without bound.
     for (let k = 0; k < EQUALIZER_LEN; k++) {
       const bRe = this._eqBufRe[p], bIm = this._eqBufIm[p];
       // coeff = leak*coeff + conj(buf) * err
@@ -563,12 +440,7 @@ class QAMDemodulator extends EventEmitter {
     }
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  // Carrier tracking PI loop. spandsp track_carrier (lines 266-304).
-  //   error = z.im * target.re - z.re * target.im
-  //   carrier_phase_rate += track_i * error
-  //   carrier_phase      += track_p * error
-  // ─────────────────────────────────────────────────────────────────────
+  // ─── Carrier tracking PI loop (spandsp track_carrier) ─────────────────────
 
   _trackCarrier(zRe, zIm, tRe, tIm) {
     const error = zIm * tRe - zRe * tIm;
@@ -576,13 +448,7 @@ class QAMDemodulator extends EventEmitter {
     this._carrierPhase     += this._carrierTrackP * error;
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  // Symbol synchronization (Gardner). spandsp symbol_sync (lines 381-457).
-  //   Look at the 3 most recent equalizer-buffer entries (newest, mid,
-  //   oldest). For 4-way decisions, rotate by 45° to maximize Gardner
-  //   sensitivity. Compute Gardner error metric and integrate.
-  //   When |integrate| ≥ THRESHOLD, kick eq_put_step.
-  // ─────────────────────────────────────────────────────────────────────
+  // ─── Gardner symbol sync (spandsp symbol_sync), rotated 45° for 4-way ─────
 
   _symbolSync() {
     // Get indices of the 3 most recent buffer entries.
@@ -599,15 +465,8 @@ class QAMDemodulator extends EventEmitter {
     const midRe = this._eqBufRe[aa[1]], midIm = this._eqBufIm[aa[1]];
     const oldRe = this._eqBufRe[aa[2]], oldIm = this._eqBufIm[aa[2]];
 
-    // spandsp's Gardner detector (v22bis_rx.c lines 415-419 / 435-436):
-    //   p = (eq_buf[aa[2]].re - eq_buf[aa[0]].re) * eq_buf[aa[1]].re
-    //     = (oldest - newest) * mid
-    //   q = (oldest - newest) * mid     [imag]
-    // Our previous code was (newest - oldest) — sign inverted, which made
-    // the timing loop integrate in the wrong direction. With the wrong
-    // sign the equalizer never converges on a clean constellation: each
-    // half-baud sample drifts away from the symbol center instead of
-    // toward it.
+    // (oldest − newest)·mid, as spandsp. The opposite sign drove the timing
+    // away from the symbol centre and the equaliser never converged.
     let p, q;
     if (this._sixteenWayDecisions) {
       p = (oldRe - newRe) * midRe;
@@ -640,13 +499,8 @@ class QAMDemodulator extends EventEmitter {
     }
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  // Slicer + descrambler. Two flavours, matching spandsp:
-  //   decode_baud:  emits bits via put_bit (i.e. user-facing). Used in
-  //                 NORMAL_OPERATION only.
-  //   decode_baudx: returns bitstream as a 4-bit int, no put_bit.
-  //                 Used in training stages for state-machine bookkeeping.
-  // ─────────────────────────────────────────────────────────────────────
+  // ─── Slicer + descrambler: decode_baud emits bits (NORMAL_OPERATION only);
+  // decode_baudx only returns them, for training bookkeeping ────────────────
 
   _decodeBaud(nearest) {
     const rawBits = PHASE_STEPS_RX[((nearest >> 2) - (this._constellationState >> 2)) & 3];
@@ -673,11 +527,7 @@ class QAMDemodulator extends EventEmitter {
     return { rawBits, outBits };
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  // Per-half-baud processing. spandsp process_half_baud (lines 459-824).
-  // Called once per T/2 (every other call inserts into eqBuf only; the
-  // second of each pair triggers full symbol decision and state machine).
-  // ─────────────────────────────────────────────────────────────────────
+  // ─── Per half baud (spandsp process_half_baud) ─────────────────────────────
 
   _processHalfBaud(sampleRe, sampleIm) {
     // Insert into circular equalizer buffer.
@@ -762,15 +612,8 @@ class QAMDemodulator extends EventEmitter {
           this._training = this._callingParty
             ? RX_TRAINING.UNSCRAMBLED_ONES
             : RX_TRAINING.SCRAMBLED_ONES_AT_1200;
-          // spandsp resets negotiated_bit_rate = 1200 here ("be pessimistic
-          // and see what the handshake brings"). We follow suit ONLY if the
-          // V.22bis answerer-side sequencer hasn't already promoted us to
-          // 2400 via its spectral S1 detector. Without this guard, a
-          // spectral S1 detection that fires DURING SYMBOL_ACQUISITION (its
-          // 80 ms window can complete before the demod's 67 ms acquisition
-          // does) gets clobbered when the demod exits, leaving the demod
-          // back on the 1200 path while V22bis TX is on 2400. See
-          // V22.V22bis._onS1Detected for the producer side.
+          // spandsp resets to 1200 here; not if V22bis's spectral S1 detector has
+          // already set 2400, as it can before this 67 ms acquisition ends.
           if (this._negotiatedBitRate !== 2400) {
             this._negotiatedBitRate = 1200;
           }
@@ -932,20 +775,9 @@ class QAMDemodulator extends EventEmitter {
 
     this._lastRawBits = rawBits;
 
-    // Emit transition events for the V22bis sequencer (no-op for
-    // V.22 which doesn't subscribe). Three signals matter:
-    //
-    //   1. negotiated-rate-change: the demod has detected S1 and
-    //      committed to 2400 (or some other transition that changes
-    //      _negotiatedBitRate). The TX sequencer wants this so it
-    //      can begin its U0011 → TIMED_S11 → S1111 progression.
-    //   2. sixteen-way-on: demod has switched to 16-QAM slicing.
-    //      Informational; the TX sequencer uses the rate-change and
-    //      the entry to NORMAL_OPERATION to decide TX timing.
-    //   3. training-done: demod has entered NORMAL_OPERATION. The
-    //      TX sequencer waits for its own TX timer in TIMED_S11 /
-    //      S1111 before emitting 'ready', but a NORMAL_OPERATION
-    //      event from the demod tells us bytes are about to flow.
+    // Events for V22bis (V22 does not listen): negotiated-rate-change (S1, so
+    // the transmitter starts U0011), sixteen-way-on, training-done
+    // (NORMAL_OPERATION: bytes about to flow).
     if (this._negotiatedBitRate !== prevNegotiated) {
       this.emit('negotiated-rate-change', {
         bitRate: this._negotiatedBitRate,
@@ -1008,15 +840,8 @@ class QAMDemodulator extends EventEmitter {
 
       const power = this._powerMeter.update(ii);
 
-      // Update symbolMag — a normalized-units estimate of the RMS magnitude
-      // of the carrier in the receive band. Independent of the carrier-
-      // presence gate so the V22 protocol layer's separate handshake
-      // detection logic (which uses Goertzel + this magnitude) keeps
-      // working through the early-call carrier-flap window. sqrt(power) is
-      // already the IIR-smoothed RMS of the filtered signal at int16 scale;
-      // divide back by RX_AMP_SCALE to match the prior demodulator's
-      // normalized-input convention (where V22_REMOTE_MAG_THRESHOLD = 0.02
-      // is calibrated against this scale).
+      // symbolMag stays live through the gate's early-call flapping, for V22.js's
+      // detection.
       this._symbolMagSmoothed = Math.sqrt(power) / RX_AMP_SCALE;
       this._symbolMagLevel += (this._symbolMagSmoothed - this._symbolMagLevel) / 160;
 
@@ -1072,20 +897,7 @@ class QAMDemodulator extends EventEmitter {
         const sampleRe = fii * this._agcScaling;
         const sampleIm = fqq * this._agcScaling;
 
-        // Mix to baseband by multiplying by exp(-jωt) where ω is the
-        // local NCO. spandsp computes:
-        //   z = dds_lookup_complexf(carrier_phase)  // = cos+j*sin
-        //   zz.re = sample.re*z.re - sample.im*z.im      ← real part of  s*z
-        //   zz.im = -sample.re*z.im - sample.im*z.re     ← imag of -conj(s*z)?
-        //
-        // Re-deriving: spandsp's intent is multiply-by-conj(carrier) i.e.
-        // mix down. With z = e^(jθ) this is s · e^(-jθ) =
-        //   (sRe + jsIm)(cos θ - j sin θ) =
-        //     (sRe cos + sIm sin) + j(sIm cos - sRe sin)
-        // But spandsp's expression with the negative imaginary signs is
-        // equivalent if their `dds_lookup_complexf(phase)` returns
-        // (cos, sin) of the phase but they apply a sign flip elsewhere.
-        // We replicate spandsp's exact formula bit-for-bit.
+        // Mix down by spandsp's formula exactly, signs included.
         const cs = Math.cos(this._carrierPhase);
         const sn = Math.sin(this._carrierPhase);
         const zzRe =  sampleRe * cs - sampleIm * sn;
@@ -1107,31 +919,12 @@ class QAMDemodulator extends EventEmitter {
     }
   }
 
-  // Soft-reset on carrier-drop edge.
-  //
-  // Spandsp's v22bis_rx_restart zeros the rrc filter buffer and power
-  // meter on every signal-loss event. That works on clean phone lines,
-  // where signal-loss is genuine end-of-call. In our environment, our
-  // own TX guard tone (1800 Hz) leaks into the RX path with energy
-  // ~400× the actual caller's 1200 Hz signal during early ramp-up.
-  // The 1200 Hz bandpass filter rejects 1800 Hz at -36 to -44 dB,
-  // but small leak-through pulses cross the carrier-on threshold and
-  // dip below it cyclically. If we zero the buffer + power meter on
-  // every dip, we then need ~27 samples to refill and re-acquire,
-  // creating a self-sustaining ~85 Hz flap during early-call ramp-up.
-  //
-  // Deliberate deviation from spandsp: keep the rrc buffer and power
-  // meter intact across transient down-edges. Reset only the higher-
-  // level state (training, equalizer, descrambler, UART). On a real
-  // end-of-call, the buffer drains naturally over the next ~27 samples
-  // as new (silent) input flushes the old signal samples. On a
-  // transient dip, the buffer stays primed and the power meter
-  // doesn't need to re-ramp from zero.
-  //
-  // This is the only architectural deviation from spandsp's RX. The
-  // motivation is documented; behavior on clean phone lines (no
-  // guard-tone leakage) is unchanged because the gate doesn't flap
-  // there in the first place.
+  // Carrier-drop edge: the one deviation from spandsp, which zeros the RRC
+  // buffer and power meter. Early in a call this end's own 1800 Hz guard tone
+  // leaks in at up to ~400× the caller's signal; leak pulses flap the gate, and
+  // re-acquiring from zero each time made a self-sustaining ~85 Hz flap. Only
+  // the training, equaliser, descrambler and UART state reset; at a real end of
+  // call the buffer drains in ~27 samples anyway.
   _softCarrierDownReset() {
     if (this._signalPresent) {
       this.emit('carrierDown');
@@ -1171,19 +964,7 @@ class QAMDemodulator extends EventEmitter {
     this._equalizerCoefficientReset();
   }
 
-  // ─────────────────────────────────────────────────────────────────────
-  // UART framer + byte gate.
-  //
-  // Bits arrive via _putBit (called from _decodeBaud). 1 start bit (0),
-  // 8 data bits (LSB first), 1 stop bit (1). We preserve the phase-1
-  // resync improvement: emit the byte regardless of stop-bit value,
-  // rather than dropping the whole byte on a single stop-bit error.
-  //
-  // Byte emission gate: only emit while signal_present AND not in
-  // training (i.e. NORMAL_OPERATION). The latter is guaranteed by the
-  // decode_baud-only-in-NORMAL_OPERATION discipline above, but we keep
-  // a defensive check here too.
-  // ─────────────────────────────────────────────────────────────────────
+  // ─── UART framer: start, 8 data LSB first, stop; only in NORMAL_OPERATION ─
 
   _putBit(bit) {
     if (this._link) {
@@ -1201,11 +982,7 @@ class QAMDemodulator extends EventEmitter {
       this._uartBits.push(bit);
       if (++this._uartCount === 8) this._uartState = 'STOP';
     } else if (this._uartState === 'STOP') {
-      // v22-fix-phase1: emit regardless of stop-bit value. A single bit
-      // error in the stop bit shouldn't destroy the whole byte; emitting
-      // the (possibly slightly corrupted) byte yields better visible text
-      // than dropping it entirely. spandsp doesn't have this layer at
-      // all — its consumers handle UART framing.
+      // Emitted whatever the stop bit: one bad bit should not lose the byte.
       let byte = 0;
       for (let k = 0; k < 8; k++) byte |= this._uartBits[k] << k;
 

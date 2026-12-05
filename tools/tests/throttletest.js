@@ -3,27 +3,11 @@
 //
 //   node tools/tests/throttletest.js
 //
-// The pacer is driven on a clock this harness owns, so nothing here sleeps and
-// nothing here is timing-sensitive: a real-clock test of a rate limiter is a
-// flake generator, and one that passed by waiting would take as long as the
-// traffic it is pacing. The clock seam is the `clock` option, which is the only
-// reason it exists.
-//
-// What is actually asserted, in the order it matters:
-//
-//   • Nothing is DROPPED. Every byte pushed comes out the other side, in order,
-//     however far ahead of the cap it arrived. A rate limiter that discards is
-//     a corrupted BBS session, not a slow one.
-//   • The sustained rate is the configured one, measured over a window long
-//     enough that the burst allowance cannot pay for it.
-//   • Interactive traffic is not delayed. A keystroke on an idle link goes out
-//     in the same tick; the whole point of the burst is that a cap on a file
-//     send must not become latency on a menu.
-//   • Backpressure is edge-triggered with hysteresis. A source told to pause
-//     once per chunk, or resumed the instant it dipped under the mark, is worse
-//     than no backpressure at all.
-//   • 0 means no cap, and means it synchronously — the disabled path must not
-//     arm a timer or the operator who turned it off is still paying for it.
+// Driven on a clock this harness owns (the `clock` option), so nothing sleeps.
+// Asserted: nothing is dropped and order holds; the sustained rate is the cap
+// over a window the burst cannot pay for; a keystroke on an idle link goes out
+// in the same tick; backpressure is edge-triggered with hysteresis; and 0 means
+// no cap, synchronously, with no timer armed.
 
 const { Pacer } = require('../../lib/throttle');
 

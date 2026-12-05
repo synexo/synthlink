@@ -135,9 +135,11 @@ const AUTOMODE = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V22bis', 'V
     ...(v32b ? [{ proto: 'V32bis', v8: false, v42: true, secs: 40, ansOffer: FULL, deaf: true },
                 { proto: 'V32bis', v8: false, v42: true, secs: 30, offer: LADDER, deaf: true }] : []),
   ];
+  // The deaf controls always run their full time: start them first, not last.
+  const order = jobs.map((_, k) => k).sort((a, b) => (jobs[b].deaf ? 1 : 0) - (jobs[a].deaf ? 1 : 0));
   const out = new Array(jobs.length);
   let next = 0;
-  await Promise.all([0, 1, 2, 3].map(async () => { while (next < jobs.length) { const k = next++; out[k] = await run(jobs[k]); } }));
+  await Promise.all([0, 1, 2, 3].map(async () => { while (next < order.length) { const k = order[next++]; out[k] = await run(jobs[k]); } }));
   let at = 0;
   const take = (n) => out.slice(at, at += n);
   const results = take(cases.length), autoRes = take(auto.length), ansRes = take(answer.length);

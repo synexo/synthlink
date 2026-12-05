@@ -11,22 +11,9 @@
  *   Originate (call) modem:   Mark = 1270 Hz, Space = 1070 Hz
  *   Answer modem:             Mark = 2225 Hz, Space = 2025 Hz
  *
- * For comparison, V.21 puts the answer side above 1600 Hz with
- * Mark < Space:
- *   V.21 Originate:           Mark =  980 Hz, Space = 1180 Hz
- *   V.21 Answer:              Mark = 1650 Hz, Space = 1850 Hz
- *
- * The bandpass-filter correlator demodulator handles either polarity
- * transparently — we just tune filters to the correct frequencies and
- * the `mark > space envelope` comparison works either way.
- *
- * Bell 103 predates V.8 signalling by a quarter-century, so there is
- * no answer-tone / ANSam exchange — the answer modem simply idles
- * mark and listens. See Handshake.js for the forced-Bell103 answer-
- * side sequence.
- *
- * The modulator, demodulator, carrier-detect, and UART framing are
- * shared with V.21 (see FskCommon.js).
+ * (V.21 has mark below space; the mark > space envelope test works either way.)
+ * No V.8 or answer-tone exchange: the answer modem idles mark (see Handshake.js).
+ * The FSK machinery is FskCommon.js's.
  */
 
 const { EventEmitter }                  = require('events');
@@ -40,15 +27,11 @@ const B103_CH2_SPACE = 2025;   // answer Space (binary 0)
 
 const B103_BAUD = 300;
 
-// The far end's line at idle mark before the link is called up, as V21.js has it:
-// mark energy dominating both its space tone and the tone midway between, for
-// 200 ms in twenty-millisecond windows. A US caller hearing 2225 Hz does not know
-// whether it is a Bell 103 or a Bell 212A answerer, and a real one (a Conexant,
-// on a captured call) tries 212A first: two seconds of 1200 Hz DPSK, broadband
-// across 900-1500 Hz, before it gives up and sends 103's 1270 Hz mark. Energy in
-// band took that for carrier, called the link up, and the banner went out into a
-// modem still in its 212A attempt. The midpoint bin (100 Hz, two 50 Hz bins, from
-// either tone, so a pure tone leaves nothing in it) is what the 212A signal fills.
+// The far end's idle mark before the link comes up, as V21.js: mark dominating
+// both its space tone and the midpoint between, for 200 ms. A caller hearing
+// 2225 Hz may try Bell 212A first (a Conexant did: 2 s of 1200 Hz DPSK, broadband
+// over 900-1500 Hz) and band energy took that for carrier. A pure tone leaves the
+// midpoint bin empty; 212A fills it.
 const MARK_WIN = 160, MARK_WINDOWS = 10, MARK_RATIO = 3;
 
 class Bell103Modulator extends FskModulator {
@@ -133,13 +116,7 @@ class Bell103 extends EventEmitter {
   /** Circuit 109 in data mode, for the lost-carrier hangup. */
   get carrierOn()          { return this.demodulator.carrierDetected; }
 
-  /**
-   * Read-only, for the status line. Bell 103 has NO training sequence — there is
-   * nothing to equalise at 300 baud on two tones — so both ends simply bring up
-   * their carrier and idle mark until there is something to send. Reporting
-   * "training" here, which is what the generic fallback did, names a phase this
-   * protocol does not have.
-   */
+  /** For the status line: Bell 103 has no training, both ends just idle mark. */
   describe() {
     return { phase: 3, signal: 'mark' };
   }
