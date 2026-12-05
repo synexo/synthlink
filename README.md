@@ -306,12 +306,14 @@ board, which also removes manual host:port entry and `ATDT`.
 | `splashFadeSeconds` | 5 | pre-roll splash fade, range 0..30 |
 | `webSkipV8Protocols` | Bell103, V21, V22, V22bis, V23 | browser calls on these start without V.8, on V.25's plain answer tone |
 | `webSkipV42Protocols` | those, V32, V32bis | browser calls on these run without V.42 error control and compression |
+| `webSkipCompressionProtocols` | Bell103, V21, V22, V22bis, V23 | where V.42 runs, browser calls on these run it without V.44/V.42bis compression |
 | `directRequireListed` | true | telnet bypass dials only boards the directory offers |
 | `directMinIntervalSeconds` | 10 | one bypass dial server-wide per this long, as a silent delay |
 | `directMaxBitsPerSecond` | 128000 | bypass payload cap, both directions, silent |
 | `sysopEnabled` | false | the read-only status page at `/sysop` — see below |
 | `sysopUser`, `sysopPasswordHash` | — | the HTTP Basic credential; the hash comes from `node tools/sysoppass.js` |
 | `sysopRefreshSeconds` | 5 | how often the page re-polls |
+| `sipRegister` | none | saved SIP accounts (names in `sipAccounts`) to register with their provider, so callers reach this server at that account's address; the other SIP settings are in config/site.json.example |
 
 0 disables any of the numbers.
 
@@ -476,7 +478,8 @@ adapter, with and without V.8 wherever a protocol can start either way
 **Error correction and compression.** V.22, V.22bis, V.32, V.32bis, V.34 and V.90
 can run **V.42** (LAPM) once the carrier is up, as a real modem of the period did.
 The site's `webSkipV42Protocols` decides which do, and as shipped V.34 and V.90
-do while V.22 to V.32bis do not. Where it runs, it is
+do while V.22 to V.32bis do not; `webSkipCompressionProtocols` runs it without
+compression on the protocols it names. Where it runs, it is
 the detection phase, an XID exchange, then error-corrected frames with **V.44**
 compression where both ends offer it, else **V.42bis**. Text crosses many times
 faster than the line rate — a repetitive screen that takes 25 s at V.22's 1200

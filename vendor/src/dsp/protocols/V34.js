@@ -10,7 +10,8 @@
  * `leastSquares`), the raw S-to-S̄ detector (`_rawSbar`) and the reuse of the
  * solved equaliser in a later burst (`_eqFromSolved`) are ported from BinModem
  * <https://github.com/CasualArclamp/BinModem>, crates/datapump/src/v34/
- * receiver.rs (the hunt, `solve_known`, `reacquire`), at commit
+ * receiver.rs (the hunt, `solve_known`, `reacquire`), and the transmit
+ * pre-emphasis (`emphasisDb`, `emphasisFilter`) from qam.rs, at commit
  * 623f935e28fe6de3a8a4f41492feb46e1bb86c3a of <https://github.com/synexo/BinModem>.
  * Copyright the BinModem authors; GPL-3.0-or-later. See NOTICE.
  */
@@ -2760,19 +2761,7 @@ class V34 extends EventEmitter {
     if (!info1) { this.phase2Incomplete = true; return; }
     // V.34's own INFO1 names the symbol rate; take it before anything below reads
     // BAUD. V.90's profile has its own reading and keeps its configuration.
-    if (!this._p2Profile.settle) {
-      const idx = this.role === 'answer' ? P2.SYMBOL_RATES.indexOf(p2.chosenRate)
-                                         : info1.answerToCallSymbolRate;
-      this._useSymbolRate(P2.SYMBOL_RATES[idx]);
-      // §5.4 / Tables 15 and 16: what the far receiver asked of this transmitter —
-      // the pre-emphasis filter for the symbol rate it will run and the power
-      // reduction (bits 12:14). The answer modem's are in INFO1c, per symbol rate;
-      // the call modem's in INFO1a. A real Conexant asked for index 2, which this
-      // end did not use to send.
-      const rate = P2.SYMBOL_RATES[idx];
-      this._setTxShaping(this.role === 'answer' ? info1[`preEmphasis${rate}`] : info1.preEmphasis,
-                         info1.minPowerReduction || 0);
-    }
+    if (!this._p2Profile.settle) this._settleSymbolRate(p2, info1);
     // §10.1.3.5 and Tables 15/16 bits 18:24: each modem declares the length of the
     // MD IT will transmit, in 35 ms increments, in its OWN INFO1. So this modem's
     // MD comes from the sequence it sent and the peer's is what it should expect to
@@ -2788,15 +2777,53 @@ class V34 extends EventEmitter {
     // so what the sequence SELECTS is the profile's to read. MD above is not: both
     // tables put it at 18:24, in 35 ms increments, and mean the same thing by it.
     if (this._p2Profile.settle) { this._p2Profile.settle(p2, info1); return; }
-    // Table 16 bits 34:39 name both directions. The answer modem chose them and
-    // knows its own choice; the call modem reads them out of INFO1a.
-    const idx = this.role === 'answer' ? P2.SYMBOL_RATES.indexOf(p2.chosenRate)
-                                       : info1.answerToCallSymbolRate;
+    this._noteSymbolRate(p2, info1);
+  }
+
+  /** Table 16 bits 34:39: the answer modem's choice, which the call modem reads out of INFO1a. */
+  _symbolRateIndex(p2, info1) {
+    return this.role === 'answer' ? P2.SYMBOL_RATES.indexOf(p2.chosenRate) : info1.answerToCallSymbolRate;
+  }
+
+  _settleSymbolRate(p2, info1) {
+    const idx = this._symbolRateIndex(p2, info1);
+    this._useSymbolRate(P2.SYMBOL_RATES[idx]);
+    // §5.4 / Tables 15 and 16: the pre-emphasis filter and power reduction (bits
+    // 12:14) the far receiver asked of this transmitter — the answer modem's in
+    // INFO1c per symbol rate, the call modem's in INFO1a.
     const rate = P2.SYMBOL_RATES[idx];
+    this._setTxShaping(this.role === 'answer' ? info1[`preEmphasis${rate}`] : info1.preEmphasis,
+                       info1.minPowerReduction || 0);
+  }
+
+  _noteSymbolRate(p2, info1) {
+    const rate = P2.SYMBOL_RATES[this._symbolRateIndex(p2, info1)];
     this.negotiatedSymbolRate = rate === undefined ? null : rate;
     if (rate !== undefined && rate !== CFG.sRate) {
       this.rateMismatch = `INFO1 selected ${rate} baud; this build has no front end for it`;
     }
+  }
+
+  /**
+   * §9.2.1.1.8/V.90: an INFO1a whose bits 37:39 are 0–5 asks for V.34, and the
+   * digital modem "shall proceed in accordance with 11.3.1.1/V.34 assuming the role
+   * of a call modem". Its Phase 2 already was the call modem's (tone B, INFO0d's
+   * V.34 half, INFO1d = INFO1c), so this instance carries on from Phase 3 as a plain
+   * V.34 caller, with INFO1a read as Table 16, whose frame it shares.
+   */
+  fallBackToCallModem(v34Info1) {
+    const p2 = this._p2;
+    this.role = 'originate';
+    this._v90Up = false; this._noRetrain = false; this._onStartupTimeout = null; this._rtw = null;
+    this._phase2Only = false; this._p4 = null; this._renegInData = false;
+    this._p2Profile = { ...this._defaultPhase2Profile('toneB'), peerInfo0: this._p2Profile.peerInfo0 };
+    p2.peerInfo1 = v34Info1;
+    this._settleSymbolRate(p2, v34Info1);
+    this._mdSymbols = Math.round((p2.myMdLength || 0) * 0.035 * BAUD);
+    this.peerMdSymbols = Math.round((v34Info1.mdLength || 0) * 0.035 * BAUD);
+    this._noteSymbolRate(p2, v34Info1);
+    this._connectQ = this._buildConnectScript(this.role);
+    this._connectQ = this._connectQ.filter((st) => st.kind !== 'phase2');
   }
 
   /**

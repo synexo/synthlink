@@ -89,7 +89,7 @@ const WHATSNEW_SEEN_ALL = 1e9;
   // default dpr 1 every quantity in it is a whole number and the test would
   // pass against code that gives a CSS pixel away.
   async function boot(query, { prefs, viewport, dpr, directory, answerConnected, clientId, session,
-                                altfonts, simModem, statusBusy, simulate, touch } = {}) {
+                                altfonts, simModem, statusBusy, simulate, touch, sipDials } = {}) {
     const ctx = await b.newContext({ viewport: viewport || { width: 1100, height: 700 },
                                      ...(dpr ? { deviceScaleFactor: dpr } : {}),
                                      // `touch` is for the swipe section: the Touch
@@ -167,6 +167,9 @@ const WHATSNEW_SEEN_ALL = 1e9;
         let body = ext === 'html' ? site.apply(fs.readFileSync(p, 'utf8')) : fs.readFileSync(p);
         if (clientId && ext === 'html') {
           body = body.replace(/(<meta name="google-client-id" content=")[^"]*/, `$1${clientId}`);
+        }
+        if (sipDials && ext === 'html') {
+          body = body.replace(/(<meta name="app-sip-dials" content=")[^"]*/, '$11');
         }
         return route.fulfill({ contentType: type, body });
       }
@@ -2323,10 +2326,14 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await page.dispatchEvent('#hostport', 'change');
     await page.click('#dial');
     await page.waitForTimeout(600);
-    const sent = await page.evaluate(() => (window.__sent || [])
+    const sentNow = () => page.evaluate(() => (window.__sent || [])
       .map((s) => { try { return JSON.parse(s); } catch (_) { return null; } }).filter(Boolean));
+    ok(!(await sentNow()).some((m) => m.type === 'dial'), 'dial tone and its touch tones come before the SIP dial');
+    let sent = [];
+    for (let i = 0; i < 40 && !sent.some((m) => m.type === 'dial'); i++) { await page.waitForTimeout(150); sent = await sentNow(); }
     const dial = sent.find((m) => m.type === 'dial');
     eq(dial && [dial.host, dial.link], [DS, 'data'], 'the dial message carries the whole string, on a data link');
+    eq(dial && dial.audio, 'connect', "it asks for the call's audio until CONNECT (the speaker on Auto)");
     ok(!sent.some((m) => m.type === 'resolve' || m.type === 'offhook'), 'no lookup and no modem off-hook for it');
     const stored = await page.evaluate((k) => localStorage.getItem(k) || '', PREFS_KEY);
     ok(stored.includes('sip:18005551234@sip.example.net') && !stored.includes('Pw-uitest-1'),
@@ -2335,7 +2342,17 @@ const WHATSNEW_SEEN_ALL = 1e9;
     await page.waitForTimeout(200);
     ok(/SIP — connected \(V34 31200\)/.test(await page.evaluate(() => document.getElementById('status').textContent)),
        "CONNECT names the far modems' protocol and rate");
-    await page.evaluate(() => window.__ws.onmessage({ data: new Uint8Array([0x4f, 0x4b]).buffer }));
+    // Frames down are tagged: a board polling for an upload (GGG) raises its toast
+    // as payload (tag 0), and the same octets as the call's audio (tag 1) do not.
+    const polled = () => page.evaluate(() => document.getElementById('toast').classList.contains('show')
+      && /waiting/i.test(document.getElementById('toast').textContent));
+    await page.evaluate(() => window.__ws.onmessage({ data: JSON.stringify({ type: 'sipAudio', law: 'PCMU' }) }));
+    await page.evaluate(() => window.__ws.onmessage({ data: Uint8Array.of(1, 0x47, 0x47, 0x47).buffer }));
+    await page.waitForTimeout(100);
+    eq(await polled(), false, "a tag-1 frame is the call's audio, not the board's bytes");
+    await page.evaluate(() => window.__ws.onmessage({ data: Uint8Array.of(0, 0x47, 0x47, 0x47).buffer }));
+    await page.waitForTimeout(100);
+    eq(await polled(), true, "a tag-0 frame is the board's bytes");
     await ctx.close();
   }
   {
@@ -2345,10 +2362,83 @@ const WHATSNEW_SEEN_ALL = 1e9;
       dest: { host: 'sip:18005551234@sip.example.net;user=acct', port: 'sip' } } });
     await page.waitForTimeout(400);
     await page.click('#dial');
-    await page.waitForTimeout(600);
-    const dial = await page.evaluate(() => (window.__sent || [])
-      .map((s) => { try { return JSON.parse(s); } catch (_) { return null; } }).filter(Boolean).find((m) => m.type === 'dial'));
+    const find = (t) => page.evaluate((t) => (window.__sent || [])
+      .map((s) => { try { return JSON.parse(s); } catch (_) { return null; } }).filter(Boolean).find((m) => m.type === t), t);
+    let dial = null;
+    for (let i = 0; i < 40 && !dial; i++) { await page.waitForTimeout(150); dial = await find('dial'); }
     eq(dial && dial.host, 'sip:18005551234@sip.example.net;user=acct', 'a remembered SIP destination redials without a password');
+    await ctx.close();
+  }
+  {
+    // No digits in the number: the touch tones are the host's address, asked of
+    // the server, and the dial follows its answer.
+    const { ctx, page } = await boot('', { prefs: { welcomeDismissed: true, manualMode: true,
+      dest: { host: 'sip:modem@sip.example.net', port: 'sip' } } });
+    await page.waitForTimeout(400);
+    await page.click('#dial');
+    const find = (t) => page.evaluate((t) => (window.__sent || [])
+      .map((s) => { try { return JSON.parse(s); } catch (_) { return null; } }).filter(Boolean).find((m) => m.type === t), t);
+    let asked = null;
+    for (let i = 0; i < 20 && !asked; i++) { await page.waitForTimeout(100); asked = await find('resolve'); }
+    eq(asked && asked.host, 'sip.example.net', "a number without digits asks the server for the host's address");
+    ok(!(await find('dial')), 'and does not dial before the answer');
+    await page.evaluate(() => window.__ws.onmessage({ data: JSON.stringify({ type: 'resolved', host: 'sip.example.net', ip: '192.0.2.7' }) }));
+    let dial = null;
+    for (let i = 0; i < 40 && !dial; i++) { await page.waitForTimeout(150); dial = await find('dial'); }
+    eq(dial && [dial.host, dial.link], ['sip:modem@sip.example.net', 'data'], 'then dials the whole string after its touch tones');
+    await ctx.close();
+  }
+  {
+    // The dial-string helper: offered only where the site takes web sip: dials;
+    // its fields become the whole string in the manual field, and it never dials.
+    console.log('\n── the SIP dial-string helper');
+    const vis = (page, id) => page.evaluate((i) => !document.getElementById(i).hidden, id);
+    {
+      const { ctx, page } = await boot('', { prefs: { welcomeDismissed: true } });
+      await page.waitForTimeout(300);
+      await page.click('#bbslabel');
+      eq(await vis(page, 'bbssip'), false, 'not offered where the site does not take sip: dials');
+      await ctx.close();
+    }
+    const { ctx, page } = await boot('', { prefs: { welcomeDismissed: true }, sipDials: true });
+    await page.waitForTimeout(300);
+    await page.click('#bbslabel');
+    eq(await vis(page, 'bbssip'), true, 'offered where it does');
+    await page.click('#bbssip');
+    eq([await vis(page, 'bbssipview'), await vis(page, 'bbsactions')], [true, false], 'it swaps in over the actions');
+    const useOff = () => page.evaluate(() => document.getElementById('sipuse').disabled);
+    eq(await useOff(), true, 'Use is off with no number or server');
+    await page.fill('#sipnumber', '18005551234');
+    await page.fill('#siphost', 'Sip.Example.net');
+    await page.fill('#sipport', '5080');
+    await page.fill('#sippass', 'Pw-helper-1');
+    eq(await useOff(), true, 'a password with no account is refused');
+    await page.fill('#sipuser', 'acct');
+    await page.fill('#sipproxy', 'not_a host');
+    eq(await useOff(), true, 'a proxy that is not a host name is refused');
+    await page.fill('#sipproxy', 'proxy.example.net:5070');
+    await page.check('#siptcp');
+    eq(await useOff(), false, 'Use is on once the string parses');
+    const shown = await page.evaluate(() => document.getElementById('sipshown').value);
+    eq(shown, 'sip:18005551234@sip.example.net:5080;user=acct;proxy=proxy.example.net:5070;tcp',
+       'the preview is the string without its password');
+    await page.click('#sipuse');
+    await page.waitForTimeout(100);
+    const WANT = 'sip:18005551234@sip.example.net:5080;user=acct;pass=Pw-helper-1;proxy=proxy.example.net:5070;tcp';
+    eq(await page.evaluate(() => [document.getElementById('hostport').value, !document.getElementById('hostport').hidden,
+                                  document.getElementById('host').value, document.getElementById('bbsmodal').hidden]),
+       [WANT, true, WANT, true], 'Use puts the whole string in the manual field and closes the panel');
+    ok(!(await page.evaluate(() => (window.__sent || []).some((x) => /"dial"/.test(x)))), 'and does not dial');
+    // Opened again, it starts from that destination, password included but hidden.
+    await page.click('#bbslabel');
+    await page.click('#bbssip');
+    eq(await page.evaluate(() => ['sipnumber', 'siphost', 'sipport', 'sipuser', 'sippass', 'sipproxy']
+      .map((i) => document.getElementById(i).value).concat(document.getElementById('siptcp').checked)),
+       ['18005551234', 'sip.example.net', '5080', 'acct', 'Pw-helper-1', 'proxy.example.net:5070', true],
+       'reopened, it is filled from the current sip: destination');
+    await page.click('#sipback');
+    eq([await vis(page, 'bbssipview'), await vis(page, 'bbsactions')], [false, true], 'Back returns to the actions');
+    await ctx.close();
   }
 
   // ── …including the board the dropdown was ALREADY showing ──────────────────
@@ -2627,8 +2717,8 @@ const WHATSNEW_SEEN_ALL = 1e9;
         .find((m) => m && m.type === 'dial') || null);
     }
     const want = site.webCallDefaults(proto);
-    eq(dial && { v8: dial.v8, v42: dial.v42 }, want,
-       `a ${proto} dial names the site's V.8 / V.42 for it`);
+    eq(dial && { v8: dial.v8, v42: dial.v42, comp: dial.comp }, want,
+       `a ${proto} dial names the site's V.8 / V.42 / compression for it`);
     await ctx.close();
   }
 

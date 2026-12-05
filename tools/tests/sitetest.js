@@ -279,18 +279,19 @@ withConfig(JSON.stringify({ blockedPorts: 'nope' }), (site) => {
 // ── Web calls: which protocols start without V.8, run without V.42 ─────────
 withConfig('{}', (site) => {
   const d = (p) => JSON.stringify(site.webCallDefaults(p));
-  eq(d('V22bis'), '{"v8":false,"v42":false}', 'default: V.22bis starts without V.8 and runs without V.42');
-  eq(d('V32bis'), '{"v8":true,"v42":true}', 'default: V.32bis negotiates through V.8, with V.42');
-  eq(d('V34'), '{"v8":true,"v42":true}', 'default: V.34 runs both');
-  eq(d('V90'), '{"v8":true,"v42":true}', 'default: V.90 runs both');
+  eq(d('V22bis'), '{"v8":false,"v42":false,"comp":false}', 'default: V.22bis starts without V.8 and runs without V.42');
+  eq(d('V32bis'), '{"v8":true,"v42":true,"comp":true}', 'default: V.32bis negotiates through V.8, with V.42 and compression');
+  eq(d('V34'), '{"v8":true,"v42":true,"comp":true}', 'default: V.34 runs all three');
+  eq(d('V90'), '{"v8":true,"v42":true,"comp":true}', 'default: V.90 runs all three');
   eq(site.tokens().WEBSKIPV8, 'Bell103,V21,V22,V22bis,V23', 'the page is served the V.8 list');
   eq(site.tokens().WEBSKIPV42, 'Bell103,V21,V22,V22bis,V23', 'and the V.42 list');
+  eq(site.tokens().WEBSKIPCOMP, 'Bell103,V21,V22,V22bis,V23', 'and the compression list, the V.42 list by default');
 });
 withConfig(JSON.stringify({ webSkipV8Protocols: ['v22BIS', 'V22bis'], webSkipV42Protocols: [] }), (site) => {
   eq(site.fatal(), null, 'case is free in a protocol list');
   eq(site.tokens().WEBSKIPV8, 'V22bis', 'and is served in one spelling, once');
-  eq(JSON.stringify(site.webCallDefaults('V22bis')), '{"v8":false,"v42":true}', 'an empty V.42 list runs V.42 everywhere');
-  eq(JSON.stringify(site.webCallDefaults('V21')), '{"v8":true,"v42":true}', 'and a protocol off the V.8 list keeps V.8');
+  eq(JSON.stringify(site.webCallDefaults('V22bis')), '{"v8":false,"v42":true,"comp":false}', 'an empty V.42 list runs V.42 everywhere');
+  eq(JSON.stringify(site.webCallDefaults('V21')), '{"v8":true,"v42":true,"comp":false}', 'and a protocol off the V.8 list keeps V.8');
 });
 withConfig(JSON.stringify({ webSkipV8Protocols: ['V22bis', 'V92'] }), (site) => {
   ok(/webSkipV8Protocols/.test(site.fatal() || '') && /V92/.test(site.fatal() || ''),
@@ -308,6 +309,15 @@ withConfig(JSON.stringify({ webSkipV42Protocols: ['V34', 'V90'] }), (site) => {
 });
 withConfig(JSON.stringify({ webSkipV42Protocols: 'V34' }), (site) => {
   ok(/webSkipV42Protocols/.test(site.fatal() || ''), 'a list that is not a list is fatal');
+});
+withConfig(JSON.stringify({ webSkipCompressionProtocols: ['v32', 'V32bis'] }), (site) => {
+  eq(site.fatal(), null, 'compression can be off for V.32 and V.32bis');
+  eq(JSON.stringify(site.webCallDefaults('V32bis')), '{"v8":true,"v42":true,"comp":false}', 'V.32bis then runs V.42 without compression');
+  eq(JSON.stringify(site.webCallDefaults('V34')), '{"v8":true,"v42":true,"comp":true}', 'and a protocol off the list keeps it');
+  eq(site.tokens().WEBSKIPCOMP, 'V32,V32bis', 'served in one spelling');
+});
+withConfig(JSON.stringify({ webSkipCompressionProtocols: ['V33'] }), (site) => {
+  ok(/webSkipCompressionProtocols/.test(site.fatal() || '') && /V33/.test(site.fatal() || ''), 'an unknown protocol in the compression list is fatal');
 });
 
 withConfig(JSON.stringify({ requireListedForAllDials: 'yes' }), (site) => {

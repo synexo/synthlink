@@ -15,6 +15,361 @@ digest. When sessions move there, condense them the same way.
 
 ---
 
+## Session — SIP 4a and 5, then shrinking the test suite (m38)
+
+Asked: SIP.md's 4a (a simulated dial before a SIP board's audio) and 5 (REGISTER),
+then HANDOFF's tier 1, while the owner runs m37's real-modem battery.
+
+- 4a: a SIP dial now starts dial tone like a modem call; the number's digits are
+  dialled as DTMF, or with none the host's address (the server's `resolve`, used
+  only for its digits; a refusal still dials, as the server's own SIP dial decides).
+  No synthetic ringback: the SIP call carries its own. The dial message goes out
+  after the tones, so uitest waits for it instead of 600 ms, and adds the no-digit
+  case (resolve, then dial).
+- 5: lib/sip/register.js, `sipRegister` naming saved accounts (one place for the
+  login). The registrar's grant rules the refresh (80 %); behind NAT the Via's
+  received/rport is registered again unless sipPublicHost is set; a UDP CRLF every
+  25 s holds the mapping; Expires 0 at stop. All callers through a registrar come
+  from its proxy, so the per-source limit keys on their From there. SipBoard's
+  first-hop resolution moved to `resolveHop` for both. Not tried on a real account.
+- Test suite: run-tests.js runs the SOLO set (real time, browser, listener, scratch
+  config) serially beside a pool of min(4, CPUs − 2): 28 → 17.7 min, 92 of 93 on the
+  first run; 14.0 min, 91 of 91, after the slowest solo harnesses, none losing an assertion: v8-skip-check's
+  batches became one four-wide pool (173 → 104 s); v34-phase2-recovery runs three
+  calls at once, each ~15 % of a CPU (144 → 48 s); lost-carrier-check's real-time
+  FSK calls each in a process, all at once (131 → 38 s; in one process they share
+  state and fail); sip-server-check's capped account has 30 s, not 60 (setup change:
+  the cap counts from the INVITE, so 15 s cut it before V.32bis trained; 172 →
+  144 s). v34-shell-check and v34-trellis-check tested their own copies, written
+  before V34Mapper; v34-map-check's round trip and v34-encoder-vector-check hold the
+  shipped code. v32bistest's falls at 40 s. Folding check families was dropped: one
+  file is one process, and they take seconds.
+- The first parallel run's one failure, v8-skip-check's automode against V.22
+  without V.8 (neither end up in 30 s), never came back in 72 runs alone or loaded.
+
+---
+
+## Session — outbound 04 worked around: fall back, never collapse (m36)
+
+Asked: outbound 04 must be resolved or worked around this turn, with V.42 as a
+stream and a no-compression list queued beside it.
+
+- The bulk matrix (2026-12-04_21-03-22) settled what the Conexant does: after V.8 it
+  cannot read our 14 400, with or without V.42, mirror or not, unforced (AT&F) too;
+  without V.8 82 kB crossed clean; 9600 (call 05, 840/840 lines) and 12 000 hold. It
+  either asks §8 R4 [4800, 7200, 9600] (calls 2, 09, 10) or retrains every ~10 s
+  (08, 15, 16), deaf again after each retrain at 14 400. Its cause stays unknown;
+  the owner's call: fall back to 12 000 or 9600 rather than chase 14 400.
+  Every no-V.42 bulk run had one 0.8–1.3 s RTP stall 2.3–2.55 s in (late packets,
+  a reprime), never in V.42 calls or on localhost: the rig's, cause unknown.
+- V32bis.js: R4 heard as responder caps our rates to what it names (a later R4
+  higher lifts the cap from the configured set); a retrain within STEP_WINDOW = 20 s
+  of reaching data (first or after a retrain), or a stalled one, drops the top rate
+  (4800 kept). Not for 'asked', 'unsatisfactory' (it filters itself) or
+  'renegotiation' (a broken §8 says nothing of the line; with it the lost-R5 case
+  landed at 7200, not the 9600 asked). "Let the far end lead" dropped: in call 2 the
+  Conexant never led a retrain in 30 s.
+- The test that showed the real hole: a far end deaf to 14 400 deterministically
+  (noise only while we send 14 400) never retrained again after the first. The
+  answerer missed the caller's S in the noise but heard its R2; R1 ends only on S,
+  so it sent R1 for good while the caller sent R2, and every repeated sequence reset
+  the other's stall clock (`_retrainProgress` on any hit). Fixed in V32bis.js and
+  V32.js: R1 also ends on R2 (it follows the S), and only a new stage (R1/R2/R3
+  first heard) is progress. Now: 12 000 in 2 s, 24/27 lines. Controls: no step down
+  19 retrains and nothing through; R1 on S alone 10 stuck retrains. The earlier
+  random-noise version (0.014, 0.02) sat at the margin and 14 400 sometimes held:
+  replaced.
+- V.42 as a stream: Stack queues the terminal's writes raw and compresses at
+  transmit time, about a frame ahead of LAPM, 512 characters at a time, flushing only
+  when nothing waits; Lapm cuts each I frame to N401 from one queue. Compressing in
+  send() flushed the first frame byte by byte (161 octets against 68): moved to
+  nextBit. Agreed N401/k were never applied to LAPM; now the smaller of both
+  directions (we offer 128/15, so only a far end asking less changes anything).
+  ec-check's three reject tests built five frames from five 1-byte writes; their
+  setup now uses N401 = 1 (assertions unchanged).
+- `webSkipCompressionProtocols` (lib/site.js, served as WEBSKIPCOMP, the dial's
+  `comp`, ModemLeg/outbound's `comp`, server's `noComp` log, main.js's AT+DS=0 /
+  AT+DS44=0). sitetest and directtest expect the new `comp` field.
+- HANDOFF's forward list cut from ~55 items to ~25 at the owner's request. Removed:
+  the 2026-12-03 runs' four fixes to confirm (V.32bis acquiring on TRN's A/C,
+  V.23's centre vote, the V.23 probe, V.34's J deadline at 433 ms; every battery
+  since, m24 to m32, ran those rows); V.22 `/bye` held 8.7 s (degraded 09, the
+  line's); an early V.90 call that lost its upstream 0.3 s in (nothing to act on);
+  mismatched SynthLink ends (only an old cached page); our §8 responder answering a
+  continuing R4 (speculative, not outbound 04's cause); V.32bis against a real
+  V.32-only modem (none will be to hand; v32bistest holds Table 5's Note 1). An
+  offset clock for V.90 went to "decided, not doing". Merged: the three V.34-at-3429
+  items, the two libv90 analogue V.90 items, the four bm-wan OPEN items, and the
+  rerun-only items (long round trips, V.90 through loss, the simulated-internet
+  ATA settings, automode, outbound 04) into one "the next full battery confirms".
+  Their run-by-run history (limits runs 2026-12-02 m9–m11, the 017/019 V.90 loss
+  captures, replays 063/022 for the canceller's reach) is in the sessions below
+  and DEVLOG_HISTORICAL.md.
+- Then, the suite being too long: bm-wan's OPEN scenarios deleted (v90-in,
+  v90-hybrid, v90-rough: libv90modem's analogue V.90 makes no constellation from our
+  DIL/TRN2d, `V90A_ERR_RATE`; v34-rough: 80 ms jitter past our 60 ms buffer, which
+  passes at 120; v34-long, v90-long: 512 kB written at once moved nothing, 256 kB
+  did). They ran only by name. The rerun-only list dropped too (read from whichever
+  battery runs next), and the test-suite cleanup moved to the top of Forward.
+- The owner confirmed ATASCII and PETSCII 40 against real boards: both removed from
+  the owner's list, with their notes (ATASCII's 80-column XEP80 mode not started;
+  SyncTERM's PETSCII start attributes, C64 0x6E and C128 0xBD against our 15). D-Modem
+  as a test peer moved to "decided, not doing".
+  Drive sync across two devices and the blank-terminal repaint also confirmed by the
+  owner; telephony impairments (jitter-buffer slips, a codec waveform at our end)
+  dropped: no SIP path seen has either.
+- Reviewed every protocol against BinModem at 623f935 (no code changed). Ours is
+  at parity or ahead: V.22bis has §6.4 retrain (BinModem none), V.23 (BinModem
+  none); V.32/V.32bis's unsatisfactory drop matches its `stop_offering` (every
+  rate whose room the error does not fit), with R1/stall patience and resync;
+  V.34 renegotiates down on a marginal line, up after, and steps a symbol rate
+  down on its own, where BinModem renegotiates only when asked; both read MP Type 1
+  and send Type 0; V.90's line watch and renegotiation match; V.42/V.42bis/V.44 are
+  its port. Its automode is V.8 plus V.8bis (decided against). Differences: it ends
+  a call whose start-up goes a minute without data (ours keeps retrying while
+  carrier stands: Forward 7); its V.90 analogue modem chooses a spectral-shaping
+  request from its equaliser's residue (for transformer and filter roll-off, which
+  a SIP path has not: not worth it); its V.34 Phase 3/4 receiver resyncs (folded
+  into the resync item).
+
+---
+
+## Session — outbound 04 after m32: "is it our SIP or audio?" (m34–m35)
+
+Asked: the owner's line is a 3 ft cable to the ATA, so is the Conexant receiving us
+badly because of our SIP or audio? Checked against all 36 V.32bis captures of 12-04.
+
+- Our transmit, offline: tx.wav of the failed V.8 call fed to our answer receiver
+  (its echo canceller off, jumped to our S once it sends R1) trains and reads data
+  at 0.06 of spacing, as call 13's does. R2 and E (rate words hooked in replay) are
+  bit-identical with and without V.8.
+- The path: the ATA's echo of our TRN (cross-correlation where the Conexant is
+  silent) is 175-185 ms round trip after V.8 and 165-185 without. RTP clean, 1 ppm.
+  The slip is 0.664 of an 8 kHz sample; a packet path moves whole samples.
+- Start-up: our CC follows its CA by 26-27 ms in every call (64T). Its next reversal
+  follows our CC by 330-342 ms after V.8, 193-214 without (path + 64T): a fixed
+  extra ~135 ms of its own. Our NT and S grow with it (S 456 ms against 320), and
+  V.32 §5.4.2's wait of MT on S leaves it the same 256T of S either way. Rejected as
+  the cause. Our CC ends 220-330 ms before its TRN: the overlap theory is out too.
+- The split that holds: slip on every V.8 call, on no call without V.8 (incl. the
+  13-45-45 run's 05-07, automode off, 14 400 LAPM). Every V.8 call at 14 400 (6) had
+  no XID answered; in call 2 the Conexant stayed in data through our R5 and five
+  retrain AAs. AT#UD's noise field read 0x14 (-20 dBm) in call 1 against 0x23.
+- Built `tools/sip/slipmirror.js` + `dial.js --v32-mirror ±1`: our transmit runs
+  through a 16-sample windowed-sinc delay from V.32bis's start, stepped by each dt
+  our resync takes. Gain flat to 0.02 dB; replay fires at 9.96 s (+0.664). A test,
+  not a fix, until a real run says which sign.
+- Asked for a minute of bulk data, V.8 against not, V.42 on and off (V.42 hides
+  damage), with the mirror as a column: `dial.js --bulk s` and test-outbound's
+  `-Parts bulk`. Lines are `B` + six digits + 56 printable characters (no '/', which
+  is EchoLine's command, no '+'), regenerated from the number to check, paced at 95%
+  of the line rate so the echo never queues at the Conexant (no flow control without
+  V.42). On localhost against answer.js: no V.42 420/420 at once; V.42 76/420 at
+  100 bytes/s. answer.js received all 27 300 bytes and echoed 5739: EchoLine wrote
+  each echoed byte as its own dsp.write, our LAPM made each a frame, and k = 15 a
+  round trip did the rest. EchoLine now batches up to 256 bytes a write: 420/420.
+  Our LAPM's frame-per-write joined the V.44 transparent-mode item in HANDOFF: one
+  cause, data taken per write rather than as a stream.
+
+---
+
+## Session — outbound 04 found: the Conexant's clock slip, and a resync (m29–m32)
+
+Asked: fix outbound 04 (V.8 ladder to a V.32bis answerer) and 13 (our V.32bis without
+V.8 to ANSam), on the premise that the modem is good and the bug is ours. m29–m31 added
+test-outbound cases (the V.32 ladder; 04 capped at 12 000 and 9600; `-Repeat`) and
+dial.js `--v32-trn N` with `test-trn.ps1`, an A/B of our start-up TRN from 8192 down to
+1280.
+
+**Found.** About 165 symbols after the Conexant's E, in every outbound V.8 call at every
+rate, its signal steps by 0.664 samples, with the phase of a pure delay: one sample of a
+12 kHz clock (5 a symbol). Our timing loop, second order and tuned for drift, rang for
+about a second (±250 ppm). At 14 400 that went unsatisfactory and retrained, which the
+Conexant then mishandled (04); at 12 000 and 9600 V.42 retransmits carried it. The TRN
+runs (14 calls) show the same step at every TRN length, so TRN was not the cause:
+8192, 6144 and 4096 passed at 12 000; 3072 and shorter failed V.42. The NT of 860–884 T
+against ~570 without V.8 is real but harmless (V.32 passes with it).
+
+**Rejected.** Equaliser gear boosts (MAX 16–64) wandered at 12 000. Freezing nothing and
+resyncing (the first prototype) re-diverged: the loops learnt the garbage. The ATA was
+ruled out by the owner's config (all processing off) and by the step's own shape.
+
+**Built.** `Resync.js`, BinModem's `qam/resync.rs` adapted, run by V32bis.js in data.
+The prototype took 110–140 ms in one call. The job shares the coarse timings'
+matched-filter reads, builds its nearest-point grid lazily, uses 3° coarse phase steps
+with a finer pass, and is budgeted per symbol with a carried credit, its units
+calibrated to about a nanosecond. The worst receive block during a search is 9.0 ms;
+start-up's is 11.6. Buffer trimming holds back to the loss while a search is pending:
+a fixed KEEP let the slower job's window be trimmed (dt 0.651 for 0.664). The first
+version took the loss window's phase, which was about 30° stale by the time it was
+applied, and needed a second resync. Reading the phase again from the newest 64
+symbols made it one. While lost, the unsatisfactory measure still runs, or repeated
+failed searches would have held off a retrain for good. Acceptance is 0.1 of a spacing:
+0.2 took a 0.53 fit at 9600, and real fits read 0.03–0.06 of a spacing. `v32bistest`:
+a 0.625-sample step and a −1.4-sample slip lose 3–4 lines and no retrain; the control
+without the resync loses 16; a clean line takes no resync.
+
+**A replay trap.** The first test filter switched on with 16 samples of latency, itself
+a step (−0.67 mod a symbol), and the resync duly fixed it. After a better decode the
+replay's transmit parts from tx.wav, and the recording then carries the echo of the old
+transmit. The errors that follow are the replay's: a preload feeding the canceller
+tx.wav held the 9600 call at 0.07 to the end.
+
+**m32 on the real modem.** 13 of 14: 04 1/2 at 14 400, the V.32 ladder 4/4, capped
+12 000 and 9600 4/4, 13 4/4. The slip was caught every time. The loss (04 call 2) is a
+§8 renegotiation the Conexant asked for about 7 s into data, as it also did in call 1,
+and then never heard our R5. Our responder is §8.2's to the letter, checked against
+the Recommendation's text (`tools/datasource/`). With the resync off from 15 s the
+replay ends the same way, so the resync is not the cause. The renegotiation itself
+says the Conexant's reception of our 14 400 degrades in the V.8 path: the NT item.
+
+**The suite, reviewed.** Default run 24.8 min, `--full` about 60 plus bm-wan's 35.
+- bm-wan could only time out under `--full`: the runner killed everything at 600 s. Its
+  own limit is now 3000 s (`LIMIT_S`).
+- boxjointest passed in 0.0 s without running: it looked only for playwright-core,
+  printed "skipping" and exited 0. That is neither the runner's SKIP nor a pass. Now
+  it finds Playwright as uitest does (39 checks run), or says "needs Playwright".
+  sinktest likewise.
+- v32bistest's two "caller that needs S" controls ran 5000 blocks (100 s of audio)
+  each. Calls are through by about 810 blocks, so the cap is 2000: 73 s to 64.
+- sip-loop-check's plain V22bis call asserted nothing V22bis:wan does not: off the
+  default list.
+- Kept, with reasons: v34-phase2-recovery's 12 cold runs (statistical by design),
+  lost-carrier-check (a cut, a timed hangup and a control per protocol, FSK in real
+  time), v8-skip-check (cold child per call).
+- Not done: a parallel pool for the lockstep harnesses (about 450 s of the default
+  run, 4 cores here). Whole-modem harnesses still meet Handshake's wall-clock timers,
+  so under contention they can turn red for no reason, which the runner's
+  one-at-a-time rule exists to prevent.
+
+---
+
+## Session — the m27 real-modem batch, read (m28)
+
+m27-check 19/19 and outbound 5/5. **The V.90 → V.34 fallback, live:** the Conexant
+asked for V.34 in INFO1a after a start-up retrain on three calls (V.90 row 2, auto
+rows 4 and 6, all across the simulated internet with loss); each went on as V.34
+(28 800, 31 200, and 12 000 by the Conexant's own MP, renegotiated up later) and
+passed. **V.32bis §8:** all three `/reneg 9600; /reneg 14400` calls passed (m24-check
+05's failure). **Outbound 04's case passed** for the first time, and showed a
+reporting fault: the call renegotiated to 12 000 at 24.4 s, during V.42 detection
+(our receiver had dropped 14 400 from its rates at 15.7 s; the Conexant's AT#UD: 26/27
+14 400 initial, 34/35 12 000 final), and our CONNECT named the 14 400 start-up ended
+on. Handshake now follows 'retrained' until V.42 settles; `v32-echo-check` renegotiates
+during detection and asserts both ends report 12 000, which the old report fails.
+**"no reply" was the script:** runtests.ps1 waited for "asked" after `/stats` (it never
+says that) and gave `/retrain` and `/reneg 24000` 10 s, where a V.90 or V.34 retrain
+holds the reply about 15 s (it arrives after the retrain, ahead of the next echo, as
+V.42 should carry it). It now waits for /stats' host line and 45 s for the others.
+
+---
+
+## Session — the m26 real-modem batch, read (m27)
+
+Asked: read m26's four runs, fix what should work and does not (not resilience to
+lines that cannot be corrected), keep every finding, then the quick forward items.
+m26: m24-check 14/15, internet 23/25, degraded 25/27, outbound 15/16.
+
+**V.90 lost on a retrain was the Conexant asking for V.34 (degraded 27, internet
+08).** After a Phase 4 retrain its INFO1a read, as Table 10, mode 5 (as Table 16:
+high carrier 1, pre-emphasis 2, max rate 12, both symbol rates 5, a V.34 INFO1a).
+§9.2.1.1.8 says the digital modem then proceeds as a V.34 call modem; ours recorded
+`phase2ModeMismatch` and sat in its gap waiting for Ja until the Conexant hung up.
+The forward list had this as "the Conexant chose V.90 each time" and "would need a
+non-standard INFO0d": wrong, it chose V.34 and only we did not follow. Now
+`V34.fallBackToCallModem` (role becomes originate, V.90's profile, Phase 4 hook and
+no-retrain flags cleared, INFO1a re-read as Table 16, the default call-modem settle,
+script `phase3` gated on J) and Handshake `_watchFallback` swap the instance in, in
+the same sample frame. Both replays: `V90 → V34`, then our Phase 3 TRN and J 2.8 s
+after INFO1a (the captures end there, the real call never had it).
+`v90-retrain-check`'s stand-in is a V.34 answerer reading INFO0d (a V.34 INFO1a's
+37:39 is its symbol rate index), V.34 at 33 600 with LAPM and text both ways; the
+control keeps V.90 and does not connect. The data-mode path (V.42 relinked) has no
+harness yet.
+
+**V.32bis §8 left our R4 on the line (m24-check 05).** replay.js now answers a
+capture's typing as answer.js did (`tools/sip/lib/EchoLine.js`, shared; `/stats`
+replies from call.log, which now logs them, or from the run's modem.txt), so the
+`/reneg 9600` call replays exactly for 60 s. Our receiver finished the renegotiation
+(far R5, E, 24T) inside one 30 ms block and cleared `_rn`; our R4, which may end only
+at a sequence boundary with `_rn && _rnPeer`, then never ended, and with `_rn` gone
+the 3 s patience never fired. Transmit stayed at 128 points while receive went to 32.
+`_rnDone` now ends §8 once both directions are in data. `v32bistest` in 40 ms blocks:
+the old ending fails at all eight timings tried, the new passes all eight.
+
+**V.32bis across the internet lost two flood lines (internet 21).** V.42 detection
+gave up (T400 750 ms) before the Conexant's ODP at 933 ms, so the call ran without
+error control. V32/V32bis expose `roundTripMs` (NT or MT), Handshake hands it to
+ErrorControl, `overARoundTrip` adds it to T400 (1035 ms on that call).
+`v32-echo-check` holds it across a 400 ms one-way line, the control without the
+round trip ending with no LAPM. Found later the same session: `overARoundTrip` also
+cut the last XID's wait from 1000 ms to the round trip, and outbound 13's replay
+showed the Conexant answering XID 380 ms after a 163 ms round trip, so SABME would
+have gone first, an order no real call had run. The wait never drops below the
+second now; outbound 04 and 13 replay identical past it.
+
+**Outbound 04 (V.8 ladder to a V.32bis answerer), read, not fixed.** replay.js now
+takes dial.js's offer from call.log ("offered V34/..."), and the call replays
+identical for its whole 49 s. Our caller's NT is 884 symbols against 576–578 on the
+same Conexant's good calls; the Conexant's second reversal comes ~310 T late, which
+points at its MT and its far-echo canceller. It answers our ODP with ADP and then
+neither XID; at 21.7 s it renegotiates to 9600 (`AT#UD` 31=1, 40=0, 52=53=0), never
+hears our R5 and sends R4 until it hangs up, while we retrain every 5 s unanswered.
+
+**Read, kept, not fixed.** Degraded 09: V.22 `/bye` held 8.7 s by the Conexant's V.42
+timer recovery after a lost frame. V.32bis data shows host stalls of 21–38 ms on the
+owner's PC; none cost a call.
+
+**Quick items.** answer.js's `/stats` lacked its host line with `--jitter` (the
+buffered tick never timed itself): one `timed()` for both paths, and
+`sip-loop-check` asserts the line. `V34Mapper.js` carries its BinModem licence
+header and `V34.js`'s names the pre-emphasis (PROVENANCE.md §6); V90Phase4's CP rule
+is checked against BinModem, not ported. `npm test` (`tools/run-tests.js`) runs every
+harness in its own process, one at a time, rebuilds the bundle for the ones that
+read it, and counts a skip as a skip.
+
+**SIP §4 items 4 and 6, while m27 waits for the real modem.** A web caller on a
+SIP board now hears the call: the dial names `audio` ('connect' on Auto, 'call' on
+Listen), server.js tags every binary frame (0 payload, 1 the far end's G.711 from
+the leg's `rx`, 2 ours from Rtp's `sent`) and sends `sipAudio` with the law, and
+stops the audio at the board's CONNECT unless asked for the whole call. main.js
+turns tags 1/2 into the scope and speaker bus. `sip-server-check` 2c2 checks the
+banner on tag 0, both directions for over 3 s, each tag a substring of what the
+board sent or heard (and tag 2 not of what it sent), and nothing after CONNECT;
+`bustest` checks the page's G.711 table against lib/sip/G711.js for every octet;
+`uitest` that a tag-1 `GGG` is not the board's upload poll and a tag-0 one is. The
+directory panel offers "SIP dial string…" where the site takes web sip: dials
+(`{{SIPDIALS}}`): number, server, port, account, password, domain, proxy and TCP
+become the whole string in the manual field, checked by `SipDial.parse` (Use stays
+off until it parses), shown without the password, never dialled by the helper.
+
+**Saved SIP accounts and listed SIP boards (the owner's decisions).** site.json
+`sipAccounts` holds accounts by name, secrets included, `toll` marked on the
+account. curated.txt takes `Name, sip:<number>[@<server>];account=<name>` or a plain
+dial string; a line with `;pass=` is dropped, since the list is served to everyone.
+An account is used only when the dial is exactly a listed line (format()'s
+spelling), so a typed `;account=` reaches nothing else; listed boards need no
+`sipUserDials`, and an inbound caller picks them from the menu. Limits per account
+(lib/sip/accounts.js): calls at once, one call's minutes, and per caller address and
+per board, answered calls and minutes over a rolling 24 h, kept on disk with a live
+call written at its whole allowance (a crash refunds nothing); a toll account must
+set the call length and both minute caps (config refused otherwise). Minutes run
+from the SIP answer, which is when a provider starts charging. SipBoard's 'close'
+is now emitted on the next tick, as a net.Socket's is: emitted at once, the
+reentrant teardown logged a limit hang-up as `remote-closed`. `sip-server-check`
+2i: unlisted account refused without contacting the board; listed board with user
+dials off; the ledger on disk and read back after a reset; per-caller and per-board
+call caps with the reason shown; an inbound caller through the menu; a one-minute
+account hung up at its limit (END `sip-time-limit`).
+Then, for the owner's two cases (a free sip2sip.info line, two calls at once, no
+time limits; a paid one, spend capped): `perSourceConcurrent` and
+`perSourceCallsPerHour` (every attempt, answered or not: spam rings a board without
+it answering) and the account-wide `callsPerDay`/`minutesPerDay` (the spend cap; a
+toll account must set it). An unanswered attempt now stays in the record. The
+sip2sip account resolves to exactly what the owner's ATDT string dials (checked).
+
+---
+
 ## Session — the m25 real-modem batch, read (m26)
 
 Asked: read m25's batch (m24-check 7/7, internet 24/25, outbound 15/16, degraded

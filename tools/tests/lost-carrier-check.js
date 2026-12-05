@@ -48,16 +48,32 @@ async function call(proto, { gap = Infinity, live = false, secs = 9, before = nu
   return { up, lost, rx, cutAt };
 }
 
-(async () => {
-  for (const [proto, live, lossDb] of [['V22', false], ['V22bis', false], ['V32', false], ['V32bis', false],
-                                       ['V21', true], ['Bell103', true], ['V23', true]]) {
+function inChild(proto, o) {
+  return new Promise((resolve) => {
+    const child = require('child_process').fork(__filename, [], { env: { ...process.env, LC_CHILD: JSON.stringify([proto, o]) }, silent: true });
+    let r = { up: {}, lost: {}, rx: { o: '', a: '' }, cutAt: null };
+    child.on('message', (m) => { r = m; });
+    child.on('exit', () => resolve(r));
+  });
+}
+
+if (process.env.LC_CHILD) {
+  const [proto, o] = JSON.parse(process.env.LC_CHILD);
+  call(proto, o).then((r) => process.send(r, () => process.exit(0)));
+} else (async () => {
+  // The real-time FSK calls mostly wait on their timers: all at once, a process each.
+  const PROTOS = [['V22', false], ['V22bis', false], ['V32', false], ['V32bis', false], ['V21', true], ['Bell103', true], ['V23', true]];
+  const liveRuns = new Map(PROTOS.filter(([, live]) => live).map(([proto, live, lossDb]) =>
+    [proto, [inChild(proto, { live, lossDb }), inChild(proto, { live, lossDb, gap: 1.2, secs: 10 })]]));
+  for (const [proto, live, lossDb] of PROTOS) {
     console.log(`\n[${proto}]`);
-    const r = await call(proto, { live, lossDb });
+    const [rP, cP] = liveRuns.get(proto) || [];
+    const r = await (rP || call(proto, { live, lossDb }));
     const after = r.lost.o && r.lost.o.t - r.cutAt;
     ok(r.up.o != null && r.up.a != null, `connected — ${r.up.o} / ${r.up.a}`);
     ok(after >= 1.38 && after <= 1.6, `the deaf end hung up 1.4 s after the cut — ${after != null ? after.toFixed(2) + ' s' : 'never'}`);
     ok(!r.lost.a, 'the end still hearing a carrier did not');
-    const c = await call(proto, { live, lossDb, gap: 1.2, secs: 10 });
+    const c = await (cP || call(proto, { live, lossDb, gap: 1.2, secs: 10 }));
     ok(!c.lost.o && !c.lost.a && c.rx.o.includes('A AFTER') && c.rx.a.includes('O AFTER'),
        `NEGATIVE CONTROL: a 1.2 s dropout ends nothing, text after — ${JSON.stringify(c.lost)}`);
   }

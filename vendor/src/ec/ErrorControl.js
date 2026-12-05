@@ -43,8 +43,9 @@ class ErrorControl extends EventEmitter {
    * @param {object} o.protocol  the data pump, with setBitLink(), write(), txPending
    * @param {number} o.bps       the line rate, for T401 (V.42 Appendix IV)
    * @param {string} [o.compression='both']  'both' | 'v44' | 'v42bis' | 'none'
+   * @param {number} [o.roundTripMs]  the pump's measured round trip, which T400 waits out too
    */
-  constructor({ role, protocol, bps, compression = 'both', declaredLapm = false, farLateMs = 0 }) {
+  constructor({ role, protocol, bps, compression = 'both', declaredLapm = false, farLateMs = 0, roundTripMs = 0 }) {
     super();
     this.protocol = protocol;
     this.stack = new Stack(role === 'originate' ? ORIGINATOR : ANSWERER, new L.Params({ t401Ms: L.t401For(bps || 2400) }));
@@ -52,6 +53,7 @@ class ErrorControl extends EventEmitter {
     // come is taken as lost on the line, not as a far end without V.42.
     if (declaredLapm) this.stack.declaredLapm();
     if (farLateMs) this.stack.farEndLater(farLateMs);
+    if (roundTripMs) this.stack.overARoundTrip(Math.round(roundTripMs));
     if (compression in COMPRESSION && COMPRESSION[compression] !== null) {
       this.stack.offerCompression(Compression.Both);
       if (compression === 'v44') this.stack.withoutV42bis();

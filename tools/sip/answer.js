@@ -209,28 +209,14 @@ async function openRtp(codecInfo) {
 
 // ─── One call ───────────────────────────────────────────────────────────────
 
-const CRLF = '\r\n';
-// A rate as a modem states it: V.90's 8000·D/6 is 49 333.33…, reported 49333.
-const bpsText = (b) => (typeof b === 'number' ? String(Math.floor(b)) : String(b));
-const banner = (info) => [
-  '', 'SynthLink real-modem test', '-------------------------',
-  `Connected: ${info.protocol} ${bpsText(info.bps)} bps` +
-    (info.errorControl && info.errorControl !== 'NONE' ? `, ${info.errorControl}${info.compression ? ' / ' + info.compression : ''}` : ', no error control'),
-  'What you type comes back. Commands, each on a line of its own:',
-  '  /stats       this call\'s figures',
-  '  /flood [kB]  numbered test lines downstream (default 16 kB)',
-  '  /retrain     this end asks for a retrain',
-  '  /reneg bps   this end asks for a rate renegotiation (V.32bis, V.34, V.90)',
-  '  /bye         hang up', '', '',
-].join(CRLF);
+const { EchoLine, CRLF, bpsText } = require('./lib/EchoLine');
 
-class Call {
+class Call extends EchoLine {
   constructor(sip, dlg) {
+    super();
     this.sip = sip; this.dlg = dlg; this.id = dlg.callId.slice(0, 12);
     this.t0 = Date.now(); this.ended = false;
     this.dsp = null; this.rtp = null; this.info = null;
-    this.out = [];                       // bytes waiting for the modem's transmitter
-    this.bytesIn = 0; this.bytesOut = 0; this.line = '';
     this.events = [];
   }
 
@@ -292,17 +278,22 @@ class Call {
       if (clock === 'network') this.dsp.clockTx(f32.length);
       this.dsp.receiveAudio(rxImpair ? rxImpair(Float32Array.from(f32)) : f32);
       this.traceV34();
-      const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-      tm.n++; tm.workSum += ms; if (ms > tm.workMax) tm.workMax = ms;
-      if (ms > f32.length / 8 / 2) tm.slow++;              // over half the packet's own time
-      // A stall this long empties a gateway's jitter buffer, which then plays a gap
-      // into the far modem's start-up and grows its delay for the rest of the call.
-      if (ms > 20) {
-        const d = this.dsp && this.dsp._handshake && this.dsp._handshake.describe ? this.dsp._handshake.describe() : null;
-        this.note(`host stall ${ms.toFixed(0)} ms (line ${(this.rtp.stats.rxSamples / 8000).toFixed(2)} s${d ? `, ${d.protocol || ''} ${d.signal || ''}` : ''})`);
-      }
+      this.timed(t0, f32.length);
     });
     this.sip.answerCall(this.dlg, this.rtp.port);
+  }
+
+  /** One block's work since t0, into /stats' host line and call.log's stall notes. */
+  timed(t0, samples) {
+    const tm = this.timing, ms = Number(process.hrtime.bigint() - t0) / 1e6;
+    tm.n++; tm.workSum += ms; if (ms > tm.workMax) tm.workMax = ms;
+    if (ms > samples / 8 / 2) tm.slow++;              // over half the block's own time
+    // A stall this long empties a gateway's jitter buffer, which then plays a gap
+    // into the far modem's start-up and grows its delay for the rest of the call.
+    if (ms > 20) {
+      const d = this.dsp && this.dsp._handshake && this.dsp._handshake.describe ? this.dsp._handshake.describe() : null;
+      this.note(`host stall ${ms.toFixed(0)} ms (line ${(this.rtp.stats.rxSamples / 8000).toFixed(2)} s${d ? `, ${d.protocol || ''} ${d.signal || ''}` : ''})`);
+    }
   }
 
   /**
@@ -391,12 +382,14 @@ class Call {
         setImmediate(() => {                // after the packets a stall left queued
           while (credit >= jb.block && this.dsp) {
             credit -= jb.block;
+            const t0 = process.hrtime.bigint();
             const { octets } = jb.pull();
             if (this.rxWav) this.rxWav.write(octets);
             this.dsp.clockTx(jb.block);
             const f = this.rtp._codec.decode(octets);
             this.dsp.receiveAudio(rxImpair ? rxImpair(f) : f);
             this.traceV34();
+            this.timed(t0, jb.block);
           }
         });
       }, 5);
@@ -423,66 +416,14 @@ class Call {
       p.on('renegotiate', (e) => this.note(`rate renegotiation (${e && e.why || ''})`));
     }
     if (telnetTarget) this.openTelnet();
-    else this.send(Buffer.from(banner(info), 'latin1'));
+    else this.greet(info);
   }
 
   // ─── Bytes ──────────────────────────────────────────────────────────────
 
-  send(buf) { this.out.push(buf); this.pump(); }
-
-  /** Feed the transmitter a little at a time, so a flood never floods. */
-  pump() {
-    const dsp = this.dsp;
-    if (!dsp || !dsp.connected) return;
-    while (this.out.length && (dsp.txPending || 0) < 256) {
-      const b = this.out.shift();
-      const take = b.subarray(0, 256);
-      if (b.length > 256) this.out.unshift(b.subarray(256));
-      dsp.write(Buffer.from(take)); this.bytesOut += take.length;
-    }
-    if (this.sock && this.sock.isPaused() && this.out.length === 0) this.sock.resume();
-  }
-
   fromModem(buf) {
-    this.bytesIn += buf.length;
-    if (this.sock) { this.sock.write(Buffer.from(escapeIAC(buf))); return; }
-    for (const b of buf) {
-      if (b === 13 || b === 10) {
-        if (b === 13) this.send(Buffer.from(CRLF));
-        // From the line's last '/': whatever came before it (a stray character
-        // from the far end's start-up, say) is not part of the command.
-        const at = this.line.lastIndexOf('/');
-        const cmd = at >= 0 ? this.line.slice(at).trim() : ''; this.line = '';
-        if (cmd.startsWith('/')) this.command(cmd);
-      } else if (b === 8 || b === 127) {
-        if (this.line.length) { this.line = this.line.slice(0, -1); this.send(Buffer.from('\b \b')); }
-      } else {
-        this.line += String.fromCharCode(b);
-        this.send(Buffer.from([b]));
-      }
-    }
-  }
-
-  command(cmd) {
-    const [verb, arg] = cmd.toLowerCase().split(/\s+/);
-    if (verb === '/bye') { this.send(Buffer.from('Goodbye.' + CRLF)); setTimeout(() => this.hangup('user'), 1500); return; }
-    if (verb === '/stats') { this.send(Buffer.from(this.stats().join(CRLF) + CRLF)); return; }
-    if (verb === '/flood') {
-      const kb = Math.max(1, Math.min(1024, +arg || 16));
-      const lines = []; let n = 0, size = 0;
-      while (size < kb * 1024) { const l = `${String(++n).padStart(6, '0')} The quick brown fox jumps over the lazy dog 0123456789${CRLF}`; lines.push(l); size += l.length; }
-      this.note(`/flood ${kb} kB (${n} lines)`);
-      this.send(Buffer.from(lines.join('') + `-- end of flood: ${n} lines --${CRLF}`, 'latin1'));
-      return;
-    }
-    if (verb === '/retrain' || verb === '/reneg') {
-      const hs = this.dsp && this.dsp._handshake, p = (hs && hs._protocol) || (this.info && this.info.instance), fn = verb === '/retrain' ? 'retrain' : 'renegotiate';
-      const ok = !!(p && typeof p[fn] === 'function' && p[fn](+arg) !== false);
-      this.note(`${verb}${arg ? ' ' + arg : ''}: ${ok ? 'asked' : 'refused'}`);
-      this.send(Buffer.from(`${verb} ${ok ? 'asked' : 'refused'}${CRLF}`));
-      return;
-    }
-    this.send(Buffer.from(`? ${cmd}${CRLF}`));
+    if (this.sock) { this.bytesIn += buf.length; this.sock.write(Buffer.from(escapeIAC(buf))); return; }
+    this.echo(buf);
   }
 
   stats() {

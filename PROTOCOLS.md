@@ -909,6 +909,21 @@ script. Only the per-symbol bit→point path and the rate signal differ.
   step is geared to the error it measures: up to ×3 in training and ×4 in data,
   back to the fine step as it settles. On a 12 dB tilt the call modem's one TRN
   had left it at 0.45 of a spacing going into data.
+- **A step in the far signal is searched for, not tracked** (`Resync.js`, BinModem's
+  `qam/resync.rs` adapted). In data, the nearest-point distance (the unsatisfactory
+  measure's) is watched: past 2.5× what it settled to and 0.15 of a spacing, the
+  loops freeze (carrier and clock turn on at their learnt rates). 4 symbols on, 64
+  symbols are read back from the kept samples at 33 timings across ±½ symbol and
+  every 3° of a quarter turn, then 16 finer timings, then least squares. The phase
+  is read again from the newest 64 symbols, and the quarter nearest where the
+  carrier was heading is taken. A fit within 0.1 of a spacing (or twice the settled
+  error, at most 0.2) is taken: the instant moves by the step, and the pre-loss
+  taps and learnt rates come back. Otherwise the watch starts over. The search is a
+  job of about 100 µs a symbol (about 5 ms a block) and takes about 0.1 s.
+  Throughout, the unsatisfactory measure runs as without it, so a line that is
+  bad, not stepped, still retrains on time. `v32bistest` steps the far signal
+  0.625 and −1.4 samples mid-data: 3–4 lines lost, no retrain. Its control
+  without the resync loses 16, and a clean line must take none.
 - **E names one rate.** A group of E's shape naming several is a corrupted rate
   sequence and is read past (`RateFramer`). On a dispersive line, before the
   equaliser had settled, one took the call modem into data while BinModem waited
@@ -928,7 +943,11 @@ script. Only the per-symbol bit→point path and the rate signal differ.
   not done in 3 s (libv90modem's T_RN) retrains. Not done: Note 2's no common rate,
   which cannot happen while both keep 4800. `lv-v90` §9 holds it against
   libv90modem's call-mode responder (the only one there is: BinModem treats it as a
-  retrain); `v32bistest` holds ours against ours, down and back up.
+  retrain); `v32bistest` holds ours against ours, down and back up. §8 is over only
+  when BOTH directions are back in data (`_rnDone`): the far end's R5, E and 24T of
+  ones can all arrive in one received block while our R4 waits for a sequence
+  boundary, and ending it at the receiver left R4 on the line for good (a real
+  Conexant, m26; `v32bistest` in 40 ms blocks, with that ending as its control).
 - **An echo canceller, for a 2-wire line** (as V.32). Tested against BinModem, and
   over SIP against a real Conexant (§0.1).
 - **TRN at §5.2.3's maximum, 8192T, for the start-up; 1280T in a retrain** (as V.32:
@@ -954,6 +973,26 @@ Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
   2-wire callers came up at 4800). V32Preface also ends its wait when the far tone
   has been gone 8 symbols, not only on a stand. `v32bistest`'s "without S" cases,
   each with a negative control.
+- **A real Conexant answering after V.8 slips its transmit clock about 165 symbols
+  into data**: 0.664 samples (one sample of a 12 kHz clock, 5 a symbol), with the
+  phase of a pure delay. Every outbound V.8 call to it, at every rate and TRN length
+  (m30's TRN runs: 14 calls). With no resync our timing loop rang for a second: the
+  14 400 call went unsatisfactory and retrained, and 12 000 and 9600 lived on V.42
+  retransmits. Replay recovers it to 0.08 in about 0.1 s. A replay whose transmit
+  then parts from tx.wav carries the echo of the old transmit: errors after that
+  point are the replay's (feeding the canceller tx.wav holds 0.07 to the end).
+  Never without V.8 (13, or its automode off). After it, at 14 400, the Conexant
+  reads none of our signal (no XID answered, R5 and retrain AA unheard) while our
+  tx.wav decodes clean, with V.42 or without, unforced too; 12 000 and 9600 hold.
+  Worked around, not explained: the fallback below.
+- **A retrain that does not hold steps down; it never repeats the same offer.** A
+  retrain within 20 s of data, or a stalled one, offers one rate fewer (4800 kept);
+  after the far end's §8 R4, no more than it named. `v32bistest`'s "deaf to 14 400"
+  and "our R5 lost", each with a control.
+- **The answerer ends R1 on the caller's R2 as well as its S, and only a new stage
+  resets the stall clock** (V32.js and V32bis.js). An answerer that missed S sent R1
+  for good against a caller sending R2, each repeat resetting the other's 5 s
+  patience: a retrain that never ended and never gave up.
 
 ---
 
@@ -1902,6 +1941,16 @@ swap on the wire (`tools/datasource/Conexant-HCF-smooth-crescendo.wav`: the
 answering modem sends tone B at 1200 Hz, the calling modem tone A at 2400 with the
 1800 guard). Every phase's signals are now the Recommendation's, Phase 4 included.
 
+**INFO1a may ask for V.34 (§9.2.1.1.8).** Bits 37:39 of 0–5 mean "proceed per
+11.3.1.1/V.34 as a call modem". The digital modem's V.34 instance already played
+the call modem's Phase 2 (INFO0d's first half is INFO0c's, INFO1d is INFO1c), so
+`fallBackToCallModem` reads INFO1a as Table 16 (same frame) and carries on from
+Phase 3 as a plain V.34 caller; V90 emits `fallback` and Handshake swaps the
+instance in, same sample frame, V.42 relinked if it was already up. A Conexant does
+this on a retrain when PCM will not hold (m26 degraded 27, internet 08: a V.34
+INFO1a whose 37:39 is its call-to-answer symbol rate index, 5). `v90-retrain-check`
+holds it with a V.34 answerer behind INFO0d, and a control that stays on V.90.
+
 **Phase 1 is a real V.8 exchange.** V.90 signals capability through bit **b5 of
 the V.8 modn0 octet** ("PCM avail"), and §9.1.1/V.90 requires two more things
 alongside it: "at least one bit shall be set in the V.90 availability category"
@@ -2746,7 +2795,8 @@ period modems ran them without it. Config:
 (`both`, `v44`, `v42bis`, `none`). Handshake copies it at `start()`, so a call
 keeps the setting it started with when the shared config is rewritten for the
 next one; `enabled: false` also takes LAPM out of V.8's CM/JM. Browser calls set
-it per protocol from config/site.json's `webSkipV42Protocols` (HANDOFF.md), and
+it per protocol from config/site.json's `webSkipV42Protocols` and
+`webSkipCompressionProtocols` (HANDOFF.md), and
 `v8-skip-check` holds both settings over every pump.
 
 **What the caller sees.** The status line names V.42's stages between the pump
@@ -2762,7 +2812,11 @@ modem finds it: the caller's T400 runs out with no ADP, the answerer's with no
 ODP, or the far end's terminal is heard typing (16 characters of text back to
 back). A V.22 or V.22bis answerer's T400 is 750 ms longer: the caller's data mode
 begins 765 ms after it hears our SB1, a round trip after ours, and over a SIP path
-its ODP came about 700 ms in. The bit stream then carries start-stop characters, framed and deframed
+its ODP came about 700 ms in. A V.32 or V.32bis call adds the §5.4 round trip
+it measured (NT or MT) to T400 (`roundTripMs`); over a simulated internet the
+Conexant's ODP came 933 ms in (m26 internet 21). The last XID's wait never drops
+below the unmeasured second for it: a pump's round trip leaves out the far modem's
+turnaround, and a Conexant answered XID 380 ms after a 163 ms one. The bit stream then carries start-stop characters, framed and deframed
 in `ErrorControl.js` by ONE deframer from the detection phase's own bits onward,
 so a far end that started typing at once loses nothing at the change. Called
 that way, the far end's terminal sees our ODP's DC1s before our text, which is

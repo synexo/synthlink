@@ -44,7 +44,44 @@ read as 16 800 or 21 600 now steps down a symbol rate on its retrain.
 15/16, degraded 23/27. Fixed in m26 (DEVLOG): V.34 under noise never found the first
 S̄ when the caller declared MD; V.90 under noise rejected a PP fit of 0.016; V.22's
 V.42 detection gave up before a late caller's ODP. The rest are the line's or the
-Conexant's (below). **m26 is not yet on the real modem.**
+Conexant's (below).
+
+**m26 on the real modem** (2026-12-03/04): m24-check 14/15, internet 23/25, degraded
+25/27, outbound 15/16. Fixed in m27 (DEVLOG): both V.90 losses (degraded 27, internet
+08) were the Conexant asking for V.34 in INFO1a on a retrain, which our digital modem
+ignored; it now carries on as a V.34 call modem (§9.2.1.1.8). V.32bis §8 renegotiation
+could leave our R4 on the line for good (m24-check 05). V.32bis across the internet
+lost two flood lines to a V.42 detection that gave up before the caller's ODP
+(internet 21): T400 now waits out the measured round trip. Read, not fixed: outbound
+04 (worked around in m36) and degraded 09 (the line's).
+
+**m27 on the real modem** (2026-12-04): m27-check 19/19, outbound 5/5. The V.90 →
+V.34 fallback ran three times (V.90 rows 2, auto rows 4 and 6) and carried each call;
+the three `/reneg 9600; /reneg 14400` calls passed. Outbound 04's case (the V.8
+ladder to a V.32bis answerer) passed: it renegotiated to 12 000 during V.42
+detection, and our CONNECT named the start-up's 14 400 (fixed in m28: CONNECT names
+the rate when V.42 settles). The script's "no reply" to `/stats`, `/retrain` and
+`/reneg 24000` was runtests.ps1 (it waited for "asked" from /stats, and 10 s across
+a 15 s retrain); the replies are in modem.txt.
+
+**Outbound 04, found and fixed (m32).** A real Conexant answering after V.8 slips its
+transmit clock one 12 kHz sample (0.664 of ours) about 165 symbols into data, on every
+call at every rate and TRN length; our receiver had no way back from a step (m30–m31's
+capped and TRN runs, 14 calls). V.32bis now runs BinModem's loss watch and dense resync
+in data (`Resync.js`, PROTOCOLS.md §6). Every capture replays back to 0.08 within about
+0.1 s; `v32bistest` holds it with a negative control. On the real modem (m32's run) it
+caught the slip every time; 13 of 14 outbound V.32-family calls passed, the one loss a
+§8 renegotiation the Conexant asked for and then missed our R5 in (fixed in m36).
+
+**m36 (not yet on the real modem).** V.32/V.32bis fall back rather than collapse
+when the far end cannot read a rate (outbound 04: after V.8 the Conexant cannot read
+our 14 400; read test-full's `bulk` set for calls settling at 12 000 or 9600). V.42 takes the
+terminal's writes as one stream: LAPM cuts I frames to N401 as they go out, the
+compressor runs at transmit time and flushes only when nothing more waits, and the
+XID's agreed N401 and k now apply (they never did; we offer the defaults). A new
+site list, `webSkipCompressionProtocols` (default the same five as
+`webSkipV42Protocols`), runs a browser call's V.42 without V.42bis or V.44; the page
+shows it as `AT+DS=0` / `AT+DS44=0`.
 
 **m24 (now run).** V.22bis's §6.4 retrain (both ways, against
 libv90modem too), V.32bis's §8 rate renegotiation (against libv90modem's responder,
@@ -70,8 +107,8 @@ Every transmitter is at −10 dBm0 (`LineLevel.js`). 2-wire mode
 loss.
 
 **Browser calls.** config/site.json's `webSkipV8Protocols` (shipped: Bell103, V21,
-V22, V22bis, V23) and `webSkipV42Protocols` (shipped: those and V32, V32bis) decide
-per protocol; the page names its choice in every dial and the server runs what the
+V22, V22bis, V23), `webSkipV42Protocols` (shipped: those and V32, V32bis) and
+`webSkipCompressionProtocols` (shipped: the first five) decide per protocol; the page names its choice in every dial and the server runs what the
 dial says. The page echoes them as `AT+MS=<carrier>,<automode>,…` and `AT+ES=3,0,2`
 / `1,0,1`; typed, only those exact forms are accepted (an override is not built).
 V.34 and V.90 always run V.8 (it is their Phase 1). The menu offers everything but
@@ -98,7 +135,7 @@ nothing; confirmed on one device); `<synthlink-terminal>` embedding; a read-only
 pre-roll splash; strict config validation (any fault stops the server); DNS that
 prefers IPv4 (`lookupWithDeadline()`).
 
-**SIP (SIP.md).** Built, off by default (`sipEnabled`), passing on loopback, not
+**SIP.** Built, off by default (`sipEnabled`), passing on loopback, not
 yet on a real modem or provider: inbound callers answered by our modem with a
 plain-ASCII board menu, entering server.js's own session handler as a
 `VirtualSocket`; and boards reached by a SIP dial string
@@ -119,11 +156,21 @@ toward us carries 32 kB exact where it never connected before. V32.js and
 V32bis.js do the same, and their answer modem retrains when R1 goes unanswered
 for 6 s; bm-wan v32bis-in/out and v32-in now pass on the 60 ms line. The real modem
 across a simulated internet: see Forward, 3. A SIP dial from the page now offers
-the speed menu's modulation (SIP.md §4, 6b: `ModemLeg.callOffer`), checked through
+the speed menu's modulation (`ModemLeg.callOffer`), checked through
 server.js (sip-server-check 2c), against answer.js (sip-loop-check `V32bis:menu`)
-and against BinModem with and without V.8 (bm-wan `menu-*`).
+and against BinModem with and without V.8 (bm-wan `menu-*`). A web caller on a SIP board hears the call
+until the board's CONNECT (the whole call on Listen): tagged binary frames.
+The directory panel builds a dial string from fields where the site takes web
+sip: dials. Neither is tried live yet. Saved accounts (`sipAccounts`, toll marked
+on the account) serve curated.txt's `sip:…;account=<name>` boards only, with
+per-caller and per-board limits over 24 h; not yet tried with a real
+provider, and the sysop page does not show the record yet.
 
-**Test tools.** `tools/tests/` (94 files; `attest.js`, `dsptest2.js`, the `bm-*`
+**Test tools.** `npm test` is the release run (CLAUDE.md's release process; `--full`
+adds the four long real-time harnesses); it runs the SOLO set one at a time beside a pool
+for the rest (`TEST_JOBS=1` for all serial; `npm test -- v34 bm-` for some; `--list`),
+counting a skip as a skip. `tools/tests/` (98 files;
+`attest.js`, `dsptest2.js`, the `bm-*`
 bridge harnesses, Playwright UI harnesses), `tools/bridge/` (BinModem), `tools/sip/`
 (real modems over SIP; `sip-loop-check` without hardware). CLAUDE.md has the traps.
 
@@ -133,53 +180,33 @@ bridge harnesses, Playwright UI harnesses), `tools/bridge/` (BinModem), `tools/s
 
 Ordered by gain for the work, highest first. Each says roughly how big it is.
 
-**1. Quick, and each closes a real gap**
-- **Run `test-full.ps1 -Sets degraded,internet,outbound` for m26** (a run). Expected:
-  degraded "V34 noise −50" and "V90 rx −10 noise −50" connect; "V22 sim loss 0.5"
-  connects with LAPM. V.90 at 0.5 % loss (degraded 27, internet 08) is still
-  expected to fail (below).
+**1. Shrink the test suite further** (small, no behaviour change). Done in m38:
+`npm test` went from about 28 min serial to about 17.7 min, then 14.0 min (91 of 91) with the
+four slowest solo harnesses cut (v8-skip-check one pool of four calls, 173 → 104 s;
+v34-phase2-recovery three calls at once, 144 → 48 s; lost-carrier-check's real-time
+FSK calls a process each, all at once, 131 → 38 s; sip-server-check's time-limit
+account 30 s instead of 60, 172 → 144 s), and the two scaffold checks of private
+copies (v34-shell, v34-trellis) gone, v34-map-check and v34-encoder-vector-check
+holding the shipped mapper. The SOLO lane is now the whole wait. Left: uitest
+(136 s), sip-loop-check (105 s), v32bistest (87 s), and whether some SOLO
+harnesses can share the pool. Folding the v34/v90 check families into one file
+is not worth it: they take seconds, and as files they share the pool.
+**Seen once, not reproduced:** v8-skip-check's "automode, answerer V22 without
+V.8" with neither end up in 30 s, during the first parallel run (72 runs alone and
+loaded after: all up in 9–15 s). If it comes back, keep the log.
+
+**2. Quick, and each closes a real gap**
 - **V.34 walks into data without the far MP** (medium). When `START_RETRAINS` is
   spent, `_startupTimeout` returns false and Phase 4 goes on through MP′ and E at our
   own rates; the Conexant hung up (degraded call 23, −10 dB with −50 dBm0 noise). A
   modem would step a symbol rate down or give up. Needs a reproduction first. In
   m25 the same call's Phase 3 failure was the MD case (fixed in m26); see whether
   the m26 rerun still walks into data.
-- **V.32bis renegotiation back up to 14 400, once in two, lost the Conexant** (m24
-  call 06; call 05 and libv90modem pass). replay.js does not feed answer.js's
-  mid-call commands, so it cannot replay it; teaching it to (from call.log's
-  `/reneg` lines) is the first step.
-- **V.90 under 0.5 % packet loss across the sim** (degraded 27, internet 08: read,
-  not fixable here). Both reach Phase 4, and the Conexant retrains there and hangs up
-  about 40 s in, as "V.90 through lost packets" below. In V.90 the analogue modem
-  chooses V.34 or V.90 (INFO1a bits 37:39), and the Conexant chose V.90 each time.
-  A server-side fallback would need a non-standard INFO0d or a V.8 restart.
-- **Outbound "V.8 ladder to a V.32bis answerer" (m25 04, still failing).** Our
-  receive is clean after our retrain, even at 7200; the Conexant cannot read our
-  transmit in the V.8-started V.32bis call (the same call without V.8 passes).
-  About 66 ms into data it sent a rate sequence (14 400) ×8 and E with no preamble,
-  which §8 does not describe. A watcher that read those R/E changes was tried and
-  dropped (no gain). Next: compare our V.8-path V.32bis transmit with the non-V.8
-  path's (level, timing of the first TRN, the echo canceller's state at data).
-- **Why the Conexant reads our V.34 at 3429 poorly** (a study). It asks 4800 or a
-  marginal rate of us at 3429 and 31 200 at 3200; the fallbacks route around it.
-- **Licence header on `V34Mapper.js`** (code edit, minutes). It carries a BinModem
-  port (`TRELLIS_CODES`, the energies, Table 11, from `trellis.rs`/`data.rs`) but
-  its header says clean-room and names no BinModem commit (CLAUDE.md rule 7). Add
-  the header as `V34.js` has it, and extend `V34.js`'s to name the pre-emphasis
-  (`qam.rs`). NOTICE and PROVENANCE.md already list both. Check whether
-  `V90Phase4.js`'s CP validity rule ("as BinModem's `Cp::from_bits`") is a port; if
-  so, the same.
-- **An `npm test` runner** (small). Discovers and runs `tools/tests/*.js`, reports
-  totals, reports skips (no Playwright, no Rust, no lrzsz) as skips, not passes.
-  Without it "every suite green" cannot be checked in one step, and it is the
-  footing for item 2.
-- **V.44 transparent mode tested per 512 characters, not per write** (small; ours
-  and BinModem's encoder share it). `encode()` counts a whole write as arrived
-  before encoding any of it, so a large incompressible write never goes transparent
-  and expands about 12% (V.90 browser↔server: 48 kB random in one write, 46 kbit/s
-  payload; in 1 kB writes, 49), and a write arriving while transparent goes out
-  whole however compressible. Count characters as consumed and re-test every
-  TEST_WINDOW. A board that sends large socket chunks pays it on every call.
+- **The V.90 → V.34 fallback from data mode is untested.** Both real cases asked
+  during a start-up retrain; Handshake relinks V.42 when it happens in data, and no
+  harness covers that path (`v90-retrain-check` covers the start-up one).
+- **Host stalls of 21–38 ms in V.32bis data** on the owner's PC (answer.js notes them
+  since m26): the V.32bis receiver's per-block work. None cost a call yet.
 - **Count a Phase 3 failure toward V.34's symbol-rate fallback** (small). It steps
   down only once Phase 4 was reached; one m61 call failed in Phase 3 at 3429,
   retried 3429 and later lost carrier.
@@ -193,269 +220,91 @@ Ordered by gain for the work, highest first. Each says roughly how big it is.
   6.5.1) set the choice for the session in prefs. V.34 and V.90 stay automode 1
   (`V8_REQUIRED`).
 
-**2. The test suite and the comments** (the next planned target; medium, no
-behaviour change). `tools/tests/` is 94 files and runtime code was about half
-comment (CLEANUP.md's measurements are in DEVLOG_HISTORICAL.md's archive section). Targets:
-runtime files at most 10% comment, harnesses at most 20% (CLAUDE.md rule 9). Fold
-each scaffold family (`v34-*-check`, `v90-*-check`, ...) into one file **without
-deleting an assertion**; add a shared `tools/tests/_assert.js` for new and touched
-harnesses rather than migrating all at once; cut comment counterfactuals and
-history to DEVLOG, restatements of the code, and reasoning a document already
-holds; keep the one-line why and every ITU citation in `vendor/`. Run the whole
-suite before and after each phase. Stale comments to fix on the way: `V34.js`'s
-header block still lists "no precoder", "no non-linear warping" and "no Viterbi
-decoder" as justified by a drift-free transport (all three now exist), and
-`V22.js`'s header describes a pre-spandsp V.22bis class as "TESTING / NOT KNOWN
-WORKING" and not advertised — check what that class still is before rewording.
-Three comments cite PROTOIMPROVE.md, which is gone (its method is PROTOCOLS.md
-Appendix A): `V34.js` (Figure 16 note), `V32Startup.js` (the transcription rule),
-`tools/tests/v32-startup-check.js` (header). Rule 6 says comments cite no repo
-document at all; about a dozen still cite HANDOFF.md or PROTOCOLS.md.
-
-**3. Real-modem robustness** (medium each; the real modem already connects)
-- **The 2026-12-03 runs: four fixes to confirm** (high; reruns only). Inbound
-  run 2026-12-03_09-24-35 (`plans/m17-check.txt`) and outbound
-  run-out-2026-12-03_10-18-35 (`test-outbound.ps1`). Each fix is replayed from the
-  run's own audio (PROTOCOLS.md has the detail):
-  - Outbound #4, V.32bis after V.8: the Conexant's answerer sends no S or S̄, so
-    our caller trained on noise. It now acquires on TRN's A/C segment
-    (`V32Startup.trnAxis`). Rerun test-outbound #4.
-  - Outbound #10, V.23 (CONNECT 75): characters slipped through the ATA's uneven
-    edges and 3 dB tone tilt. The FSK framer reads the bit's centre by a vote and
-    balances the tones. Rerun test-outbound #10.
-  - Inbound V23C rows (5, 6, 14): the V.23 caller stays silent through our answer
-    tone and our probe chain had no V.23. Handshake now listens on past V.8's
-    timeout and probes V.23. Rerun those rows.
-  - Inbound row 27 (V.34, delay 250, 433 ms round trip): we retrained 30 ms before
-    the Conexant's J. The J deadline is now 2800 ms plus two round trips. Rerun.
-  - The Conexant showed a leading '?' at 75 bit/s, from our start-up (not fixed).
-  - Outbound V.90 through sip2sip (capture 2026-12-03_17-01-32, m18) stuck in
-    Phase 4: a zero symbol ahead of the far end's Ri made our analogue modem skip
-    R̄ and send CPt for ever. Fixed (V.90 traps in PROTOCOLS.md); rerun that dial.
-    Then, against libv90modem's analogue modem: R/R̄ read five of six, TRN2d counted
-    from R̄, and a start-up deadline (15 s plus five round trips of INFO1a, then a
-    retrain) where a stuck Phase 4 used to sit until dial.js gave up.
-    The DIL reader now steps over a spoiled group or a lost packet in place (it
-    used to lose its place until the DIL came round again). The analogue modem
-    now has libv90modem's data-mode line watch (down on noise, retrain on a
-    collapse or a level step, back up after), and a retrain that stalls in its own
-    start-up retrains again (m23; PROTOCOLS.md V.90 traps). Not yet seen on a
-    real line: a watch renegotiation or retrain in a sip2sip or ATA log is worth
-    a capture.
-    V.34 against libv90modem's: a lost S̄ in renegotiation is now answered after
-    300 ms, and a step down leaves 3 dB to spare (retrain at the lowest rung).
-- **libv90modem's analogue V.90 against our digital modem** (medium; `bm-wan`'s
-  v90-in, or the scratch lockstep in DEVLOG). Past the Jd fix it reaches Phase 4
-  and then designs no downstream constellation from our DIL and TRN2d
-  (`V90A_ERR_RATE`, a cleardown CP). The Conexant and BinModem's analogue modems
-  connect to ours, so it is our DIL/TRN2d as libv90modem reads them, or its
-  reading: compare its DIL analysis on our probe with BinModem's.
-- **The real modem across a simulated internet** (medium; next: the owner runs
-  `tools/sip/test-limits.ps1` once per ATA setting, then `-Compare`, to settle the
-  settings we advise callers: Netstalgia's are Network Jitter Level "very high",
-  Jitter Buffer Adjustment disabled). It climbs one impairment at a time per
-  protocol (jitter toward the ATA, jitter toward us, loss, burst, delay) to the
-  first step that fails twice, then plays six typical lines (assumed figures, in
-  the script). Run 2026-12-02_19-52-54 (m11, "high"): everything realistic passed;
-  only reordered jitter toward the ATA failed, and calls 01 and 02 never reached
-  answer.js (the ATA still restarting). Run 2026-12-02_17-00-10 (m9,
-  per-packet jitter both ways) and run 2026-12-02_17-47-40 (m10, the split plan):
-  - Jitter toward us passes everything, reordered or not: our buffer holds it.
-  - Jitter toward the ATA (`dir=tx`) fails V.90 (in order and reordered) and
-    V.34 (reordered); in order, V.34 connected. Two calls each, so not yet firm.
-    That direction is the caller's ATA buffer, not ours. Run 2026-12-02_18-40-58
-    (m11) repeated it with our side spotless in every call (0 gaps, 0 late, 0
-    reprimes). The owner's SPA2102 has Jitter Buffer Adjustment disabled and
-    Network Jitter Level "low": a small fixed buffer, which 40 ms of jitter
-    toward it overruns. V.90 then never got INFO1a after our INFO1c (the
-    Conexant could not read our L1/L2 through it); V.34 connected at 9600 to
-    14 400 upstream of us and dropped. Next experiment: Network Jitter Level
-    "high" or "very high", or less jitter toward the ATA (`dir=tx`, 10 to 20 ms).
-    What we control there is our sending: block-budget-check passes (slowest block
-    9 to 18 ms), but a stall delays our packets toward the ATA too.
-  - Our own buffer collapsed in two V.34 calls (07, 08): a ~350 ms host stall at a
-    step-down retrain (the modem's phase times show it), then the catch-up played
-    before the queued packets, so the playout ran ahead of the stream and every
-    packet after was late, 15 s of silence to the silence hang-up. Fixed in m11:
-    the tick's catch-up runs after pending I/O (setImmediate) in ModemLeg and
-    answer.js, and a late packet into an empty buffer reprimes it (JitterBuffer,
-    `reprimes` in the log). The stall's cause is not found: watch for it.
-- **Long round trips** (high; rerun on the real modem). The limits run "high"
-  passed every call with a measured round trip up to 253 ms and failed every one
-  from 273 ms (delay +100, "another continent"). The echo canceller searched for
-  the ATA's echo only out to 256 ms; replays of 063 (V.34) and 022 (V.90) found
-  nothing there (score 0.02, taps dropped). Its reach now follows Phase 2's
-  measured round trip (`setReach`), and V.90's digital modem waits a round trip
-  before reading the far end's burst. The same replays now place the far run
-  (2183 and 2263 samples) and cancel 28 and 24 dB. `bm-wan` v34-hybrid-long
-  (150 ms each way) connects at 33 600; without the change, 12 000. V.90 is not
-  proven: in the real 022 call V.42 reached SABME and then the Conexant retrained,
-  which echo alone does not explain. Next: rerun the delay steps (both protocols),
-  and for a V.90 failure take `AT#UD` straight after.
-- **V.90 through lost packets** (high; the 2026-12-03 run settles it as the
-  line's). Inbound rows 34 to 41 (0.5 % to 1 % loss, bursts): each 30 ms loss in
-  Phase 3/4 or in a renegotiation makes the Conexant retrain, and it hangs up about
-  55 s in (AT#UD 60=1, 20=FF). At 0.5 % each way about 12 % of attempts get through
-  clean. Row 39 connected and lost its renegotiation to three drops (019 again).
-  V.34 passed the same loss. Advice: V.90 needs a loss-free path. Open: a V.90 to
-  V.34 fallback after repeated loss failures, and 019's recovery. History: The limits run
-  failed V.90 at 0.5 % loss and burst 2 in two ways. 017: a far retrain in Phase 4,
-  then a packet lost on the far end's INFO1a. Our digital modem waited for it for
-  ever, because V.90 had turned off V.34's start-up retrain and put nothing in its
-  place. Fixed: a start-up timeout in V.90's Phase 2 to 4 is now V.90's own retrain
-  (`_startupRetrain`, at most two a call, counted across fresh instances);
-  `v90-retrain-check` blanks INFO1a and needs the retrain to connect, and its
-  control without the retrain does not. 019: a renegotiation in V.42 setup lost
-  its E (§9.6.1's timeout), our retrain began, and the call never came back, with
-  nothing logged for 23 s. Not reproduced: its capture has no WAVs. Next: the
-  loss and burst steps again, with WAVs for any V.90 failure.
-- **The rough line in bm-wan is our buffer's size** (low). v34-rough (150 ms,
-  80 ms per-packet jitter, 2 %, -100 ppm) behind a 60 ms buffer: 38 late packets,
-  5 reprimes, no V.42. With `jbMs` 120 it connects at 33 600 both ways and moves
-  16 kB exact. Jitter toward us past `sipJitterBufferMs` is a setting, not a modem
-  fault: what test-limits' jitter-us ladder measures on the real modem.
-- **bm-wan's 512 kB calls move nothing either way** (low; a harness limit, as on
-  m9): the harness writes the whole payload at once, and so does bmpeer's
-  `--bulk`. 256 kB moves. Feeding by `txPending` stopped our sending entirely,
-  which is itself worth a look before trusting backpressure on a SIP board.
-- **libv90modem's analogue V.90 at 0.5 % loss** (`bm-wan` v90-in): still fails,
-  `V90A_ERR_RATE`, the item above.
-- **The speed menu and AT+MS on a SIP dial, and the calling side's automode**
-  (built; rerun on the real modem). The menu's choice is the modem's highest and,
-  with V.8, everything below it is offered (`callOffer`); V.8 and V.42 follow the
-  site's lists, and the shipped V.42 list no longer holds V.32 or V.32bis. Typed
-  `AT+MS=<carrier>,<automode>,<min>,<max>` overrides for the calls that follow.
-  A board without V.8 answers with plain ANS: V8Sequencer now tells it from ANSam
-  by the 15 Hz modulation during Te, sends no CM, and Handshake's AUTOMODE state
-  (`AutomodeListen`) starts what it hears after ANS. `v8-skip-check`'s automode
-  cases; `bm-wan` menu-v34-nov8 (V.34 chosen, a V.32bis board without V.8). Not yet
-  on hardware: an outbound call to a board behind a real modem with V.8 off, and
-  ANSam from a real answerer (a misread would cost every V.8 call its CM).
-- **V.32bis against a V.32 modem** (built, Table 5/V.32bis Note 1;
-  `v32bistest`). Before it, our V.32bis and V.32 met at 9600 on different
-  codes and passed nothing. Not yet on hardware: a real V.32-only modem (1988-era,
-  likely without trellis) called and answered.
-- **An answerer that does not know the caller skips V.8** (built; rerun on the
-  real modem). While it waits for CM our answerer listens (`AutomodeListen`,
-  role 'answer') for AA (1800 Hz: V.32bis, which takes V.32 by Table 5's Note 1)
-  and for a bare V.21, Bell 103 or V.23 mark (980, 1270, 390 Hz with nothing at
-  its space, so V.8's CI and CM, which are V.21 data, never count), and starts
-  that. Silent callers (V.22, V.22bis) still meet the V.25 probe chain. Our V.32 and
-  V.32bis callers without V.8 also never sent AA to ANSam: the answer-tone hold
-  reset on each of ANSam's 450 ms phase reversals; it now bridges 20 ms dips.
-  `v8-skip-check`'s answerer cases; its control, the listener deaf, fails a V.32bis
-  caller. Not yet on hardware: `tools/sip/plans/m17-check.txt` (runtests.ps1) dials
-  in with each automode-0 modulation; `tools/sip/test-outbound.ps1` dials out to the
-  Conexant answering through the ATA, and to Netstalgia.
-- **Review every protocol against BinModem for robustness and completeness** (the
-  owner's request; medium to large). V.34 showed that each feature BinModem had and
-  we lacked (full MP rate mask, asymmetric rates, symbol-rate fallback) surfaced
-  only against hardware. Walk each protocol's procedure, recovery timers, rate
-  ladders and fallbacks against BinModem's datapump and V.42 stack. Where to look in
-  BinModem: `crates/dsp/src/qam/*` with `shaping.rs`, `equalizer.rs`,
-  `qam/train.rs`, `echo.rs`; `crates/datapump/src/v32/` (`startup.rs`,
-  `trellis.rs`), `v34/` (`receiver.rs`, `control/tests.rs` for its test line),
-  `v90/` (`analogue.rs`, `dil.rs`, `ucode.rs`, `mod.rs`'s `POWER_LIMITS`); and its
-  `docs/design/slow-modes/` and `v32-rebuild/`, which put measured numbers on every
-  loop.
-- **V.34 at 3429 is delay-sensitive** (investigation). Received at 33 600 with a
-  113 ms round trip, at 4800 from about 133 ms; d-modem at 186 ms is received at
-  21 600, and nothing on our transmit side of Phases 2–4 depends on the round trip.
-  The fallback to 3200 covers it. Next measurement: the fallback off and `AT#UD`
-  after each attempt, for the Conexant's own view of a failed 3429 training.
-  Related, from the d-modem comparison: our 3429 rolloff (0.14; BinModem 0.1), our
-  INFO1a choices for the far transmitter (d-modem asks pre-emphasis 6, max data
-  rate 9, power reduction 1, offers 2743/2800/3000), BinModem's adaptive Phase 4
-  TRN rule (answering, it ends TRN about 512T after the far end's — the length that
-  failed here), and MP Type 1 (choosing precoder coefficients for the far
-  transmitter, which needs a channel estimate: large).
+**3. Robustness** (medium each; the real modem already connects)
+- **The data-mode resync for the other QAM protocols** (medium each). V.32bis's
+  (Resync.js, BinModem's) caught the Conexant's clock slip; V.32 shares its receiver
+  shape and is the easiest next, then V.34 (BinModem resyncs its own Phase 3/4
+  receiver, `resync_dense`) and V.22bis. Worth it where a real far end slips;
+  none but the Conexant after V.8 has been seen to.
+- **V.34 at 3429** (investigation; the fallback to 3200 covers it in practice). The
+  Conexant asks 4800 or a marginal rate of us at 3429 (31 200 at 3200), and 3429 is
+  delay-sensitive: received at 33 600 with a 113 ms round trip, 4800 from about
+  133 ms, though nothing on our transmit side of Phases 2–4 depends on the round
+  trip. Next: the fallback off and `AT#UD` after each attempt. Leads: our rolloff
+  (0.14; BinModem 0.1), our INFO1a choices for the far transmitter, BinModem's
+  adaptive Phase 4 TRN length, MP Type 1 precoding (large). answer.js's
+  `--tx-lead N` adds N ms of round trip, which is what fails 3429.
 - **V.32's trellis 9600 is judged too harshly** (medium). The first-rate choice and
   the retrain measure judge it on its own 32 points, √2 closer than the uncoded
-  grid, so it gives up 9600 first although its code reads more (at 37 dB it read
-  text exactly where the non-redundant mode garbled). Measure distance from the
-  Viterbi path's guess instead; that reads high on V.32bis at 45 dB, so it needs
-  its own calibration.
-- **answer.js's threaded sender (`--tx-lead`)** costs N ms of round trip, which is
-  what failed 3429. If host stalls come back, a lower-delay protection is wanted.
-- **V.34's carrier detect has an absolute floor** (small, only on very noisy lines):
-  RX_LO is a mean |x| of 0.006, and noise 40 dB down reads 0.007, so carrier never
-  drops. A relative or adaptive floor if a line needs it.
+  grid, so it gives up 9600 first although its code reads more. Measure from the
+  Viterbi path's guess instead, with its own calibration (that reads high on V.32bis
+  at 45 dB).
+- **V.34's carrier detect has an absolute floor** (small, very noisy lines only):
+  RX_LO is a mean |x| of 0.006 and noise 40 dB down reads 0.007, so carrier never
+  drops. A relative floor if a line needs it.
+- **libv90modem's analogue V.90 against our digital modem** (medium; reproduce with
+  a bm-wan `PLAN` entry `{ proto: 'v90', dir: 'in' }`). It reaches Phase 4 and designs no downstream
+  constellation from our DIL and TRN2d (`V90A_ERR_RATE`, a cleardown CP). The
+  Conexant and BinModem connect, so compare its DIL analysis on our probe with
+  BinModem's.
 
 **4. V.90 open items** (medium; V.90 already connects to the real modem)
 - **Two SynthLinks with echo on the digital end do not connect** (the canceller
   finds no far echo); `block-budget-check` runs V.90 echo-free for that reason.
-- **One early real call lost its upstream 0.3 s into data**; not understood.
 - **Not done in §9.6**: CPs's silence form, and stepping down on its own.
-- **An offset clock**: blocked on BinModem, whose analogue receiver falls back at
-  DIL at ±100 ppm. Half-physical anyway: a real analogue modem loop-times to the
-  network clock.
-- **Telephony impairments**: a jitter buffer's slips and dropouts, and a codec
-  waveform at our end (no SIP-delivered call has one). Discuss before building.
 
-**5. Smaller protocol items** (low gain)
-- **V.32/V.32bis §8, change of rate without a retrain**, either end. Set aside: no
-  far end to hold it against (BinModem has none).
-- **V.42 Break (8.13), multi-frame SREJ (8.4.5.2), T402/T403**: BinModem has none
-  either. **Vendor CONNECT strings** (`CONNECT 28800/ARQ/V34/LAPM/V42BIS`): tabled by
-  the owner (which styles, how selected, the default are the owner's to decide).
-- **V.22 answering without V.8 on a 2-wire line** still hears its own guard tone in
-  the anti-AA test, as a real automode answerer would need to filter.
+**5. Small checks** (low gain)
+- **Trim comments as files are touched** (CLAUDE.md rule 9: runtime at most 10%
+  comment, harnesses 20%; runtime was about half). Cut history and counterfactuals
+  to DEVLOG and restatements of the code; keep the one-line why and every ITU
+  citation. Stale on the way: `V34.js`'s header lists "no precoder", "no non-linear
+  warping" and "no Viterbi decoder" (all three exist); `V22.js`'s header calls a
+  pre-spandsp V.22bis class "TESTING / NOT KNOWN WORKING" (check what it still is);
+  three comments cite PROTOIMPROVE.md, which is gone (`V34.js` Figure 16 note,
+  `V32Startup.js`, `tools/tests/v32-startup-check.js`), and `vendor/config.js`'s B2BUA
+  note says "see PJSIP.md", which never existed (rebuild after); about a dozen cite HANDOFF.md
+  or PROTOCOLS.md, which rule 6 forbids.
 - **Read Figures 2-1/2-2 of V.32bis for the training states' level.** BinModem's
   notes put A B C D at (−6,−2), (2,−6), (6,2), (−2,6), mean energy 40 against the data
-  constellation's 41 at 14 400 and 42 at 12 000; `V32bis.js`'s `SU_GAIN` scales them
-  to 41. To check, not yet a defect.
+  constellation's 41 at 14 400 and 42 at 12 000; `SU_GAIN` scales them to 41.
 - **V.32's NT/MT on a line with delay** (127/64 T on the zero-delay loopback,
   146/109 T against BinModem): `bm-v32` with delay should see both grow by the round
-  trip. The turnaround is scheduled on one sample clock, which the real-time pump
-  lets drift ±48 T from the other.
-- **Mismatched SynthLink ends** (a V.8 caller meeting plain ANS takes the `non-v8`
-  fallback; a no-V.8 caller meeting ANSam waits it out) are tested only against
-  BinModem (`bm-nov8`); only an old cached page against a new server would do it.
+  trip.
+- **V.22 answering without V.8 on a 2-wire line** still hears its own guard tone in
+  the anti-AA test, as a real automode answerer would need to filter.
+- **Parked, no far end has them**: V.32/V.32bis §8 rate change without a retrain;
+  V.42 Break (8.13), multi-frame SREJ (8.4.5.2), T402/T403. **Vendor CONNECT
+  strings** (`CONNECT 28800/ARQ/V34/LAPM/V42BIS`) are tabled by the owner.
 
 **6. Confirmations only the owner can make** (no code until something fails)
-- **ATASCII against a live board**: typing (EOL, the backtick's inverse toggle —
-  SyncTERM only shows that flag; bit 7 on typed keys is ours); the 80-column XEP80
-  mode is not started.
-- **PETSCII 40 on a real screen**: harnesses assert the face, not whether 0.8333
-  reads right beside art cut at 0.75. Worth an eye on `wordbbs.hopto.org:64128`.
-  **PETSCII start attributes**: SyncTERM's manual gives C64 40x25 0x6E and C128 40x25
-  0xBD; `petscii40` starts on 15. Untouched pending the owner's research.
 - **A multi-file YMODEM batch** against a real board (single files are confirmed;
   `?xferdebug=1` if anything misbehaves).
-- **Drive sync between TWO devices**, and a delete propagating.
 - **High-traffic mode under a real crowd**: the threshold path (N > 1) and a real
-  spike are unmeasured, and nothing reports the CPU it saves (the sysop page counts
-  bytes, not load).
-- **The blank-terminal repaint is a mitigation, not a diagnosis.** It assumes a
-  backing store discarded while the page was hidden. If the symptom survives on a
-  real device, a lost atlas would present identically and need a rebuild, not an
-  invalidate.
+  spike are unmeasured, and nothing reports the CPU it saves.
 - Deferred UI: long-press / mouse-hold for the font picker on every board.
 
 **7. Later, and only by decision**
-- **D-Modem, through synthmodem only** (AGPL; nothing of it enters this repo).
-  SynthLink ↔ synthmodem's D-Modem backend and BinModem ↔ D-Modem over SIP, per
-  protocol, V.34 first. Lower value now that a real modem connects to everything.
-  BinModem's own `run-dmodem.bat` already places calls to D-Modem at V.90, V.34,
-  V.92, V.32bis and V.22bis.
+- **A call that cannot retrain clears down** (small). A V.32/V.32bis retrain that
+  stalls now steps down and tries again, and keeps trying while the far end still
+  sends carrier; BinModem ends the call (NO CARRIER) once a start-up has gone a
+  minute without reaching data, as a real modem gives up. A cap of about a minute
+  of retraining without data, per call, then a clean hang-up.
 - **V.92 — lowest.** What it adds to V.90: PCM upstream (up to 48 000 against V.34's
-  33 600), Quick Connect (a second call skips most of training, about 3 s of 16 in
-  BinModem), Modem on Hold (no use on a WebSocket) and V.44 (already done). On the
-  browser path the gain is small: the upstream is keystrokes and uploads, and a few
-  seconds off a second call. Its real value is completeness: the owner's Conexant
-  is a V.92 modem. The cost is large: our digital modem would need a receiver for
-  upstream codewords and our analogue modem a precoder and upstream encoder, plus
-  the QC signals and V.92's Phase 1–4 changes. **BinModem has a V.92 in progress**
-  at the pinned commit (`crates/datapump/src/v92/`, about 25k lines; the
-  clause-by-clause reading and a 62-package plan in `docs/design/v92/`), BinModem to
-  BinModem only, never against a real V.92 modem. It is the reference to port from
-  if this is taken up, and its reading is a second reading (the clause decides);
-  start where it started, with a spike that shows PCM upstream carries data. It
-  needs V.8 capability bits and the fallback to V.90/V.34 upstream represented.
+  33 600), Quick Connect, Modem on Hold (no use on a WebSocket) and V.44 (done). On
+  the browser path the gain is small; its value is completeness (the owner's
+  Conexant is a V.92 modem). The cost is large: an upstream codeword receiver in our
+  digital modem, a precoder and upstream encoder in our analogue one, QC signals and
+  V.92's Phase 1–4 changes. **BinModem has a V.92 in progress** at the pinned commit
+  (`crates/datapump/src/v92/`, about 25k lines; `docs/design/v92/`), BinModem to
+  BinModem only: the reference to port from, a second reading. Start with a spike
+  that shows PCM upstream carries data.
 
 **Decided, not doing.** V.29 onto V.8 (`v29hd` exists as a mode bit, so the cost
 is low, but V.29 is half-duplex with its own connect script; parked, not in the
-menu). V.8bis (nothing here needs it). BinModem at run time
+menu). V.8bis (nothing here needs it). D-Modem as a test peer (AGPL, via synthmodem only;
+little value now that a real modem connects to everything). An offset clock for V.90
+(BinModem's analogue receiver falls back at ±100 ppm, and a real analogue modem
+loop-times to the network clock). BinModem at run time
 (its datapump builds for wasm32, and it is still a test peer and a reference only:
 shipped code stays JavaScript). Fixing mobile backgrounding ending a modem call
 (see the watch-out).

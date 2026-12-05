@@ -309,7 +309,7 @@ section('lapm', () => {
   const dataFrom = (l) => events(l).filter((e) => e.type === 'Data').flatMap((e) => e.data);
   const has = (evs, t, cause) => evs.some((e) => e.type === t && (cause === undefined || e.cause === cause));
   const deliverLosing = (from, to, lose) => { const sent = []; let x; while ((x = from.pollTransmit())) { if (x[0].type === 'I') { sent.push(x[0].ns); if (x[0].ns === lose) continue; } to.receive(x[0], x[1]); } return sent; };
-  const connected = (srej) => { const [a, b] = pair(); a.setSelectiveReject(srej); b.setSelectiveReject(srej); a.connect(); settle(a, b); return [a, b]; };
+  const connected = (srej) => { const [a, b] = pair({ n401: 1 }); a.setSelectiveReject(srej); b.setSelectiveReject(srej); a.connect(); settle(a, b); return [a, b]; };
   const recover = (srej) => { const [a, b] = connected(srej); for (let i = 0; i < 5; i++) a.sendData([0x61 + i]); deliverLosing(a, b, 2); deliver(b, a); const again = deliverLosing(a, b, null); settle(a, b); return [again, dataFrom(b)]; };
   { const [again, data] = recover(false); ok(eq(again, [2, 3, 4]) && eq(data, bytes('abcde')), 'a reject asks for the lost frame and everything after it'); }
   { const [again, data] = recover(true); ok(eq(again, [2]) && eq(data, bytes('abcde')), 'a selective reject asks for the lost frame and no others'); }
@@ -575,6 +575,29 @@ section('stack', () => {
   { let good = true; for (const role of [O, A]) { const st = new Stack(role, new L.Params()).withoutDetection(); const d = new Decoder(FCS16); let control = null;
       for (let k = 0; k < 4000; k++) { const r = d.feed(st.nextBit()); if (r && r.ok) { control = r.ok[1]; break; } } if (control !== 0xaf) good = false; }
     ok(good, 'an XID command goes out with its poll bit clear'); }
+  // Writes are one stream: however the terminal hands bytes over, the I frames and
+  // the compressed size are about those of one write. The control frames each write.
+  {
+    const iFrames = (st) => st.takeLog().filter((f) => f.outbound).map((f) => F.decodeFrame(f.body, F.peerOf(O))).filter((r) => r.ok && r.ok.frame.type === 'I').map((r) => r.ok.frame.info.length);
+    const text = cycle('Welcome to the board. Type /help for help.\r\n', 3000), rnd = (() => { const nx = xorshift(99); return Array.from({ length: 3000 }, () => nx() & 0xff); })();
+    const run = (data, piece, codec, perWrite) => {
+      const [a, b] = negotiated(); if (codec === 'V.42bis') b.withoutV44(); if (codec === 'none') { a.withoutV42bis(); b.withoutV44(); }
+      a.connect(); settle(a, b, 40000); a.takeLog();
+      if (perWrite) { const c = a.compression; a.send = (d) => a.lapm.sendData(c ? c.encode(Array.from(d)) : Array.from(d)); a.lapm._nextInfo = function () { return this.pending.shift(); }; }
+      for (let i = 0; i < data.length; i += piece) a.send(data.slice(i, i + piece));
+      settle(a, b, 600000); const fr = iFrames(a);
+      return { exact: eq(b.takeReceived(), data), frames: fr.length, octets: fr.reduce((n, x) => n + x, 0), name: a.compressionName() };
+    };
+    let good = true, ctl = true;
+    for (const codec of ['V.44', 'V.42bis', 'none']) for (const [dn, data] of [['text', text], ['random', rnd]]) {
+      const whole = run(data, data.length, codec), kb = run(data, 1024, codec), one = run(data, 1, codec);
+      const fine = (r) => r.exact && r.frames <= whole.frames + 2 && r.octets <= whole.octets * 1.05 + 16;
+      if (!(whole.exact && fine(kb) && fine(one) && whole.name === (codec === 'none' ? null : codec))) { good = false; console.log(`  ${codec} ${dn}: whole ${JSON.stringify(whole)} 1 kB ${JSON.stringify(kb)} bytes ${JSON.stringify(one)}`); }
+      if (codec === 'V.44' && dn === 'text') { const c = run(data, 1, codec, true); if (!c.exact || c.frames <= whole.frames * 4) ctl = false; }
+    }
+    ok(good, 'whole, 1 kB and byte writes cross exact, in about the frames and octets of one write');
+    ok(ctl, 'NEGATIVE CONTROL: framed and flushed per write, byte writes take many times the frames');
+  }
 });
 
 section('stack-far-ends', () => {

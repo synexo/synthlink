@@ -35,7 +35,9 @@ const callLog = (() => { try { return fs.readFileSync(path.join(dir, 'call.log')
 // --role originate: a dial.js capture (its call.log says "role originate"), our modem calling.
 const role = opt('--role', /^role originate/m.test(callLog) ? 'originate' : 'answer');
 const proto = opt('--proto', path.basename(path.resolve(dir)).split('_').pop());
-const menu = role === 'originate' && proto === 'auto' ? require('../../lib/sip/ModemLeg').CALL
+// dial.js's call.log names what it offered ("offered V34/V32bis/..."): its --menu.
+const offered = (/^role originate; offered ([\w/]+)/m.exec(callLog) || [])[1];
+const menu = role === 'originate' && proto === 'auto' ? (offered ? offered.split('/') : require('../../lib/sip/ModemLeg').CALL)
            : proto === 'auto' ? AUTO : [proto];
 
 const config = require('../../vendor/synthlink-config');
@@ -66,6 +68,11 @@ nat.v8ModulationModes = menu.slice();
   const logTxt = (() => { try { return fs.readFileSync(path.join(dir, 'call.log'), 'utf8'); } catch (_) { return ''; } })();
   nat.enableV8 = !/\bV\.8 off\b/.test(logTxt) && opt('--v8', 'on') !== 'off';
   nat.errorControl = { ...nat.errorControl, enabled: !/\bV\.42 off\b/.test(logTxt) };
+  // dial.js's --v32-trn ("V.32 TRN N"), or --v32-trn here
+  const trn = +((logTxt.match(/\bV\.32 TRN (\d+)/) || [])[1] || opt('--v32-trn', 0));
+  if (trn) require('../../vendor/src/dsp/protocols/V32bis').V32bis.trnSymbols = trn;
+  const mirror = +((logTxt.match(/\bV\.32 mirror (-?1)\b/) || [])[1] || opt('--v32-mirror', 0));
+  if (mirror) require('./slipmirror').install(Math.sign(mirror));
 }
 nat.v90Rate = +opt('--v90-rate', 56000);
 config.logging.level = opt('--dsp-log', 'debug');
@@ -117,10 +124,51 @@ dsp.on('audioOut', (f32) => {
     if (o[i] !== tx.octets[sent + i]) diverged = sent + i;
   }
   sent += o.length;
+  line.pump();
 });
+// answer.js's line: its banner, its echo, its commands (/retrain, /reneg, /flood,
+// /stats) answered as the call answered them, so data mode replays as well. A
+// dial.js capture (originate) types on a wall-clock timer and gets none of it.
+const { EchoLine } = require('./lib/EchoLine');
+// Each /stats reply the call sent: from call.log, or for a capture older than that
+// note, from the run's modem.txt (the calling modem's screen, one level up).
+const statsReplies = (() => {
+  const logged = [...callLog.matchAll(/\/stats reply (\[.*\])\s*$/gm)].map((m) => JSON.parse(m[1]));
+  if (logged.length) return logged;
+  let screen = '';
+  try { screen = fs.readFileSync(path.join(dir, '..', 'modem.txt'), 'latin1'); } catch (_) { return []; }
+  const lines = screen.split('\n').map((l) => l.replace(/\r$/, '')), out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] !== '>> /stats' || lines[i + 1] !== '/stats') continue;
+    const reply = [];
+    for (let j = i + 2; j < lines.length && lines[j] !== ''; j++) reply.push(lines[j]);
+    out.push(reply);
+  }
+  return out;
+})();
+class ReplayLine extends EchoLine {
+  note(s) { console.log(`[replay line ${(sent / 8000).toFixed(3)}s] ${s}`); }
+  stats() {
+    const r = statsReplies.shift();
+    if (!r) this.note('/stats: no record of its reply; the transmit parts from tx.wav here');
+    return r || ['(replay)'];
+  }
+  hangup(why) { this.note(`hang up (${why})`); }
+}
+const line = new ReplayLine();
+line.dsp = dsp;
 dsp.on('phase', (d) => console.log(`[replay ${stamp()} line ${(sent / 8000).toFixed(3)}s] phase ${d.protocol || ''} ${d.phase} ${d.signal}`));
-dsp.on('connected', (i) => console.log(`[replay ${stamp()}] CONNECT ${i.protocol} ${i.bps} ${i.errorControl || ''} ${i.compression || ''}`));
-dsp.on('data', (b) => console.log(`[replay ${stamp()}] data ${JSON.stringify(b.toString('latin1'))}`));
+dsp.on('connected', (i) => {
+  console.log(`[replay ${stamp()}] CONNECT ${i.protocol} ${i.bps} ${i.errorControl || ''} ${i.compression || ''}`);
+  line.info = i;
+  const p = i.instance;
+  if (p && typeof p.on === 'function') {
+    p.on('retrain', (e) => line.note(`retrain (${e && e.why || ''})`));
+    p.on('retrained', (e) => line.note(`${e && e.renegotiated ? 'renegotiated' : 'retrained'} at ${e && e.bps} bps`));
+  }
+  if (role === 'answer') line.greet(i);
+});
+dsp.on('data', (b) => { console.log(`[replay ${stamp()}] data ${JSON.stringify(b.toString('latin1'))}`); if (role === 'answer') line.echo(b); });
 // --v32-trellis, as answer.js's; read from call.log when that call used it.
 let trellis = argv.includes('--v32-trellis');
 try { trellis = trellis || /V\.32 trellis offered/.test(fs.readFileSync(path.join(dir, 'call.log'), 'utf8')); } catch (_) {}

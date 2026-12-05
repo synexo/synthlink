@@ -587,6 +587,9 @@ let linkMode = 'modem';
 // #port, so every `${host}:${port}` match keeps working; splitHP() undoes that
 // join and shownHP() is the only form that is ever displayed or remembered.
 let sipCall = false;               // this call is a SIP dial string, on a byte link
+// The SIP call's own audio (the server's modem and the far one), asked for at dial:
+// binary frames then carry a tag byte (0 payload, 1 far, 2 ours) and G.711 in `sipLaw`.
+let sipTagged = false, sipLaw = 'PCMU';
 const SIP_PORT = 'sip';
 const isSipHost = (h) => /^\s*sips?:/i.test(String(h || ''));
 function splitHP(v) {
@@ -1899,6 +1902,7 @@ function servedList(name) {
 }
 const WEB_SKIP_V8 = servedList('app-skip-v8');
 const WEB_SKIP_V42 = servedList('app-skip-v42');
+const WEB_SKIP_COMP = servedList('app-skip-comp');
 const MS_TABLE = msCommandsFor(WEB_SKIP_V8);
 // A typed AT+MS that differs from the site's string, for the protocol it named,
 // until the menu is changed by hand.
@@ -1909,6 +1913,7 @@ function callOptions(proto) {
   const v8 = o ? o.v8 : !WEB_SKIP_V8.includes(proto);
   return { v8: proto !== 'Bell103' && (v8 || V8_REQUIRED.includes(proto)),
            v42: !WEB_SKIP_V42.includes(proto),
+           comp: !WEB_SKIP_COMP.includes(proto),
            minBps: o ? o.minBps : null, maxBps: o ? o.maxBps : null };
 }
 const DIRECT_ECHO = '[Telnet - Modem Bypassed]';
@@ -1920,7 +1925,9 @@ const DIRECT_COMMAND = 'ATZ';
 function echoMSCommand(sel) {
   if (sel === 'direct') return termEcho(`\r\n${DIRECT_COMMAND}\r\n${DIRECT_ECHO}\r\n`);
   const cmd = MS_TABLE[sel];
-  if (cmd) termEcho(`\r\n${cmd}\r\nOK\r\nAT+ES=${esFieldsFor(sel, WEB_SKIP_V42)}\r\nOK\r\n`);
+  // V.250's +DS (V.42bis) and +DS44 (V.44): off under V.42 where the site runs it bare.
+  const ds = !WEB_SKIP_V42.includes(sel) && WEB_SKIP_COMP.includes(sel) ? 'AT+DS=0\r\nOK\r\nAT+DS44=0\r\nOK\r\n' : '';
+  if (cmd) termEcho(`\r\n${cmd}\r\nOK\r\nAT+ES=${esFieldsFor(sel, WEB_SKIP_V42)}\r\nOK\r\n${ds}`);
 }
 
 // ─── AT command parsing (pure) ───────────────────────────────────────────────
@@ -2180,7 +2187,7 @@ function afterDialTone(gen, fn) {
 // played by the caller while the name was being resolved, hence `leadSecs`) →
 // DTMF for each IP digit (fast) → ~500ms pause → ~1s single ringback → ~250ms
 // pause → answer click → ~250ms pause. All audio-clock scheduled.
-function playDialSequence(ip, leadSecs = 1.0, onRing = null) {
+function playDialSequence(ip, leadSecs = 1.0, onRing = null, ring = true) {
   monitor.ensure();
   const digits = String(ip).replace(/\D/g, '');
   // Length first, so the whole sequence is one buffer. Same numbers as before.
@@ -2192,16 +2199,26 @@ function playDialSequence(ip, leadSecs = 1.0, onRing = null) {
     const pair = DTMF[ch];
     if (pair) { i = tones.renderDual(pcm, i, pair[0], pair[1], 0.075, 0.26); i += tones.secs(0.055); }
   }
-  i += tones.secs(0.5);                                    // pause before ringing
-  // The far end is ringing from here. A simulated call announces that to the
-  // server, which is why this is a callback rather than a fixed delay outside:
-  // the moment is the sequence's own, and it moves with the digit count.
-  if (onRing) setTimeout(onRing, (i / SR + BUS_WRITE_LEAD / SR) * 1000);
-  i = tones.renderDual(pcm, i, 440, 480, 1.0, 0.20);       // US ringback (single, short)
-  i += tones.secs(0.4);                                    // pause, then the far end answers
+  if (!ring) i += tones.secs(0.3);                         // a SIP call's own audio rings
+  else {
+    i += tones.secs(0.5);                                  // pause before ringing
+    // The far end is ringing from here. A simulated call announces that to the
+    // server, which is why this is a callback rather than a fixed delay outside:
+    // the moment is the sequence's own, and it moves with the digit count.
+    if (onRing) setTimeout(onRing, (i / SR + BUS_WRITE_LEAD / SR) * 1000);
+    i = tones.renderDual(pcm, i, 440, 480, 1.0, 0.20);     // US ringback (single, short)
+    i += tones.secs(0.4);                                  // pause, then the far end answers
+  }
   monitor.playClip(pcm.subarray(0, i));
   // The bus applies its own lead; the caller only has to outlast the sequence.
   return new Promise((res) => setTimeout(res, (i / SR + BUS_WRITE_LEAD / SR) * 1000));
+}
+
+/** A SIP dial's touch tones: its number's digits, else its host's if an address; null asks the server. */
+function sipDialDigits(d) {
+  const n = d ? d.target.replace(/\D/g, '') : '';
+  if (n || !d || !d.host) return n;
+  return /^[\d.]+$/.test(d.host) ? d.host.replace(/\D/g, '') : null;
 }
 
 // Reorder — "fast busy" — 480+620 Hz, 0.25 s on, 0.25 s off.
@@ -2506,6 +2523,31 @@ function floatToInt16(f32) {
   }
   return b;
 }
+// G.711 octets to the bus's floats (16-bit linear over 32768), per G.711 Tables 1a/2a.
+const G711_TABLES = {};
+function g711ToFloat(oct, law) {
+  let t = G711_TABLES[law];
+  if (!t) {
+    t = G711_TABLES[law] = new Float32Array(256);
+    for (let o = 0; o < 256; o++) {
+      let v;
+      if (law === 'PCMA') {
+        const a = o ^ 0x55, e = (a >> 4) & 7, m = a & 15;
+        v = e ? ((m << 4) + 0x108) << (e - 1) : (m << 4) + 8;
+        if (!(a & 0x80)) v = -v;
+      } else {
+        const u = ~o & 0xff, e = (u >> 4) & 7, m = u & 15;
+        v = (((m << 3) + 0x84) << e) - 0x84;
+        if (u & 0x80) v = -v;
+      }
+      t[o] = v / 32768;
+    }
+  }
+  const f = new Float32Array(oct.length);
+  for (let i = 0; i < oct.length; i++) f[i] = t[oct[i]];
+  return f;
+}
+
 function int16ToFloat(ab) {
   const dv = new DataView(ab), n = ab.byteLength >> 1, o = new Float32Array(n);
   for (let i = 0; i < n; i++) o[i] = dv.getInt16(i * 2, true) / 32768;
@@ -3031,7 +3073,7 @@ function connect(opts) {
     // server's modem runs the same.
     const opts_ = callOptions(modemProto);
     config.modem.native.enableV8 = opts_.v8;
-    config.modem.native.errorControl = { ...config.modem.native.errorControl, enabled: opts_.v42 };
+    config.modem.native.errorControl = { ...config.modem.native.errorControl, enabled: opts_.v42, compression: opts_.comp ? 'both' : 'none' };
   }
 
   // The speaker, for a connect=auto call and for the ordinary dial after one.
@@ -3058,6 +3100,8 @@ function connect(opts) {
     // music, which plays through its own context and works fine here. The box
     // should read as deliberately idle, not broken.
     if (monitor.mode === 'auto') monitor.autoOn = true;
+    // A SIP board's call is heard, though: its audio comes from the server.
+    if (sipCall) { monitor.prime(); monitor._applyGain(); }
   }
   updateListenUI();
   setCallUI(true); extBtn.disabled = true; protocolEl.disabled = true;
@@ -3082,8 +3126,11 @@ function connect(opts) {
     if (!callLive(gen) || !sock || sock.readyState !== WebSocket.OPEN) return;
     // A SIP board's modem is ours on the server: the menu's modulation is what it offers.
     const co = callOptions(modemProto);
-    const offer = sel === 'direct' ? {} : { protocol: modemProto, v34Rate: co.maxBps || v34Rate, v8: co.v8, v42: co.v42, minBps: co.minBps || undefined };
-    sock.send(JSON.stringify(sipCall ? { type: 'dial', host, link: 'data', ...offer, ...windowSize() }
+    const offer = sel === 'direct' ? {} : { protocol: modemProto, v34Rate: co.maxBps || v34Rate, v8: co.v8, v42: co.v42, comp: co.comp, minBps: co.minBps || undefined };
+    // The call's audio until CONNECT, as a modem's speaker; Listen keeps it all call.
+    sipTagged = sipCall; sipLaw = 'PCMU';
+    const audio = monitor.mode === 'listen' ? 'call' : 'connect';
+    sock.send(JSON.stringify(sipCall ? { type: 'dial', host, link: 'data', audio, ...offer, ...windowSize() }
                                      : { type: 'dial', host, port, link: 'direct', ...windowSize() }));
   }
 
@@ -3101,6 +3148,7 @@ function connect(opts) {
                             v34Rate: config.modem.native.v34Rate,
                             v8: config.modem.native.enableV8 !== false,
                             v42: config.modem.native.errorControl.enabled !== false,
+                            comp: config.modem.native.errorControl.compression !== 'none',
                             ...windowSize() }));
     simStep('handshake');
     dsp = new ModemDSP('originate');
@@ -3209,7 +3257,18 @@ function connect(opts) {
   // both were silent before. Bypass places no call and so gets no tone, the same
   // reason it has no DTMF and no ringback.
   dialToneClip = null;
-  if (linkMode === 'modem') startDialTone();
+  if (linkMode === 'modem' || sipCall) startDialTone();
+  // A SIP dial lifts the handset too: dial tone, its digits, then the dial.
+  let sipDialled = false;
+  const sipDialOut = (digits) => {
+    if (sipDialled || !callLive(gen)) return;
+    sipDialled = true;
+    if (resolveDeadline) { clearTimeout(resolveDeadline); resolveDeadline = null; }
+    afterDialTone(gen, () => {
+      stopDialTone();
+      playDialSequence(digits, 0, null, false).then(() => { if (callLive(gen)) startDirect(); });
+    });
+  };
 
   const sock = new WebSocket(`${proto}://${location.host}`);
   ws = sock;
@@ -3220,7 +3279,13 @@ function connect(opts) {
     setStatus('dialing…');
     // Off hook first: the answer says whether this call is simulated, and the
     // dial sequence below is the first thing that depends on it.
-    if (sipCall) { startDirect(); return; }   // the server resolves and dials it
+    if (sipCall) {                            // the server resolves and dials it
+      const d = window.SipDial.parse(host), digits = sipDialDigits(d);
+      if (digits !== null) { sipDialOut(digits); return; }
+      sock.send(JSON.stringify({ type: 'resolve', host: d.host }));   // only for its digits
+      resolveDeadline = setTimeout(() => sipDialOut(''), RESOLVE_DEADLINE_MS);
+      return;
+    }
     if (linkMode === 'modem') sock.send(JSON.stringify({ type: 'offhook' }));
     sock.send(JSON.stringify({ type: 'resolve', host }));   // ask the server for the IP to "dial"
     // See RESOLVE_DEADLINE_MS: the tone has to outlast the wait, so if the wait
@@ -3241,6 +3306,8 @@ function connect(opts) {
       // High-traffic mode: the server's answer to our off-hook, and the one
       // thing this call needs to know before it plays anything.
       if (m.type === 'mode') { simulated = !!m.simulate && linkMode === 'modem'; return; }
+      if (m.type === 'sipAudio') { sipLaw = m.law === 'PCMA' ? 'PCMA' : 'PCMU'; return; }
+      if (sipCall && (m.type === 'resolved' || m.type === 'resolveError')) { sipDialOut(String(m.ip || '').replace(/\D/g, '')); return; }
       if (m.type === 'resolved') {
         // The answer arrived, so the lookup backstop has done its job. Cleared
         // for every link mode: the modem path also clears it in stopDialTone(),
@@ -3293,7 +3360,13 @@ function connect(opts) {
       return;
     }
     // Direct mode: binary frames are payload bytes, not PCM.
-    if (linkMode === 'direct') { feedTerminal(new Uint8Array(ev.data)); return; }
+    if (linkMode === 'direct') {
+      const u8 = new Uint8Array(ev.data);
+      if (!sipTagged) { feedTerminal(u8); return; }
+      if (u8[0] === 0) feedTerminal(u8.subarray(1));
+      else if (u8[0] === 1 || u8[0] === 2) monitor.feed(u8[0] === 1 ? 'rx' : 'tx', g711ToFloat(u8.subarray(1), sipLaw));
+      return;
+    }
     // Simulated: payload too, but it is MODULATED rather than drawn. The local
     // answer modem carries it and the terminal gets it out of the carrier, at
     // the carrier's own rate. The server has already paced it to that rate, so
@@ -3508,7 +3581,7 @@ function cleanup() {
   showFavButton(false);            // heart out, "BBS" label back
   setLed('');
   linkMode = 'modem';              // scope box returns to the waveform view
-  sipCall = false;
+  sipCall = false; sipTagged = false;
   tpReset();
   // Back to the idle line — after a beat, so the reason the call ended stays
   // readable. Also refresh the dial totals: this call just changed them.
@@ -3772,6 +3845,7 @@ const guideSearchURL = (name) => `${GUIDE_URL}?s=${encodeURIComponent(name)}`;
       sendB.hidden = !live; recvB.hidden = !live;
       if (!xferActive()) showActions();
     }
+    if (sipView && !sipView.hidden) hideSip();
     modal.removeAttribute('hidden');
     document.addEventListener('keydown', onKey, true);
     favB.focus();
@@ -3848,6 +3922,7 @@ const guideSearchURL = (name) => `${GUIDE_URL}?s=${encodeURIComponent(name)}`;
     $('bbsactions').setAttribute('hidden', '');
     xferBox.removeAttribute('hidden');
     $('xferprotorow').setAttribute('hidden', '');
+    if (sipView) sipView.setAttribute('hidden', '');
     $('xferprogress').removeAttribute('hidden');
     $('xferstat').textContent = 'starting…';
     goB.setAttribute('hidden', '');
@@ -3880,6 +3955,81 @@ const guideSearchURL = (name) => `${GUIDE_URL}?s=${encodeURIComponent(name)}`;
     sendB.textContent = xferSuggest ? 'Send file  ·  board is waiting' : 'Send file';
     favBtn.classList.toggle('offer', !!xferSuggest && !xferActive());
   };
+
+  // ── the SIP dial-string helper ────────────────────────────────────────────
+  // Fields in, a dial string out, into the manual field; it never dials. Shown
+  // only where the server takes a web caller's own sip: strings.
+  const sipB = $('bbssip'), sipView = $('bbssipview');
+  const sipF = {};
+  for (const k of ['number', 'host', 'port', 'user', 'pass', 'domain', 'proxy', 'tcp']) sipF[k] = $('sip' + k);
+  const sipShown = $('sipshown'), sipNote = $('sipnote'), sipUse = $('sipuse'), sipBack = $('sipback');
+  const haveSip = !!(window.SipDial && sipB && sipView && sipShown && sipNote && sipUse && sipBack &&
+                     Object.values(sipF).every(Boolean) &&
+                     (document.querySelector('meta[name="app-sip-dials"]') || {}).content === '1');
+  let sipOut = '';
+  function sipBuild() {
+    const v = (k) => sipF[k].value.trim();
+    if (!v('number') || !v('host')) return { s: '', why: 'A number and a server are needed.' };
+    if (sipF.pass.value && !v('user')) return { s: '', why: 'A password needs an account.' };
+    const port = v('port') || '5060';
+    let s = `sip:${v('number')}@${v('host')}${port === '5060' ? '' : ':' + port}`;
+    const d0 = window.SipDial.parse(s);
+    if (!d0) return { s: '', why: 'The number, server or port is not one this server can dial.' };
+    let raw = window.SipDial.format({ ...d0, user: v('user'), pass: sipF.pass.value,
+                                      domain: '', transport: sipF.tcp.checked ? 'tcp' : 'udp' });
+    if (v('domain')) raw += `;domain=${v('domain')}`;
+    if (v('proxy')) raw += `;proxy=${v('proxy')}`;
+    const d = window.SipDial.parse(raw);
+    if (!d) return { s: '', why: 'The domain or proxy is not a host name this server can use.' };
+    return { s: window.SipDial.format(d), why: '' };
+  }
+  function sipRefresh() {
+    const { s, why } = sipBuild();
+    sipOut = s;
+    sipShown.value = s ? window.SipDial.redact(s) : '';
+    sipNote.textContent = why || 'Goes into the host:port field; Connect dials it.';
+    sipNote.classList.toggle('bad', !!why);
+    sipUse.disabled = !s;
+  }
+  function showSip() {
+    // Start from the current destination when it is already a sip: string.
+    // Not from a listed board's saved account: that login is the server's, not theirs.
+    const p = isSipHost(hostEl.value) ? window.SipDial.parse(hostEl.value) : null;
+    const d = p && !p.account ? p : null;
+    sipF.number.value = d ? d.target : '';
+    sipF.host.value = d ? d.host : '';
+    sipF.port.value = d && d.port !== 5060 ? String(d.port) : '';
+    sipF.user.value = d ? d.user : '';
+    sipF.pass.value = d ? d.pass : '';
+    sipF.domain.value = d ? d.domain : '';
+    sipF.proxy.value = d && d.proxy ? d.proxy.host + (d.proxy.port !== 5060 ? ':' + d.proxy.port : '') : '';
+    sipF.tcp.checked = !!d && d.transport === 'tcp';
+    sipRefresh();
+    $('bbsactions').setAttribute('hidden', '');
+    sipView.removeAttribute('hidden');
+    sipF.number.focus();
+  }
+  function hideSip() {
+    sipView.setAttribute('hidden', '');
+    sipF.pass.value = '';
+    $('bbsactions').removeAttribute('hidden');
+  }
+  if (haveSip) {
+    sipB.removeAttribute('hidden');
+    sipB.addEventListener('click', showSip);
+    for (const el of Object.values(sipF)) el.addEventListener('input', sipRefresh);
+    sipBack.addEventListener('click', () => { hideSip(); sipB.focus(); });
+    sipUse.addEventListener('click', () => {
+      if (!sipOut) return;
+      if (!manualMode) { manualMode = true; prefs.set('manualMode', true); updateDestUI(); }
+      hostportEl.value = sipOut;
+      commitHostPort();
+      hideSip();
+      close();
+      showToast('SIP dial string in the host:port field');
+      hostportEl.focus();
+    });
+  }
 
   // ── the sign-in control ───────────────────────────────────────────────────
   // One button, three states, and no dialog of its own: the whole feature is a

@@ -6,6 +6,7 @@
   "scripts": {
     "build": "node build.js",
     "start": "node server.js",
+    "test": "node tools/run-tests.js",
     "echo-bbs": "node tools/echo-bbs.js",
     "update-bbslist": "node tools/update-bbslist.js"
   },

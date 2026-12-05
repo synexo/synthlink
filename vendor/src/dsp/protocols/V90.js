@@ -622,14 +622,19 @@ class V90 extends EventEmitter {
    * "Proceed to Phase 3 of the start-up procedure if bits 37:39 of INFO1a indicate
    * the integer 6. If bits 37:39 indicate an integer between 0 and 5, the digital
    * modem shall proceed in accordance with 11.3.1.1/V.34 assuming the role of a
-   * call modem." The second branch is a V.34 call, which this class does not become
-   * — the modulation was already chosen in V.8 — so a mode other than 6 is recorded
-   * rather than acted on, and the connect goes on as V.90.
+   * call modem." The second branch hands the call to the V.34 instance, which
+   * already played the call modem's part of Phase 2; whoever owns this modem takes
+   * it over from the 'fallback' event. A Conexant asks for it on a retrain when the
+   * line will not carry PCM.
    */
   _settlePhase2Digital(info1) {
     this.phase2Mode = info1.mode;
     if (info1.mode !== V90P2.MODE_V90) {
-      this.phase2ModeMismatch = `INFO1a asked for mode ${info1.mode}; this build runs V.90 only`;
+      const v34 = P2.parseInfo(P2.INFO1A, P2.buildInfo(V90P2.INFO1A_V90, info1));
+      this.up.fallBackToCallModem(v34);
+      this.up.txByteQ = this.txByteQ;
+      this.fellBackTo = 'V34';
+      this.emit('fallback', { to: 'V34', instance: this.up });
       return;
     }
     // Table 10 — "UINFO: Ucode of the PCM codeword to be used by the digital modem

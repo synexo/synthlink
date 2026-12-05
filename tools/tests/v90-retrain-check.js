@@ -99,5 +99,59 @@ for (const control of [false, true]) {
   }
 }
 
+// §9.2.1.1.8: an analogue modem may ask for V.34 in INFO1a (bits 37:39 = 0–5), as a
+// Conexant did on a retrain. Its stand-in is a plain V.34 answer modem that reads
+// INFO0d, whose INFO1a is Table 16's, so bits 37:39 are its symbol rate index. The
+// control keeps the digital modem on V.90, which it once did until the far end hung up.
+const { V34 } = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'protocols', 'V34'));
+const V90P2 = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'protocols', 'V90Phase2'));
+const { V90 } = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'protocols', 'V90'));
+function asksForV34(md) {
+  const hs = md.dsp._handshake, select = hs._selectProtocol;
+  hs._selectProtocol = function (name, ...rest) {
+    const lead = this._leadSilenceMs;
+    select.call(this, name, ...rest);
+    if (name !== 'V90') return;
+    const v = new V34('answer');
+    v.setPhase2Profile({ part: 'toneA', peerInfo0: V90P2.INFO0D });
+    v._v90Up = false; v._noRetrain = false;
+    v.setV8Complete(true);
+    if (lead) v.setLeadSilence(lead);
+    this._protocol.removeAllListeners();
+    this._protocol = v; this._protocolName = 'V34';
+    v.on('data', (buf) => this._protocolData(buf));
+    v.once('ready', (info) => { this._state = 'DATA'; this._dataUp({ protocol: 'V34', bps: info.bps, instance: v }); });
+  };
+}
+for (const control of [false, true]) {
+  console.log(`\n[the analogue modem asks for V.34${control ? ': negative control, the digital modem stays on V.90' : ''}]`);
+  const keep = V90.prototype._settlePhase2Digital;
+  let modeSeen = null;
+  V90.prototype._settlePhase2Digital = function (info1) {
+    modeSeen = info1.mode;
+    if (!control) return keep.call(this, info1);
+    this.phase2Mode = info1.mode;
+  };
+  const o = wholeModem('originate', 'V90'), a = wholeModem('answer', 'V90');
+  asksForV34(o);
+  const rx = { o: '', a: '' }, up = { o: [], a: [] }, E = { o, a };
+  for (const k of ['o', 'a']) {
+    E[k].on('ready', (i) => { up[k].push(i); E[k].write(Buffer.from(`${k.toUpperCase()} HELLO\r\n`)); });
+    E[k].on('data', (d) => { rx[k] += d.toString('latin1'); });
+  }
+  for (let b = 0; b < 40 * 50; b++) {
+    const x = o.generateAudio(160), y = a.generateAudio(160);
+    a.receiveAudio(x); o.receiveAudio(y);
+    if (rx.o.endsWith('\n') && rx.a.endsWith('\n')) break;
+  }
+  V90.prototype._settlePhase2Digital = keep;
+  ok(modeSeen !== null && modeSeen !== V90P2.MODE_V90, `INFO1a's bits 37:39 read ${modeSeen}, not 6`);
+  if (control) { ok(!(up.o.length && up.a.length), 'kept on V.90: no connection in 40 s'); continue; }
+  ok(a.dsp._handshake.protocol === 'V34', `the digital modem carries on as V.34 (${a.dsp._handshake.protocol})`);
+  ok(up.a[0] && up.a[0].protocol === 'V34' && up.a[0].errorControl === 'LAPM' && up.o[0] && up.o[0].errorControl === 'LAPM',
+    `both in data with LAPM (${up.a[0] ? `${up.a[0].protocol} @ ${Math.round(up.a[0].bps)}` : '-'})`);
+  ok(rx.o === 'A HELLO\r\n' && rx.a === 'O HELLO\r\n', `text exact both ways — ${JSON.stringify(rx)}`);
+}
+
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

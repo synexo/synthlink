@@ -922,6 +922,7 @@ class HandshakeEngine extends EventEmitter {
     // 0xFFs came through it.
     this._protocol.on('data', (buf) => this._protocolData(buf));
     this._watchRetrain(this._protocol);
+    this._watchFallback(this._protocol);
 
     this._state = HS_STATE.TRAINING;
 
@@ -1212,7 +1213,34 @@ class HandshakeEngine extends EventEmitter {
         });
       }
       this._watchRetrain(fresh);
+      this._watchFallback(fresh);
       if (this._ec) this._ec.relink(fresh);
+    });
+  }
+
+  /**
+   * §9.2.1.1.8/V.90: the analogue modem asked for V.34 in INFO1a, and the digital
+   * modem's V.34 instance carries the call on from Phase 3 in the same sample frame.
+   */
+  _watchFallback(p) {
+    p.on('fallback', ({ to, instance }) => {
+      if (this._protocol !== p) return;
+      const training = this._state === HS_STATE.TRAINING;
+      log.info(`${this._protocolName} → ${to}: the far end asked for it in INFO1a`);
+      p.removeAllListeners();
+      instance.removeAllListeners();
+      this._protocol = instance;
+      this._protocolName = to;
+      instance.on('data', (buf) => this._protocolData(buf));
+      instance.on('ready', (info) => {
+        if (this._protocol !== instance) return;
+        if (this._state !== HS_STATE.TRAINING) { log.info(`${to} retrained @ ${info.bps} bps`); return; }
+        this._state = HS_STATE.DATA;
+        this._probeQueue = null;
+        log.info(`Handshake complete — ${to} @ ${info.bps} bps (fallen back from V90)`);
+        this._dataUp({ protocol: to, bps: info.bps, instance });
+      });
+      if (!training && this._ec) this._ec.relink(instance);
     });
   }
 
@@ -1235,12 +1263,17 @@ class HandshakeEngine extends EventEmitter {
     // into T400 on a LAN and lost it over 60 ms of jitter and a dropped packet.
     const farLateMs = this._role === 'answer' && V22_FAMILY.has(info.protocol) ? V22_FAR_LATE_MS : 0;
     const ec = new ErrorControl({ role: this._role, protocol: p, bps: info.bps, compression: ecfg.compression || 'both',
-      declaredLapm: !!this._v8Lapm, farLateMs });
+      declaredLapm: !!this._v8Lapm, farLateMs, roundTripMs: p.roundTripMs || 0 });
     this._ec = ec;
+    // A retrain or renegotiation while V.42 settles moves the rate CONNECT reports.
+    let now = info;
+    const moved = (e) => { if (e && e.bps) now = { ...now, bps: e.bps }; };
+    p.on('retrained', moved);
     ec.on('data', (buf) => this.emit('data', buf));
     ec.on('settled', (r) => {
+      p.removeListener('retrained', moved);
       log.info(`Error control: ${r.errorControl}${r.compression ? ` / ${r.compression}` : ''}`);
-      this.emit('connected', { ...info, errorControl: r.errorControl, compression: r.compression });
+      this.emit('connected', { ...now, errorControl: r.errorControl, compression: r.compression });
     });
   }
 

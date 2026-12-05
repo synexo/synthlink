@@ -93,6 +93,8 @@ more than on this file, so these are numbers, not adjectives:
 - **GOOGLE-SYNC-SETUP.txt** — the operator's guide to the optional Drive sync (plain
   text because an operator reads it outside a repo).
 - **README.md** — human-facing front page.
+- **SIP.md** — the SIP work list, kept apart from HANDOFF; it is retired when that
+  work is done, so nothing (README, code, HANDOFF, this file) points to it.
 
 ## What this is
 
@@ -138,7 +140,7 @@ public/fonts/             fonts + registry: read index.js's header first; charse
 public/fontmask.js        per-font sharpening, HAND-EDITED, served raw (FONTS.md §5.6)
 public/fontscale.js       hybrid layout + edge-contact classifier
 public/rxjitter.js        receive de-jitter before the demodulator
-lib/site.js               config/site.json: brand, port, dial limits, web V.8/V.42 skip
+lib/site.js               config/site.json: brand, port, dial limits, web V.8/V.42/compression skip
                           lists; {{TOKEN}} substitution into every served .html
 lib/netguard.js           what may be dialled: address policy (a constant; only
                           --allow-private-ips widens it) + port policy (blockedPorts)
@@ -150,7 +152,7 @@ lib/sip/                  SIP in the product, OFF unless sipEnabled: SipStack (U
                           RTP leg, network-clocked), inbound.js (menu, then a VirtualSocket
                           into wss's own connection handler), outbound.js (SipBoard: a
                           board shaped like the telnet socket), JitterBuffer (fixed
-                          depth, far-clock-slaved tick, no slips). SIP.md
+                          depth, far-clock-slaved tick, no slips)
 public/sipdial.js         SIP dial strings for page AND server: parse/format/redact. The
                           password never reaches a log, a pref or a share link
 lib/sysop.js, sysop.html  read-only /sysop page; OFF unless configured; 404 when off;
@@ -207,6 +209,26 @@ Without real files, the harnesses that swap in a scratch config have nothing to
 restore — `logtest` leaves `config/logging.json` pointing at its own `/tmp`
 directory for every later suite. Once in place the files are the operator's: a
 harness that needs other settings writes its own scratch copy and restores it.
+
+## Testing: `npm test`
+
+`npm test` (tools/run-tests.js) runs each harness in its own process in two lanes,
+and reports a skip as a skip: the SOLO set (real time, a browser, a listener or a
+scratch config) one at a time, the rest alongside it in a pool of
+min(4, CPUs − 2) (`TEST_JOBS=1` runs everything one at a time). **A new harness that
+paces in real time, opens a browser or a port, or writes config goes on SOLO.**
+`npm test -- v34 bm-` runs the ones whose name contains either, `--list` names
+them, `TEST_TIMEOUT_S` sets the per-harness limit.
+
+**The release process.** Every release: `npm test` (all but the four long real-time
+harnesses). Add `npm test -- --full` (block-budget-check, lv-v90, twowire-check,
+bm-wan; about 45 min more) only when the release changes `vendor/src/dsp/`,
+`vendor/src/ec/` or the SIP media path (`lib/sip/{ModemLeg,JitterBuffer,Rtp,netsim}.js`).
+The real-modem run is a reduced plan (`tools/sip/plans/mNN-check.txt`) naming only
+the protocols and conditions the release touched; the full real-modem plans are for
+when the modem changed broadly. A harness or scenario that fails for a known reason
+is not left in a default run: fix it, or move it out by name with
+the reason in HANDOFF.md.
 
 ## Testing: the sandbox hangs on long-lived WS listeners
 
@@ -418,7 +440,10 @@ headers cannot warn you about.
   whole calls over real SIP/RTP on localhost (`auto`, `P:nov8` args). A result from a
   REAL modem is the captures: `tools/sip/captures/<time>_<proto>/{rx,tx}.wav, call.log`.
 - `replay.js` runs a capture back through the modem EXACTLY (network clock) and
-  checks itself against tx.wav; `--watch`/`--trace` instrument the protocol.
+  checks itself against tx.wav; `--watch`/`--trace` instrument the protocol. It
+  answers the capture's typing as answer.js did (`tools/sip/lib/EchoLine.js`, both
+  use it), `/stats` from call.log or the run's modem.txt, so `/reneg` and `/retrain`
+  replay too; a dial.js capture takes its offer from call.log.
 - answer.js's default sender (modem thread, 20 ms packets, `--tx-lead 0`) is
   deliberate: every ms of round trip it adds counts against V.34 at 3429.
   `--tx-lead N` (`lib/RtpThread.js`) moves the socket and an N ms send queue to a
@@ -435,7 +460,8 @@ headers cannot warn you about.
   (the answerer's automode, V.32 interworking, delay and V.90 loss steps).
   `test-outbound.ps1` is the other direction: `dial.js` in script mode (`--say`,
   `--expect`, `--min-bytes`, `--hold`) calls the ATA straight, the Conexant answers
-  and echoes; and Netstalgia.
+  and echoes; and Netstalgia. Its `-Parts bulk` is `dial.js --bulk s`: numbered
+  lines checked line by line in the echo (lib/Bulk.js), the damage second by second.
   `rtptap2wav.js` turns a synthmodem RtpBridge tap (d-modem, slmodemd) into a capture.
 
 ## Tooling outside tools/tests/

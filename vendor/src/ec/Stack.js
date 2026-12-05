@@ -51,6 +51,8 @@ const XID_LAST_WAIT_MS = L.PROPAGATION_MS;
 // the next releases the link: a far end that fails the same way every time.
 const UNDECODABLE_RESETS = 3;
 const LOG_FRAMES = 4096;
+// Characters handed to the compressor at a time: its test window's size, V.44's 512.
+const ENCODE_CHUNK = 512;
 
 const Phase = Object.freeze({ Detecting: 'Detecting', Negotiating: 'Negotiating', Protocol: 'Protocol', Transparent: 'Transparent' });
 
@@ -72,8 +74,8 @@ class Compressor {
     else { c.encoder = new V44Encoder(c.transmit); c.decoder = new V44Decoder(c.receive); }
   }
   name() { return this.codec.kind; }
-  /** Compress and flush: a coder holding the last characters back looks like a hung line. */
-  encode(data) { const out = []; this.codec.encoder.encode(data, out); this.codec.encoder.flush(out); return out; }
+  /** Compress; flush at the end, as a coder holding the last characters back looks like a hung line. */
+  encode(data, end = true) { const out = []; this.codec.encoder.encode(data, out); if (end) this.codec.encoder.flush(out); return out; }
   /** Decompress into `out`; false where it would not. */
   decode(data, out) { try { this.codec.decoder.decode(data, out); return true; } catch (e) { return false; } }
 }
@@ -82,6 +84,7 @@ class Stack {
   constructor(role, params = new L.Params()) {
     this._role = role;
     this.lapm = new Lapm(role, DLCI_DATA, params);
+    this.txRaw = []; this.txRawN = 0;     // terminal data waiting for the compressor
     this.encoder = new Encoder(FCS16);
     this.decoder = new Decoder(FCS16);
     this.compression = null;
@@ -143,7 +146,9 @@ class Stack {
     return this;
   }
   _t400Ms() { return D.DEFAULT_T400_MS + this.roundTripMs + this.farLateMs; }
-  _xidLastWaitMs() { return Math.min(this.roundTripMs === 0 ? XID_LAST_WAIT_MS : this.roundTripMs, this.lapm.t401Ms()); }
+  // Never under the unmeasured allowance: a pump's round trip leaves out the far
+  // modem's own turnaround, and a Conexant answered XID 380 ms after a 163 ms one.
+  _xidLastWaitMs() { return Math.min(Math.max(XID_LAST_WAIT_MS, this.roundTripMs), this.lapm.t401Ms()); }
 
   /** Offer compression in XID; what runs is the intersection. */
   offerCompression(c) { this.offer = c; }
@@ -198,7 +203,7 @@ class Stack {
 
   phase() { return this._phase; }
   fcs() { return this.encoder.fcs(); }
-  queued() { return this.lapm.queued(); }
+  queued() { return this.lapm.queued() + this.txRawN; }
   compressing() { return !!this.compression; }
   role() { return this._role; }
   state() { return this.lapm.state(); }
@@ -240,12 +245,29 @@ class Stack {
     this._drain();
   }
 
-  /** Queue terminal data. */
+  /** Queue terminal data: compressed as the line needs it, so writes run as one stream. */
   send(data) {
     if (!data || !data.length) return;
     const c = this.compression;
-    if (c && !c.speculative) this.lapm.sendData(c.encode(Array.from(data)));
+    if (c && !c.speculative) { this.txRaw.push(Array.from(data)); this.txRawN += data.length; }
     else this.lapm.sendData(Array.from(data));        // speculative decodes only
+  }
+
+  /** About a frame ahead of LAPM, flushed only when nothing more is waiting. */
+  _feedLapm() {
+    const c = this.compression;
+    if (!c || c.speculative) { for (const d of this.txRaw.splice(0)) this.lapm.sendData(d); this.txRawN = 0; return; }
+    if (!this.lapm.isConnected()) return;
+    while (this.txRawN && this.lapm.queued() < this.lapm.params.n401) {
+      const chunk = [];
+      while (this.txRaw.length && chunk.length < ENCODE_CHUNK) {
+        const d = this.txRaw[0], take = Math.min(d.length, ENCODE_CHUNK - chunk.length);
+        for (let i = 0; i < take; i++) chunk.push(d[i]);
+        if (take === d.length) this.txRaw.shift(); else this.txRaw[0] = d.slice(take);
+      }
+      this.txRawN -= chunk.length;
+      this.lapm.sendData(c.encode(chunk, this.txRawN === 0));
+    }
   }
 
   takeReceived() { const d = this.delivered; this.delivered = []; return d; }
@@ -270,6 +292,7 @@ class Stack {
         this._note(true, true, body);
         queued = true;
       }
+      this._feedLapm();
       let x;
       while ((x = this.lapm.pollTransmit())) {
         const body = encodeFrame(x[0], DLCI_DATA, this._role, x[1]);
@@ -356,6 +379,9 @@ class Stack {
     }
     // 8.4.5.1: only after both ends said so.
     this.lapm.setSelectiveReject(agreed.srejSingle);
+    // 9.2.3, 9.2.4: never more than either direction agreed.
+    this.lapm.params.n401 = Math.min(agreed.n401Transmit, agreed.n401Receive);
+    this.lapm.params.k = Math.min(agreed.windowTransmit, agreed.windowReceive);
     // Answer every command, never a response (8.10.2, 8.10.3), naming one algorithm, at 16 bits.
     if (kind === COMMAND) {
       const ans = this._proposal().answering(agreed).encode(RESPONSE);

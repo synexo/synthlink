@@ -13,16 +13,18 @@
 #   internet   test-internet.ps1, plans\internet.txt: the internet ladder
 #   m24        test-all.ps1, plans\m24-check.txt: retrains and renegotiation mid-call
 #   outbound   test-outbound.ps1 -Parts ata: SynthLink calling the Conexant (needs -Ata)
+#   bulk       test-outbound.ps1 -Parts bulk: 60 s of lines echoed, V.8 and not, V.42
+#              on and off (needs -Ata; about 35 min)
 #   netstalgia test-outbound.ps1 -Parts netstalgia (needs -Netstalgia), only the
 #              cases matching -NsOnly (default the V.34 and V.90 menus: 3 calls)
-# About three hours with every set. At the end it lists the zips: send them all.
+# About three and a half hours with every set. At the end it lists the zips: send them all.
 # Run from the synthlink folder, synthmodem stopped. Windows PowerShell 5.1.
 
 param(
   [string]$Port = 'COM10',
   [string]$Ata = '',
   [string]$Netstalgia = '',
-  [string]$Sets = 'clean,degraded,internet,m24,outbound,netstalgia',
+  [string]$Sets = 'clean,degraded,internet,m24,outbound,bulk,netstalgia',
   [string]$NsOnly = 'V.34 menu|V.90 menu'
 )
 
@@ -49,6 +51,10 @@ Step 'm24'      { & (Join-Path $sip 'test-all.ps1') -Port $Port -Plan 'tools\sip
 Step 'outbound' {
   if (-not $Ata) { Write-Host '  skipped: no -Ata'; return }
   & (Join-Path $sip 'test-outbound.ps1') -Port $Port -Ata $Ata -Parts ata
+}
+Step 'bulk' {
+  if (-not $Ata) { Write-Host '  skipped: no -Ata'; return }
+  & (Join-Path $sip 'test-outbound.ps1') -Port $Port -Ata $Ata -Parts bulk
 }
 Step 'netstalgia' {
   if (-not $Netstalgia) { Write-Host '  skipped: no -Netstalgia'; return }

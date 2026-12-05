@@ -6,6 +6,9 @@
  *    worked examples, G.711 codewords, the inbound menu; the jitter buffer on a
  *    simulated line and clock (far clock offset, jitter, reordering, loss, an
  *    outage, a new stream): timing kept, no slips, every sample where it belongs.
+ * 1b. REGISTER against a registrar that checks the digest itself: the challenge
+ *    answered, the address it reports behind NAT registered, Expires 0 at stop;
+ *    a wrong password is refused and never registers (the negative control).
  * 2. Real SIP/RTP on loopback through the REAL server.js session handler (`ws`
  *    stubbed, as directtest does, so no WS listener enters the process tree),
  *    real modems at both ends; the test's own modems are host-clocked, standing
@@ -18,6 +21,8 @@
  *       answered, the modems connect, bytes (0xFF included) pass unescaped;
  *    d. the refusals: SIP dials off, a malformed string, a dial not on a data link;
  *    e. the password appears in no log line;
+ *    i. saved accounts: only for a listed board, the login from config, toll limits
+ *       per caller and per board (kept on disk), and the call time limit;
  *    h. with sipSimulateInternet set, an inbound call still connects through it, and
  *       the log says the call was simulated.
  *
@@ -63,6 +68,21 @@ function units() {
   }
   ok(sipdial.redact('sip:1@h.com;pass=x') === '', 'redact() of an unparseable string is empty, never the string');
   ok(sipdial.boardKey(sipdial.parse('sip:ABC@h.com;user=x;pass=y')) === 'sip:abc@h.com:5060', 'boardKey() carries no account');
+  const sa = sipdial.parse('sip:+15035551234;account=trunk');
+  ok(sa && sa.account === 'trunk' && sa.host === '' && sipdial.format(sa) === 'sip:+15035551234;account=trunk' &&
+     sipdial.redact('SIP:1@H.com:5070;account=x') === 'sip:1@h.com:5070;account=x', 'a saved account: the host may be left to it, and nothing is redacted');
+  for (const bad of ['sip:1;account=a;user=b', 'sip:1@h.com;account=a;pass=x', 'sip:1@h.com;account=a;tcp', 'sip:1;account=a b', 'sip:1']) {
+    ok(sipdial.parse(bad) === null, `saved-account string refused: ${JSON.stringify(bad)}`);
+  }
+  const cur = require('../../lib/bbslist').parseCurated('A, sip:5551234@SIP2SIP.info;account=s2s\nB, sip:1@h.com;user=u;pass=p\nC, bbs.example:23\n');
+  ok(cur.length === 2 && cur[0].host === 'sip:5551234@sip2sip.info;account=s2s' && cur[0].port === 'sip' && cur[1].host === 'bbs.example',
+     'curated.txt: a sip: board is kept as written, one with a password is dropped (the list is public)', JSON.stringify(cur));
+  const chk = require('../../lib/site').RULES.sipAccounts.check;
+  const T = { server: 'sip.example.net', user: 'u', pass: 'p', toll: true, maxCallMinutes: 10, minutesPerDay: 120, perSourceMinutesPerDay: 30, perBoardMinutesPerDay: 60 };
+  ok(chk({ t: T, free: { server: 'sip2sip.info', user: 'u', pass: 'p', proxy: 'proxy.sip2sip.info:5060' } }) === null, 'sipAccounts: a toll and a free account pass');
+  ok(chk({ t: { ...T, maxCallMinutes: 0 } }) && chk({ t: { ...T, perBoardMinutesPerDay: undefined } }) && chk({ t: { ...T, minutesPerDay: 0 } }) &&
+     chk({ t: { ...T, colour: 1 } }) && chk({ t: { ...T, user: '' } }) && chk({ 'a b': { server: 'h.com' } }) && chk({ x: { user: 'u' } }),
+     'sipAccounts: a toll account without its caps, an unknown key, a password for nobody, a bad name, no server: each refused');
 
   // RFC 2617 3.5 and RFC 7616 3.9.1's worked examples.
   const c2617 = digest.parseChallenge('Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41"');
@@ -215,6 +235,67 @@ async function netsimUnits() {
   ok(callOffer('direct') === null && callOffer(undefined) === null, 'Telnet (max speed) or nothing: the whole list');
 }
 
+// ─── 1b. REGISTER ───────────────────────────────────────────────────────────
+
+/** A registrar: 401 with a nonce, then 200 only for a digest made with `pass`. */
+async function registrar(pass) {
+  const crypto = require('crypto'), md5 = (x) => crypto.createHash('md5').update(x).digest('hex');
+  const sock = dgram.createSocket('udp4'), seen = [];
+  sock.on('message', (m, rinfo) => {
+    const t = m.toString('latin1');
+    if (!t.startsWith('REGISTER')) return;
+    const h = (n) => { const x = new RegExp(`^${n}:\\s*(.*)$`, 'im').exec(t); return x ? x[1].trim() : ''; };
+    const auth = h('Authorization'), expires = +h('Expires');
+    const reply = (code, reason, extra = '') => sock.send(`SIP/2.0 ${code} ${reason}\r\nVia: ${h('Via')};received=198.51.100.9;rport=40000\r\nFrom: ${h('From')}\r\n` +
+      `To: ${h('To')};tag=r1\r\nCall-ID: ${h('Call-ID')}\r\nCSeq: ${h('CSeq')}\r\n${extra}Content-Length: 0\r\n\r\n`, rinfo.port, rinfo.address);
+    let good = false;
+    if (auth) {
+      const f = {}; auth.replace(/(\w+)="?([^",]*)"?/g, (_, k, v) => { f[k] = v; });
+      const want = md5(`${md5(`${f.username}:t:${pass}`)}:n1:${f.nc}:${f.cnonce}:auth:${md5(`REGISTER:${f.uri}`)}`);
+      good = f.response === want;
+    }
+    seen.push({ contact: h('Contact'), expires, auth: !!auth, good });
+    if (!auth) return reply(401, 'Unauthorized', 'WWW-Authenticate: Digest realm="t", nonce="n1", algorithm=MD5, qop="auth"\r\n');
+    if (!good) return reply(403, 'Forbidden');
+    reply(200, 'OK', `Contact: ${h('Contact')};expires=${expires ? 120 : 0}\r\n`);
+  });
+  await new Promise((r) => sock.bind(0, '127.0.0.1', r));
+  return { port: sock.address().port, seen, close: () => sock.close() };
+}
+
+async function registerUnits() {
+  console.log('1b. REGISTER');
+  const { SipStack } = require('../../lib/sip/SipStack');
+  const { Registration } = require('../../lib/sip/register');
+  const stack = new SipStack({ host: '127.0.0.1', port: 0, publicHost: () => '127.0.0.1' });
+  await stack.start();
+  const svc = { stack, allowed: () => true, withDeadline: (p) => p, log: () => {}, publicHostSet: () => false };
+  const run = async (pass) => {
+    const reg = await registrar('right-pass');
+    const r = new Registration(svc, 'acct', { server: '127.0.0.1', port: reg.port, user: 'alice', pass });
+    await r.start();
+    await until(() => r.state !== 'idle', 4000);
+    return { r, reg };
+  };
+  {
+    const { r, reg } = await run('right-pass');
+    const ok200 = reg.seen.filter((x) => x.good && x.expires > 0);
+    ok(r.state === 'registered' && r.expires === 120, `registered after the challenge, for the registrar's 120 s (${r.state} ${r.expires})`);
+    ok(ok200.length >= 2 && /@127\.0\.0\.1:/.test(ok200[0].contact) && /@198\.51\.100\.9:40000/.test(ok200[ok200.length - 1].contact),
+       'then registered again with the address the registrar sees (NAT)', ok200.map((x) => x.contact).join(' | '));
+    await r.stop();
+    const last = reg.seen[reg.seen.length - 1];
+    ok(last && last.expires === 0 && last.good, 'stop unregisters: Expires 0, with the login');
+    reg.close();
+  }
+  {
+    const { r, reg } = await run('wrong-pass');
+    ok(r.state === 'failed' && !reg.seen.some((x) => x.good), 'NEGATIVE CONTROL: a wrong password is refused and never registers', r.state);
+    await r.stop(); reg.close();
+  }
+  await stack.stop();
+}
+
 // ─── 2. Through server.js ───────────────────────────────────────────────────
 
 class FakeWSS extends EventEmitter {}
@@ -241,6 +322,7 @@ const logDir = require('../../lib/log').logDir();
 const logStart = {};
 if (fs.existsSync(logDir)) for (const f of fs.readdirSync(logDir)) logStart[f] = fs.statSync(path.join(logDir, f)).size;
 const overrides = {};
+const extraCurated = [];
 
 async function viaServer() {
   // A telnet board that banners, echoes what it is sent, and hangs up on BYE.
@@ -255,7 +337,7 @@ async function viaServer() {
   const realCfg = site.config;
   site.config = () => ({ ...realCfg(), sipEnabled: true, sipBind: '127.0.0.1:0', sipRtpPorts: '30000-30099',
                           sipDialMinIntervalSeconds: 0, ...overrides });
-  bbslist.directory = () => ({ curated: [{ name: 'Mock Board', host: '127.0.0.1', port: bbs.address().port }],
+  bbslist.directory = () => ({ curated: [{ name: 'Mock Board', host: '127.0.0.1', port: bbs.address().port }, ...extraCurated],
                                guide: [], guideFile: null, guideFetched: null, guideSource: '' });
   require('../../server.js');
   const sip = require('../../lib/sip');
@@ -339,6 +421,9 @@ async function viaServer() {
     const p = sdp.pick(sc.offer);
     const rtp = new Rtp({ codec: p.codec }); await rtp.open(32000, 32999, '127.0.0.1'); rtp.setRemote(p.addr, p.port);
     sc.answer(sdp.answer('127.0.0.1', rtp.port, p.codec));
+    board.sent = []; board.heard = [];
+    rtp.on('sent', (o) => board.sent.push(Buffer.from(o)));
+    rtp.on('audio', (f, o) => board.heard.push(Buffer.from(o)));
     sc.on('ack', () => {
       const leg = board.leg = new ModemLeg('answer', rtp, { clock: 'host' });
       leg.on('connected', (i) => { board.info = i; leg.write(Buffer.from('SIP BOARD BANNER\r\n')); });
@@ -366,6 +451,32 @@ async function viaServer() {
      "the web caller's bytes reached the board exactly: no telnet escaping on a modem", Buffer.from(board.atBoard).toString('hex'));
   W.emit('close');
   ok(await until(() => !!board.bye, 10000), `closing the page hangs the SIP call up (${board.bye})`);
+
+  console.log('2c2. the call\'s audio to the web caller, until CONNECT');
+  // Asked for, every binary frame down is tagged: 0 payload, 1 the far end's G.711
+  // (what the board sent), 2 ours (what the board heard). Compared with the board's
+  // own RTP, so a wrong direction or a resampled stream cannot pass.
+  board.bye = false;
+  const Au = new FakeWS();
+  wss.emit('connection', Au, { socket: { remoteAddress: '198.51.100.17' }, headers: {} });
+  Au.emit('message', Buffer.from(JSON.stringify({ type: 'dial', host: dialString, link: 'data', protocol: 'V32bis', audio: 'connect' })), false);
+  ok(await until(() => Au.json.some((m) => m.type === 'connected'), 45000), 'connected with the audio asked for');
+  const atConnect = Au.bytes.length;
+  ok(await until(() => Buffer.concat(Au.bytes.filter((f) => f[0] === 0).map((f) => f.subarray(1))).toString('latin1').includes('SIP BOARD BANNER'), 10000),
+     'payload frames carry tag 0, and the banner in them');
+  const law = Au.json.find((m) => m.type === 'sipAudio');
+  ok(law && law.law === 'PCMU', `the law is named (${law && law.law})`);
+  const stream = (tag, frames) => Buffer.concat(frames.filter((f) => f[0] === tag).map((f) => f.subarray(1)));
+  const far = stream(1, Au.bytes.slice(0, atConnect)), ours = stream(2, Au.bytes.slice(0, atConnect));
+  ok(far.length > 8000 * 3 && ours.length > 8000 * 3, `both directions before CONNECT (${(far.length / 8000).toFixed(1)} s far, ${(ours.length / 8000).toFixed(1)} s ours)`);
+  const sent = Buffer.concat(board.sent), heard = Buffer.concat(board.heard);
+  ok(sent.indexOf(far.subarray(8000, 16000)) >= 0, "tag 1 is the board's own transmit, octet for octet");
+  ok(heard.indexOf(ours.subarray(8000, 16000)) >= 0, 'tag 2 is what the board heard from our modem, octet for octet');
+  ok(sent.indexOf(ours.subarray(8000, 16000)) < 0, 'and the two are not the same stream (the control on the comparison)');
+  await new Promise((r) => setTimeout(r, 1500));
+  ok(!Au.bytes.slice(atConnect).some((f) => f[0] !== 0), 'no audio frame once the board connected (a speaker off at carrier)');
+  Au.emit('close');
+  await until(() => !!board.bye, 10000);
 
   console.log('2d. refusals');
   const refused = async (host, link, why) => {
@@ -411,6 +522,79 @@ async function viaServer() {
   C.call.hangup();
   ok(await until(() => !!board.bye, 10000), `the caller hanging up hangs the board up (${board.bye})`);
 
+  console.log('2i. saved accounts: listed boards only, and their limits');
+  const ACCT = `t${process.pid}`, ACCT2 = `c${process.pid}`;
+  overrides.sipUserDials = false;
+  overrides.sipAccounts = {
+    [ACCT]: { server: '127.0.0.1', port: boardStack.port, user: 'acct', pass: PASSWORD, domain: 'board.test', toll: true,
+              maxCallMinutes: 30, minutesPerDay: 600, perSourceCallsPerDay: 1, perSourceMinutesPerDay: 60, perBoardCallsPerDay: 2, perBoardMinutesPerDay: 60 },
+    [ACCT2]: { server: '127.0.0.1', port: boardStack.port, user: 'acct', pass: PASSWORD, domain: 'board.test', maxCallMinutes: 0.5 },  // 30 s: the same cap, past the ~15 s training
+  };
+  const LISTED = `sip:board;account=${ACCT}`, LISTED2 = `sip:board@127.0.0.1:${boardStack.port};account=${ACCT2}`;
+  extraCurated.push({ name: 'Toll Board', host: LISTED, port: 'sip' }, { name: 'Capped Board', host: LISTED2, port: 'sip' });
+  const webDial = (src, host) => {
+    const w = new FakeWS();
+    wss.emit('connection', w, { socket: { remoteAddress: src }, headers: {} });
+    w.emit('message', Buffer.from(JSON.stringify({ type: 'dial', host, link: 'data', protocol: 'V32bis' })), false);
+    return w;
+  };
+  const errText = (w) => w.json.filter((m) => m.type === 'status' && m.level === 'error').map((m) => m.text).join('|');
+  let asked = board.challenged;
+  let w = webDial('198.51.100.30', `sip:other;account=${ACCT}`);
+  ok(await until(() => w.json.some((m) => m.type === 'busy'), 3000) && board.challenged === asked,
+     'a saved account on a board the directory does not list: refused, the board never asked');
+  w.emit('close');
+  board.bye = false; board.from = null;
+  const w1 = webDial('198.51.100.31', LISTED);
+  ok(await until(() => w1.json.some((m) => m.type === 'connected'), 45000) && board.authOk && board.from === 'sip:acct@board.test',
+     'the listed board: dialled with SIP user dials off, logged in with the saved account', `${board.from} ${errText(w1)}`);
+  w1.emit('close');
+  await until(() => !!board.bye, 10000);
+  const ledgerFile = path.join(logDir, 'sipAccounts.json');
+  const ledgerOf = () => { try { return JSON.parse(fs.readFileSync(ledgerFile, 'utf8')).filter((e) => e.acct === ACCT); } catch (_) { return []; } };
+  ok(ledgerOf().length === 1 && ledgerOf()[0].ms > 1000 && ledgerOf()[0].src === '198.51.100.31', 'the call is kept on disk, with its minutes', JSON.stringify(ledgerOf()));
+  require('../../lib/sip/accounts')._reset();          // as after a restart: read back from disk
+  asked = board.challenged;
+  w = webDial('198.51.100.31', LISTED);
+  ok(await until(() => w.json.some((m) => m.type === 'busy'), 3000) && /calls for today/.test(errText(w)) && board.challenged === asked,
+     'the same caller again, after a restart: over its calls for the day, told why, the board never asked', errText(w));
+  w.emit('close');
+  board.bye = false;
+  const I = await caller();
+  ok(await until(() => I.state === 'connected' && I.text().includes('Toll Board'), 40000), 'an inbound caller is offered the listed board');
+  I.type('2\r');
+  ok(await until(() => I.text().includes('SIP BOARD BANNER'), 45000), 'and reaches it through the saved account');
+  I.call.hangup();
+  await until(() => !!board.bye, 10000);
+  asked = board.challenged;
+  w = webDial('198.51.100.32', LISTED);
+  ok(await until(() => w.json.some((m) => m.type === 'busy'), 3000) && /this board's calls/.test(errText(w)) && board.challenged === asked,
+     'a third caller: over the board\'s calls for the day', errText(w));
+  w.emit('close');
+  board.bye = false;
+  const wc = webDial('198.51.100.33', LISTED2);
+  ok(await until(() => wc.json.some((m) => m.type === 'connected'), 45000), 'an account with a 30 s limit: connected');
+  ok(await until(() => !!board.bye, 75000) && /time limit/.test(errText(wc)), `hung up at the limit, and told why (${board.bye})`, errText(wc));
+  wc.emit('close');
+  // The spam and spend limits, on the ledger directly: lines at once, one caller's
+  // share of them, attempts an hour (answered or not), and the line's minutes a day.
+  const acc = require('../../lib/sip/accounts');
+  const U = `u${process.pid}`, TL = `l${process.pid}`;
+  overrides.sipAccounts = { [U]: { server: 'h.example', maxConcurrent: 2, perSourceConcurrent: 1, perSourceCallsPerHour: 3 },
+                            [TL]: { server: 'h.example', toll: true, maxCallMinutes: 30, minutesPerDay: 2, perSourceMinutesPerDay: 60, perBoardMinutesPerDay: 60 } };
+  const t1 = acc.admit(U, 's1', 'b'), t2 = acc.admit(U, 's1', 'b'), t3 = acc.admit(U, 's2', 'b'), t4 = acc.admit(U, 's3', 'b');
+  ok(!t1.why && t1.capMs === Infinity && /already have a call/.test(t2.why) && !t3.why && /in use/.test(t4.why),
+     'untolled: no time limit; one call at once per caller, two on the line', [t2.why, t3.why, t4.why].join(' | '));
+  t1.end(); t3.end();
+  acc.admit(U, 's1', 'b').end(); acc.admit(U, 's1', 'b').end();
+  ok(/this hour/.test(acc.admit(U, 's1', 'b').why || '') && !acc.admit(U, 's4', 'b').why,
+     'a caller\'s fourth attempt in an hour is refused though none was answered; another caller is not');
+  const k1 = acc.admit(TL, 'x', 'b1'), k2 = acc.admit(TL, 'y', 'b2');
+  ok(!k1.why && k1.capMs === 120000 && /this line's minutes/.test(k2.why || ''),
+     "toll: the line's minutes a day cap the first call and hold them against a second caller", `${k1.capMs} ${k2.why}`);
+  k1.end();
+  delete overrides.sipAccounts; extraCurated.length = 0;
+
   console.log('2h. sipSimulateInternet: an inbound call through a simulated internet');
   overrides.sipSimulateInternet = 'delay=40 jitter=10';
   const H = await caller();
@@ -431,12 +615,14 @@ async function viaServer() {
   ok(logged(`sip:board@127.0.0.1:${boardStack.port} `), "the board's address is what was logged");
   ok(!logged('user=acct'), 'and not the account');
   ok(logged('SIMULATED INTERNET on this call'), 'a simulated call says so in the log');
+  ok(logged('reason=sip-time-limit'), "a call cut at its account's time limit ends with that reason");
 }
 
 (async () => {
   units();
   jitterUnits();
   await netsimUnits();
+  await registerUnits();
   try { await viaServer(); } catch (e) { fail++; console.log(`  FAIL threw: ${e.stack}`); }
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

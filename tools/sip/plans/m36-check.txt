@@ -1,0 +1,19 @@
+# m36: only what this session's changes touch.
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-all.ps1 -Port COM10 -Plan tools\sip\plans\m36-check.txt
+# then outbound, where the change is aimed (the Conexant answering after V.8):
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-outbound.ps1 -Port COM10 -Ata <ATA> -Parts ata,bulk
+#
+# V.32/V.32bis: a retrain within 20 s of data, or a stalled one, offers one rate
+# fewer; after the far end's §8 R4, no more than it named; the answerer ends R1 on
+# R2 as well as S. V.42 on every protocol: writes go out as one stream (frames cut to
+# N401 at transmit time, compression flushed only when nothing waits), so the floods
+# at the top rates and V.34/V.90's retrain and renegotiation carry it too.
+#
+# Field order: answer.js options | AT commands | flood kB | times | mid-call steps
+--proto V90                                                   | AT&F;ATX0              | 64 | 1 | /stats; /retrain
+--proto V34                                                   | AT&F;ATX0              | 64 | 1 | /stats; /reneg 24000
+--proto V32bis                                                | AT&F;ATX0;AT+MS=V32B,1 | 16 | 2 | /stats; /retrain; /reneg 9600; /reneg 14400
+--proto V32bis --v8 off                                       | AT&F;ATX0;AT+MS=V32B,0 | 16 | 1 | /retrain
+--proto V32bis --jitter 60 --sim delay=60,jitter=40,loss=0.5  | AT&F;ATX0;AT+MS=V32B,1 | 8  | 2
+--proto V32                                                   | AT&F;ATX0;AT+MS=V32,1  | 8  | 1 | /retrain
+--proto V22bis                                                | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1

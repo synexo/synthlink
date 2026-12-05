@@ -4,7 +4,8 @@
 // without hardware: this script plays the ATA and its modem, and the tool answers.
 //
 //   node tools/tests/sip-loop-check.js [V22bis V34 V90 V23:nov8 V34:wan V32bis:menu ...]
-//   (default V22bis V34 V32bis:nov8 V22bis:wan V32bis:menu V32bis:poor). :menu calls an answer.js
+//   (default V34 V32bis:nov8 V22bis:wan V32bis:menu V32bis:poor; V22bis:wan asserts all a plain
+//   V22bis call does). :menu calls an answer.js
 //   that offers everything, as the page's speed menu offers on a SIP dial.
 //
 // DEVELOPMENT ONLY. Two parts:
@@ -117,7 +118,7 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
     'Max-Forwards: 70', 'User-Agent: sip-loop-check', ...extra,
     ...(body ? ['Content-Type: application/sdp'] : []), `Content-Length: ${Buffer.byteLength(body)}`, '', body].join(CRLF);
 
-  const got = { banner: false, echo: false, flood: null, bye: false, reinviteTags: null, statuses: [] };
+  const got = { banner: false, stats: false, echo: false, flood: null, bye: false, reinviteTags: null, statuses: [] };
   let text = '';
   let dsp = null, nse = null;
   const done = new Promise((resolve) => { got.finish = resolve; });
@@ -155,7 +156,9 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
 
   let stage = 0;
   function check() {
-    if (stage === 0 && text.includes('/bye         hang up')) { got.banner = true; stage = 1; text = ''; dsp.write(Buffer.from('hello over sip\r')); }
+    // runtests.ps1 waits for /stats' host line before typing, with or without --jitter.
+    if (stage === 0 && text.includes('/bye         hang up')) { got.banner = true; stage = 0.5; text = ''; dsp.write(Buffer.from('/stats\r')); }
+    if (stage === 0.5 && /host: [^\r\n]*\r\n/.test(text)) { got.stats = true; stage = 1; text = ''; dsp.write(Buffer.from('hello over sip\r')); }
     if (stage === 1 && text.includes('hello over sip')) { got.echo = true; stage = 2; setTimeout(() => dsp.write(Buffer.from('/flood 1\r')), 300); }
     const m = text.match(/-- end of flood: (\d+) lines --/);
     if (stage === 2 && m) {
@@ -178,6 +181,7 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
   ok(got.statuses.includes(180) && got.statuses.includes(200), `${tag}: 180 Ringing then 200 OK`);
   ok(got.reinviteTags === 1, `${tag}: re-INVITE answered 200 with one To tag (${got.reinviteTags})`);
   ok(got.banner, `${tag}: banner arrived after CONNECT`);
+  ok(got.stats, `${tag}: /stats ended with its host line`);
   ok(got.echo, `${tag}: typed text echoed`);
   ok(got.flood && got.flood.have === got.flood.want && got.flood.inOrder, `${tag}: /flood 1 arrived whole and in order (${got.flood ? `${got.flood.have}/${got.flood.want}` : 'none'})`);
   ok(how !== 'timeout' && got.bye, `${tag}: /bye ended the call with the answerer's BYE`);
@@ -222,7 +226,7 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
   // An argument may end in ':nov8' (V32bis:nov8): no V.8 at either end; in ':wan'
   // (V34:wan): answer.js behind the product's jitter buffer and a simulated internet;
   // or in ':poor': answer.js's --rx-gain and --noise.
-  const protos = process.argv.slice(2).length ? process.argv.slice(2) : ['V22bis', 'V34', 'V32bis:nov8', 'V22bis:wan', 'V32bis:menu', 'V32bis:poor'];
+  const protos = process.argv.slice(2).length ? process.argv.slice(2) : ['V34', 'V32bis:nov8', 'V22bis:wan', 'V32bis:menu', 'V32bis:poor'];
   let port = 25060, rtpBase = 31000;
   for (const a of protos) {
     const [p, how] = a.split(':');

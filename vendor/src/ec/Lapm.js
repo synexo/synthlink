@@ -137,9 +137,17 @@ class Lapm {
   /** Bytes accepted and not yet framed: what a caller asks before handing over more. */
   queued() { let n = 0; for (const c of this.pending) n += c.length; return n; }
 
-  /** Queue data, split to fit N401 (9.2.3). */
-  sendData(data) {
-    for (let i = 0; i < data.length; i += this.params.n401) this.pending.push(Array.from(data.slice(i, i + this.params.n401)));
+  /** Queue data as one stream; I frames are cut to N401 (9.2.3) as they go out. */
+  sendData(data) { if (data.length) this.pending.push(Array.from(data)); }
+
+  _nextInfo() {
+    const info = [], n401 = this.params.n401;
+    while (this.pending.length && info.length < n401) {
+      const c = this.pending[0], room = n401 - info.length;
+      if (c.length <= room) { for (const b of this.pending.shift()) info.push(b); }
+      else { for (let i = 0; i < room; i++) info.push(c[i]); this.pending[0] = c.slice(room); }
+    }
+    return info;
   }
 
   /** Advance the timers by dtMs (8.3.2.2, 8.7.3, 8.4.8). */
@@ -301,7 +309,7 @@ class Lapm {
   _pump() {
     if (this._state !== State.Connected) return;
     while (!this.peerBusy && this.pending.length && outstanding(this.va, this.vs) < this.params.k) {
-      const info = this.pending.shift();
+      const info = this._nextInfo();
       const ns = this.vs;
       this.unacked.push([ns, info]);
       this.vs = mod(this.vs + 1);

@@ -27,6 +27,11 @@
      every dial. -->
 <meta name="app-skip-v8" content="{{WEBSKIPV8}}">
 <meta name="app-skip-v42" content="{{WEBSKIPV42}}">
+<!-- webSkipCompressionProtocols: V.42 without V.42bis or V.44 (AT+DS=0, AT+DS44=0). -->
+<meta name="app-skip-comp" content="{{WEBSKIPCOMP}}">
+<!-- '1' when config/site.json lets web callers dial their own sip: strings:
+     main.js offers the dial-string helper on the directory panel only then. -->
+<meta name="app-sip-dials" content="{{SIPDIALS}}">
 <link rel="icon" href="{{FAVICON}}">
 <style>
   :root { --amber:#ffb000; --green:#33ff66; --dim:#7a7a7a; --panel:#141414;
@@ -552,7 +557,7 @@
   #bbspanel { position:relative; width:min(22rem, 100%); text-align:center;
     background:var(--panel); border:1px solid var(--green); border-radius:5px;
     box-shadow:0 0 30px rgba(51,255,102,.2), 0 8px 40px #000;
-    padding:1.5rem 1.4rem 1.4rem; }
+    padding:1.5rem 1.4rem 1.4rem; max-height:calc(100vh - 2rem); overflow-y:auto; }
   #bbsclose { position:absolute; top:.35rem; right:.4rem; background:none;
     border:none; color:var(--dim); font-size:1.2rem; line-height:1;
     padding:.15rem .35rem; }
@@ -592,7 +597,7 @@
   #bbssignin.on { color:var(--amber); }
   /* #bbssignin.err { text-decoration:line-through; } */
   #bbsxfer { text-align:left; }
-  #xfertitle { color:var(--amber); font-size:.7rem; text-transform:uppercase;
+  #xfertitle, #siptitle { color:var(--amber); font-size:.7rem; text-transform:uppercase;
     letter-spacing:.1em; margin:0 0 .55rem; text-align:center; }
   .xferrow { display:flex; flex-direction:column; gap:.2rem; color:var(--dim);
     font-size:.7rem; text-transform:uppercase; letter-spacing:.08em;
@@ -610,8 +615,24 @@
   #xferbar i { display:block; height:100%; width:0; background:var(--green); }
   #xferstat { color:var(--green); font-size:.74rem; margin:0 0 .6rem;
     overflow-wrap:anywhere; }
-  #xferactions { display:flex; gap:.5rem; }
-  #xferactions button { flex:1 1 0; font-size:.85rem; padding:.45rem .6rem; }
+  #xferactions, #sipactions { display:flex; gap:.5rem; }
+  #xferactions button, #sipactions button { flex:1 1 0; font-size:.85rem; padding:.45rem .6rem; }
+  /* The SIP dial-string helper: the share panel's embed builder, in this panel. */
+  #bbssipview { text-align:left; }
+  #sipfields { display:grid; grid-template-columns:1fr 1fr; gap:.4rem .5rem; }
+  #sipfields label { display:flex; flex-direction:column; gap:.2rem; min-width:0;
+    color:var(--dim); font-size:.7rem; text-transform:uppercase; letter-spacing:.06em; }
+  #sipfields label.wide { grid-column:1 / -1; }
+  #sipfields label.check { flex-direction:row; align-items:center; gap:.4rem; }
+  #sipfields input:not([type=checkbox]), #sipshown { font-family:inherit; font-size:.75rem;
+    text-transform:none; letter-spacing:normal; background:#141414; color:#cfcfcf;
+    border:1px solid #333; border-radius:3px; padding:.3rem .35rem; width:100%;
+    min-width:0; box-sizing:border-box; }
+  #sipfields input:focus { outline:none; border-color:var(--green); }
+  #sipfields input[type=checkbox] { accent-color:var(--green); margin:0; }
+  #sipshown { color:var(--green); margin:.6rem 0 .2rem; }
+  #sipnote { color:var(--dim); font-size:.72rem; margin:.2rem 0 .6rem; line-height:1.45; }
+  #sipnote.bad { color:var(--amber); }
 
   /* About panel — a centred dark popup over a dimmed page. Sized to fit without
      scrolling on a phone; if about.html grows past that it scrolls internally
@@ -1140,6 +1161,37 @@
              answers cannot disagree. -->
         <button id="bbssend" hidden>Send file</button>
         <button id="bbsrecv" hidden>Receive file</button>
+        <!-- Only where the operator lets web callers dial sip: strings. -->
+        <button id="bbssip" hidden>SIP dial string&hellip;</button>
+      </div>
+
+      <!-- The SIP dial-string helper: fields in, a dial string out, into the
+           manual host:port field. The password is in the string but never shown. -->
+      <div id="bbssipview" hidden>
+        <p id="siptitle">sip dial string</p>
+        <div id="sipfields">
+          <label class="wide">Number or user at the board
+            <input id="sipnumber" spellcheck="false" autocapitalize="off" autocorrect="off"></label>
+          <label>Server
+            <input id="siphost" spellcheck="false" autocapitalize="off" autocorrect="off"></label>
+          <label>Port
+            <input id="sipport" spellcheck="false" inputmode="numeric" placeholder="5060"></label>
+          <label>Your account
+            <input id="sipuser" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off" placeholder="optional"></label>
+          <label>Password
+            <input id="sippass" type="password" autocomplete="off" placeholder="optional"></label>
+          <label>Domain
+            <input id="sipdomain" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="the server"></label>
+          <label>Proxy
+            <input id="sipproxy" spellcheck="false" autocapitalize="off" autocorrect="off" placeholder="the server"></label>
+          <label class="check wide"><input id="siptcp" type="checkbox"> TCP rather than UDP</label>
+        </div>
+        <input id="sipshown" readonly spellcheck="false" aria-label="The dial string, password hidden">
+        <p id="sipnote"></p>
+        <div id="sipactions">
+          <button id="sipuse">Use</button>
+          <button id="sipback">Back</button>
+        </div>
       </div>
 
       <!-- The transfer view, swapped in over the actions the way the share

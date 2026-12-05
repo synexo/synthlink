@@ -123,25 +123,26 @@ const AUTOMODE = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V22bis', 'V
   const only = process.env.ONLY ? process.env.ONLY.split(',') : null;
   const cases = CASES.filter(([p]) => !only || only.includes(p));
   console.log('v8-skip-check — web calls with V.8 and V.42 per protocol\n');
-  const results = [];
-  for (let i = 0; i < cases.length; i += 4) {
-    const batch = cases.slice(i, i + 4);
-    results.push(...await Promise.all(batch.map(([proto, v8, v42, secs]) => run({ proto, v8, v42, secs }))));
-  }
   const auto = AUTOMODE.filter(([p]) => !only || only.includes(p));
-  const autoRes = [];
-  for (let i = 0; i < auto.length; i += 4) {
-    autoRes.push(...await Promise.all(auto.slice(i, i + 4).map(([proto, , secs]) => run({ proto, v8: false, v42: true, secs, offer: LADDER }))));
-  }
   const answer = ANSWER.filter(([p]) => !only || only.includes(p));
-  const ansRes = [];
-  for (let i = 0; i < answer.length; i += 4) {
-    ansRes.push(...await Promise.all(answer.slice(i, i + 4).map(([proto, , secs]) => run({ proto, v8: false, v42: true, secs, ansOffer: FULL }))));
-  }
-  const late = !only || only.includes('V23')
-    ? await Promise.all([[4.7, FULL], [6, ['V34', 'V23']]].map(([mute, ansOffer]) => run({ proto: 'V23', v8: false, v42: true, secs: 30, ansOffer, mute }))) : [];
-  const ansControl = !only || only.includes('V32bis') ? await run({ proto: 'V32bis', v8: false, v42: true, secs: 40, ansOffer: FULL, deaf: true }) : null;
-  const control = !only || only.includes('V32bis') ? await run({ proto: 'V32bis', v8: false, v42: true, secs: 30, offer: LADDER, deaf: true }) : null;
+  const v23 = !only || only.includes('V23'), v32b = !only || only.includes('V32bis');
+  // One pool of four over every call, so no CPU waits on a batch's longest call.
+  const jobs = [
+    ...cases.map(([proto, v8, v42, secs]) => ({ proto, v8, v42, secs })),
+    ...auto.map(([proto, , secs]) => ({ proto, v8: false, v42: true, secs, offer: LADDER })),
+    ...answer.map(([proto, , secs]) => ({ proto, v8: false, v42: true, secs, ansOffer: FULL })),
+    ...(v23 ? [[4.7, FULL], [6, ['V34', 'V23']]].map(([mute, ansOffer]) => ({ proto: 'V23', v8: false, v42: true, secs: 30, ansOffer, mute })) : []),
+    ...(v32b ? [{ proto: 'V32bis', v8: false, v42: true, secs: 40, ansOffer: FULL, deaf: true },
+                { proto: 'V32bis', v8: false, v42: true, secs: 30, offer: LADDER, deaf: true }] : []),
+  ];
+  const out = new Array(jobs.length);
+  let next = 0;
+  await Promise.all([0, 1, 2, 3].map(async () => { while (next < jobs.length) { const k = next++; out[k] = await run(jobs[k]); } }));
+  let at = 0;
+  const take = (n) => out.slice(at, at += n);
+  const results = take(cases.length), autoRes = take(auto.length), ansRes = take(answer.length);
+  const late = take(v23 ? 2 : 0);
+  const [ansControl = null, control = null] = v32b ? take(2) : [];
   cases.forEach(([proto, v8, v42], k) => {
     const r = results[k];
     const tag = `${proto} V.8 ${v8 ? 'on' : 'off'}, V.42 ${v42 ? 'on' : 'off'}:`;

@@ -1,0 +1,25 @@
+# m27: only what this session's changes touch.
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-all.ps1 -Port COM10 -Plan tools\sip\plans\m27-check.txt
+# then the outbound case:
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-outbound.ps1 -Port COM10 -Ata <ATA> -Parts ata -Only 'ladder to a V.32bis|plain ANS then AC|without V.8 to ANSam \(AA\)'
+#
+# V.90 lost on a retrain (degraded 27, internet 08): the Conexant asked for V.34 in
+# INFO1a and our digital modem now goes on as a V.34 caller. Loss is random, so three
+# of each; a call that never retrains stays V.90, and either way it should connect.
+# V.32/V.32bis: V.42's T400 now waits out the measured round trip (internet 21) and
+# the last XID waits at least a second again (outbound 13). §8 renegotiation ends
+# only when both directions are in data (m24-check 05). The echo line moved into
+# tools/sip/lib/EchoLine.js (every call), and /stats is now logged for replay.js.
+#
+# Field order: answer.js options | AT commands | flood kB | times | mid-call steps
+--proto V90 --jitter 60 --sim delay=60,jitter=20,loss=0.5     | AT&F;ATX0              | 16 | 3
+--proto auto --jitter 60 --sim delay=60,jitter=40,loss=0.5    | AT&F;ATX0              | 16 | 3
+--proto V90                                                   | AT&F;ATX0              | 16 | 1 | /retrain
+--proto V32bis --jitter 60 --sim delay=60,jitter=40,loss=0.5  | AT&F;ATX0;AT+MS=V32B,1 | 8  | 2
+--proto V32bis --jitter 60 --sim delay=60,jitter=40           | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1
+--proto V32    --jitter 60 --sim delay=60,jitter=40           | AT&F;ATX0;AT+MS=V32,1  | 8  | 1
+--proto V32bis                                                | AT&F;ATX0;AT+MS=V32B,1 | 8  | 3 | /stats; /reneg 9600; /reneg 14400
+--proto V32bis                                                | AT&F;ATX0;AT+MS=V32B,1 | 8  | 2 | ATO1
+--proto V32bis --v8 off                                       | AT&F;ATX0;AT+MS=V32B,0 | 8  | 1
+--proto V34                                                   | AT&F;ATX0              | 16 | 1 | /stats; /reneg 24000
+--proto V22bis --jitter 60 --sim delay=60,jitter=40           | AT&F;ATX0;AT+MS=V22B,1 | 4  | 1

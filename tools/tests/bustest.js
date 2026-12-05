@@ -399,6 +399,20 @@ fresh();
   monitor.sink = null; monitor.ctx = null; monitor.gain = null;
 }
 
+// A SIP board's call audio reaches the bus as G.711 octets (the server forwards its
+// RTP). The page's decoder must give lib/sip/G711.js's value for every octet; the
+// other law, as a control, must not.
+{
+  const g711 = new Function(`${grab(/const G711_TABLES = \{\};\nfunction g711ToFloat[\s\S]*?\n\}\n/, 'g711ToFloat')}; return g711ToFloat;`)();
+  const { codec } = require('../../lib/sip/G711');
+  const all = Uint8Array.from({ length: 256 }, (_, i) => i);
+  for (const law of ['PCMU', 'PCMA']) {
+    const a = g711(all, law), b = codec(law).decode(Buffer.from(all));
+    ok(a.every((v, i) => v === b[i]), `${law}: every octet decodes as the server's G.711 does`);
+  }
+  const wrong = g711(all, 'PCMA'), mu = codec('PCMU').decode(Buffer.from(all));
+  ok(!wrong.every((v, i) => v === mu[i]), 'control: A-law octets read as mu-law differ');
+}
 
 console.log(`\n${fail === 0 ? 'OK' : 'FAILED'} — ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

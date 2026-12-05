@@ -17,7 +17,9 @@
 // Serves public/ over HTTP and closes the server on exit; this is not the
 // WebSocket listener CLAUDE.md warns about, and it does not hang the sandbox.
 const http = require('http'), fs = require('fs'), path = require('path'), os = require('os');
-const { chromium } = require('playwright-core');
+const PKG = ['playwright', 'playwright-core'].find((p) => { try { require.resolve(p); return true; } catch (_) { return false; } });
+if (!PKG) { console.error('sinktest: needs Playwright. Run:  npm install --no-save playwright-core'); process.exit(2); }
+const { chromium } = require(PKG);
 
 const PUB = path.join(__dirname, '../../public');
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
@@ -44,7 +46,7 @@ const srv = http.createServer((req, res) => {
 
 srv.listen(0, '0.0.0.0', async () => {
   const port = srv.address().port;
-  const browser = await chromium.launch({ executablePath: process.env.PW_CHROMIUM });
+  const browser = await chromium.launch(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {});
   const errs = [];
 
   // Mirrors monitor._makeSink(): a ScriptProcessor pulling posted slices with

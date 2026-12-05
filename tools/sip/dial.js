@@ -26,6 +26,10 @@
 //   --menu P[@max]     as the page offers P (AT+MS=P,1,<min>,<max>): P and those below
 //                      it with V.8 (V34@9600 caps V.34); --min bps drops those below;
 //   --v8 off           AT+MS=P,0: P alone, no V.8 (not V34/V90); --ec off: no V.42
+//   --v32-trn N        DEVELOPMENT: our V.32/V.32bis start-up TRN, N symbols (1280..8192;
+//                      default 8192), to A/B a real answerer
+//   --v32-mirror S     DEVELOPMENT: step our transmit with (+1) or against (-1) each
+//                      far-end timing step our V.32bis resync takes (slipmirror.js)
 //   --jitter ms        playout buffer depth (default 60; 0 plays packets as they arrive)
 //   --no-capture       by default the call is kept as tools/sip/captures/<time>_<proto>/
 //                      rx.wav, tx.wav and call.log, as answer.js keeps them, for
@@ -33,7 +37,10 @@
 // Script mode (for test-outbound.ps1; stdin is not read): --say TEXT sends TEXT and
 // a CR 2 s after CONNECT; --expect A|B needs each in what the far end sends;
 // --min-bytes N needs N bytes from it; --hold s gives up that long after CONNECT
-// (default 30). One "RESULT pass|fail <protocol> <bps> <ec> <bytes>" line, then hang up.
+// (default 30). --bulk s sends numbered lines for s seconds at 95% of the line rate
+// and checks the echo line by line (lib/Bulk.js), into call.log second by second;
+// it passes at 99% back intact. One "RESULT pass|fail <protocol> <bps> <ec> <bytes>"
+// line, then hang up.
 
 const fs = require('fs');
 const path = require('path');
@@ -43,10 +50,15 @@ const { SipStack } = require('../../lib/sip/SipStack');
 const { SipBoard } = require('../../lib/sip/outbound');
 const { localAddressFor } = require('../../lib/sip/host');
 const { callOffer } = require('../../lib/sip/ModemLeg');
+const { Bulk, LINE } = require('./lib/Bulk');
 
 const argv = process.argv.slice(2);
 const opt = (n, d) => { const i = argv.indexOf(n); return i >= 0 && i + 1 < argv.length ? argv[i + 1] : d; };
 const dialArg = argv.find((a) => /^sips?:/i.test(a));
+const trnArg = +opt('--v32-trn', 0);
+if (trnArg) require('../../vendor/src/dsp/protocols/V32bis').V32bis.trnSymbols = trnArg;
+const mirrorArg = Math.sign(+opt('--v32-mirror', 0));
+if (mirrorArg) require('./slipmirror').install(mirrorArg);
 if (!dialArg || argv.includes('--help')) {
   console.error('usage: node tools/sip/dial.js "sip:<number>@<server>[;user=<u>][;domain=..][;proxy=..][;tcp]" [--trace] [--bind A:P] [--public-host A]');
   process.exit(2);
@@ -106,7 +118,7 @@ class G711Wav {
     dir = path.join(path.resolve(opt('--capture-dir', path.join(__dirname, 'captures'))), `${stamp}_${protos && protos.length === 1 ? protos[0] : 'auto'}`);
     fs.mkdirSync(dir, { recursive: true });
     logFd = fs.openSync(path.join(dir, 'call.log'), 'w');
-    toLog(`role originate; offered ${protos ? protos.join('/') : 'everything'}${opt('--v8', 'on') === 'off' ? '; V.8 off' : ''}${opt('--ec', 'on') === 'off' ? '; V.42 off' : ''}`);
+    toLog(`role originate; offered ${protos ? protos.join('/') : 'everything'}${opt('--v8', 'on') === 'off' ? '; V.8 off' : ''}${opt('--ec', 'on') === 'off' ? '; V.42 off' : ''}${trnArg ? `; V.32 TRN ${trnArg}` : ''}${mirrorArg ? `; V.32 mirror ${mirrorArg}` : ''}`);
   }
   const showTrace = argv.includes('--trace');
   const trace = (dir_, text, peer) => {
@@ -179,20 +191,22 @@ class G711Wav {
   board.on('error', (e) => { say(`failed: ${e.code} ${e.message}`); if (scripted) result(false); else finish(1); });
   board.on('close', () => { say('call ended'); if (scripted && !finished) result(false); else finish(up ? 0 : 1); });
   const sayText = opt('--say', null), expects = (opt('--expect', '') || '').split('|').filter(Boolean);
-  const minBytes = +opt('--min-bytes', 0), scripted = sayText !== null || expects.length > 0 || minBytes > 0;
-  let heard = '';
+  const bulkSecs = +opt('--bulk', 0);
+  const minBytes = +opt('--min-bytes', 0), scripted = sayText !== null || expects.length > 0 || minBytes > 0 || bulkSecs > 0;
+  let heard = '', bulk = null;
   let told = false;
   const result = (pass) => {
     if (told) return; told = true;
     const i = board.info || {};
-    say(`RESULT ${pass ? 'pass' : 'fail'} ${i.protocol || '-'} ${Math.floor(i.bps || 0)} ${i.errorControl || '-'} ${heard.length}`);
+    say(`RESULT ${pass ? 'pass' : 'fail'} ${i.protocol || '-'} ${Math.floor(i.bps || 0)} ${i.errorControl || '-'} ${bulk ? bulk.bytesIn : heard.length}`);
     finish(pass ? 0 : 1);
   };
-  const check = () => { if (scripted && up && !finished && heard.length >= minBytes && expects.every((e) => heard.includes(e))) setTimeout(() => result(true), 1000); };
+  const check = () => { if (scripted && !bulkSecs && up && !finished && heard.length >= minBytes && expects.every((e) => heard.includes(e))) setTimeout(() => result(true), 1000); };
   board.on('connect', () => {
     up = true;
     const i = board.info;
     say(`CONNECT ${i.protocol} ${Math.floor(i.bps)}${i.errorControl && i.errorControl !== 'NONE' ? ' ' + i.errorControl : ''}${scripted ? '' : ' — Ctrl-] hangs up'}`);
+    if (bulkSecs) { runBulk(i); return; }
     if (scripted) {
       if (sayText !== null) setTimeout(() => board.write(Buffer.from(sayText + '\r', 'latin1')), 2000);
       setTimeout(() => { if (!finished) result(false); }, (+opt('--hold', 30)) * 1000);
@@ -202,7 +216,28 @@ class G711Wav {
     process.stdin.resume();
     process.stdin.on('data', (b) => { if (b.includes(0x1d)) { say('hanging up'); finish(0); } else board.write(b); });
   });
-  board.on('data', (b) => { process.stdout.write(b); if (scripted) { heard += b.toString('latin1'); check(); } });
+  // Paced by the clock as well as txPending, so the far end's echo never queues.
+  const runBulk = (i) => setTimeout(() => {
+    if (finished) return;
+    bulk = new Bulk(Date.now());
+    const perSec = 0.95 * (i.bps || 2400) / 10;
+    say(`bulk: ${bulkSecs} s of ${LINE}-byte lines at ${Math.round(perSec)} bytes/s`);
+    let out = 0;
+    const tick = setInterval(() => {
+      const t = (Date.now() - bulk.t0) / 1000;
+      if (finished) { clearInterval(tick); return; }
+      if (t < bulkSecs) {
+        while (out + LINE <= perSec * t && board.txPending < 512) { board.write(Buffer.from(bulk.next(), 'latin1')); out += LINE; }
+        return;
+      }
+      if (Date.now() - bulk.lastAt < 5000 && t < bulkSecs + 30) return;
+      clearInterval(tick);
+      for (const r of bulk.rows()) toLog(r);
+      say(bulk.summary());
+      result(bulk.sent > 0 && bulk.good.size >= 0.99 * bulk.sent);
+    }, 50);
+  }, 2000);
+  board.on('data', (b) => { process.stdout.write(b); if (bulk) bulk.feed(b, Date.now()); else if (scripted) { heard += b.toString('latin1'); check(); } });
   process.on('SIGINT', () => finish(130));
   setTimeout(() => { say('timeout'); finish(1); }, (+opt('--timeout', 300)) * 1000).unref();
   board.start();

@@ -31,7 +31,7 @@
  *     however well it recovered — which is why a run that fires one and still
  *     connects prints its list and fails.
  *
- * RUNS=<n> (default 12) and SECS=<n> (per-call deadline, default 20). It does not
+ * RUNS=<n> (default 12), SECS=<n> (per-call deadline, default 20), AT_ONCE=<n> (3). It does not
  * prove a recovery WORKS; that wants a fault injected on purpose and is not here.
  *
  * PROTO=V90 runs the same assertions over §9.2/V.90, which is the same procedure
@@ -110,15 +110,26 @@ if (process.env.V34P2_ONECALL) {
 }
 
 // ── the runner ──────────────────────────────────────────────────────────────
-const { spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const RUNS = parseInt(process.env.RUNS || '12', 10);
 const SECS = parseInt(process.env.SECS || '20', 10);
-let bad = 0;
-for (let i = 1; i <= RUNS; i++) {
-  const child = spawnSync(process.execPath, [__filename], {
-    env: { ...process.env, V34P2_ONECALL: '1', SECS: String(SECS) },
-    encoding: 'utf8', timeout: (SECS + 15) * 1000,
+const AT_ONCE = parseInt(process.env.AT_ONCE || '3', 10);   // a call uses ~15% of a CPU
+function oneCall() {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [__filename], { env: { ...process.env, V34P2_ONECALL: '1', SECS: String(SECS) } });
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { err += d; });
+    const kill = setTimeout(() => child.kill(), (SECS + 15) * 1000);
+    child.on('close', () => { clearTimeout(kill); resolve({ stdout: out, stderr: err }); });
   });
+}
+(async () => {
+let bad = 0;
+const calls = new Array(RUNS);
+let next = 0;
+await Promise.all(Array.from({ length: AT_ONCE }, async () => { while (next < RUNS) { const k = next++; calls[k] = await oneCall(); } }));
+for (let i = 1; i <= RUNS; i++) {
+  const child = calls[i - 1];
   const line = (child.stdout || '').trim().split('\n').pop();
   let r = null;
   try { r = JSON.parse(line); } catch (e) { /* reported below */ }
@@ -143,3 +154,4 @@ const WHAT = `${process.env.PROTO || 'V34'} PHASE 2 RECOVERY`;
 console.log(bad ? `\n${WHAT} FAIL ❌ — ${bad}/${RUNS} runs did not complete cleanly`
                 : `\n${WHAT} PASS ✅ — ${RUNS}/${RUNS} clean`);
 process.exit(bad ? 1 : 0);
+})();

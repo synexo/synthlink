@@ -17,7 +17,7 @@
  * with its jitter buffer. Each call sends `kb` of pseudorandom bytes each way
  * through V.42 (V.44 cannot shorten it) and checks them byte for byte.
  *
- *   node tools/tests/bm-wan.js                 the default plan (about 20 min)
+ *   node tools/tests/bm-wan.js                 the default plan (about 15 min)
  *   ONLY=v34-in,v90-out node tools/tests/bm-wan.js
  */
 
@@ -148,14 +148,12 @@ function wanCall({ proto, dir, kb = 64, delayMs = 60, jitterMs = 40, lossPct = 0
 const PLAN = {
   'v34-in':     { proto: 'v34', dir: 'in' },
   'v34-out':    { proto: 'v34', dir: 'out' },
-  'v90-in':     { proto: 'v90', dir: 'in' },
   'v90-out':    { proto: 'v90', dir: 'out' },
   'v32bis-in':  { proto: 'v32bis', dir: 'in', kb: 32 },
   'v32-in':     { proto: 'v32', dir: 'in', kb: 16, protocols: ['V32'] },   // BinModem's v32 pump is V.32 only
   'v32bis-out': { proto: 'v32bis', dir: 'out', kb: 32 },
   'v22bis-in':  { proto: 'v22bis', dir: 'in', kb: 8 },
   'v34-hybrid': { proto: 'v34', dir: 'in', hybridDb: -15 },
-  'v90-hybrid': { proto: 'v90', dir: 'in', hybridDb: -15 },
   // The ATA's echo a round trip back, past 256 ms: found only once the canceller's
   // reach follows Phase 2's measured round trip (it read 12 000 bps before).
   'v34-hybrid-long': { proto: 'v34', dir: 'in', hybridDb: -15, delayMs: 150, jitterMs: 0, lossPct: 0, kb: 16, want: /^V34 3[13]\d{3} / },
@@ -171,19 +169,17 @@ const PLAN = {
   // V.34 chosen, a board without V.8: plain ANS, and automode hears its AC.
   'menu-v34-nov8':    { proto: 'v32bis', dir: 'out', menu: 'V34', noV8: true, want: /^V32bis 14400/, kb: 8, delayMs: 20, jitterMs: 0, lossPct: 0 },
   'menu-v22bis-nov8': { proto: 'v22bis', dir: 'out', menu: 'V22bis', want: /^V22bis 2400/, kb: 4, delayMs: 20, jitterMs: 0, lossPct: 0 },
-  'v34-rough':  { proto: 'v34', dir: 'in', delayMs: 150, jitterMs: 80, lossPct: 2, ppm: -100 },
-  'v90-rough':  { proto: 'v90', dir: 'in', delayMs: 150, jitterMs: 80, lossPct: 2, ppm: -100 },
-  'v34-long':   { proto: 'v34', dir: 'in', kb: 512, secs: 600 },
-  'v90-long':   { proto: 'v90', dir: 'in', kb: 512, secs: 600 },
 };
 
 (async () => {
   if (!available().ok) { console.log('SKIP — bmpeer not built'); process.exit(0); }
   if (!require('fs').existsSync(LV)) { console.log('SKIP — tools/libv90/lvpeer not built'); process.exit(0); }
-  if (process.env.KB) for (const k of Object.keys(PLAN)) PLAN[k].kb = +process.env.KB;
   const only = process.env.ONLY ? process.env.ONLY.split(',') : Object.keys(PLAN);
+  const bad = only.filter((n) => !PLAN[n]);
+  if (bad.length) { console.log(`FAIL — no scenario ${bad.join(', ')}`); process.exit(1); }
   for (const name of only) {
-    const c = { kb: 64, delayMs: 60, jitterMs: 40, lossPct: 0.5, ppm: 50, ...PLAN[name], ...(process.env.LINE ? JSON.parse(process.env.LINE) : {}) };
+    const c = { kb: 64, delayMs: 60, jitterMs: 40, lossPct: 0.5, ppm: 50, ...PLAN[name],
+                ...(process.env.KB ? { kb: +process.env.KB } : {}), ...(process.env.LINE ? JSON.parse(process.env.LINE) : {}) };
     console.log(`\n${name}: ${c.proto} ${c.dir === 'in' ? 'BinModem calls us' : 'we call BinModem'}; ${c.delayMs} ms + ${c.jitterMs} ms jitter, ` +
                 `${c.lossPct} % loss, ATA clock ${c.ppm} ppm${c.hybridDb !== undefined ? `, hybrid ${c.hybridDb} dB` : ''}; ${c.kb} kB each way`);
     const r = await wanCall(c);

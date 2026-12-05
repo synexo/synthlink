@@ -52,6 +52,8 @@ const { callOffer } = require('./lib/sip/ModemLeg');
 // Apply the shared V.21 pin BEFORE loading the DSP.
 const config = require('./vendor/synthlink-config');
 const { ModemDSP } = require('./vendor/src/dsp/ModemDSP');
+// Frame tags on a SIP board's byte link when the page asked for the call's audio.
+const FRAME_PAYLOAD = Buffer.from([0]), FRAME_FAR = Buffer.from([1]), FRAME_OURS = Buffer.from([2]);
 
 // ─── Configuration must be valid, or this does not start ────────────────────
 // Both files, every setting, uniformly: missing, unparseable, an unknown key, or
@@ -649,8 +651,13 @@ wss.on('connection', (ws, req) => {
   // way the client side of the call is bytes, carried with no pacer.
   const sipCaller = ws.sipCaller === true;
   let sipDest = null;
+  let sipAccount = '';            // a saved account's name, for a board curated.txt lists
   let sipOffer = null;            // what our calling modem offers: the page's speed menu
   let dataLink = false;
+  // A SIP board's call audio for the page (the dial's `audio`): 'connect' until the
+  // board's CONNECT, 'call' throughout. Asked for, every binary frame down carries
+  // a tag byte: 0 payload, 1 the far end's G.711, 2 our modem's.
+  let tagFrames = false, sipAudio = null;
   const pending = [];      // payload bytes waiting for carrier
   let pendingBytes = 0;
   // Bypass rate pacing, one per direction, built only in direct mode. → the
@@ -892,7 +899,7 @@ wss.on('connection', (ws, req) => {
   // The swap point. In direct mode there is no DSP at all: binary frames on this
   // socket carry payload bytes rather than PCM audio, in both directions.
   function transportWrite(buf) {
-    if (dataLink) { if (ws.readyState === ws.OPEN) ws.send(buf); modemFlow(); return; }
+    if (dataLink) { if (ws.readyState === ws.OPEN) ws.send(tagFrames ? Buffer.concat([FRAME_PAYLOAD, buf]) : buf); modemFlow(); return; }
     if (direct || simulated) { if (downPace) downPace.push(buf); else if (ws.readyState === ws.OPEN) ws.send(buf); return; }
     if (dsp) { dsp.write(buf); modemFlow(); }
   }
@@ -999,7 +1006,7 @@ wss.on('connection', (ws, req) => {
     else { const t = setTimeout(go, wait); if (t.unref) t.unref(); }
   }
 
-  function dial(host, port, protocol, v34Rate, link, cols, rows, v8, v42, minBps) {
+  function dial(host, port, protocol, v34Rate, link, cols, rows, v8, v42, minBps, audio, comp) {
     if (dialed) return;
     dialed = true;
     if (noDialTimer) { clearTimeout(noDialTimer); noDialTimer = null; }
@@ -1010,18 +1017,21 @@ wss.on('connection', (ws, req) => {
     // (sip:number@server), which is all the logs, the counts and the sysop page
     // ever see; the account stays in sipDest for the call and nowhere else.
     if (sipdial.isSipDial(host)) {
-      sipDest = sipdial.parse(host);
-      if (!sipDest || !sip.dialsAllowed()) {
-        logger.warn('dial', `id=${id} ${peer} SIP dial refused (${sipDest ? 'SIP dials are off' : 'malformed'})`);
+      const r = sip.resolve(sipdial.parse(host));
+      if (r.why) {
+        logger.warn('dial', `id=${id} ${peer} SIP dial refused (${r.why})`);
         return noConnect('sip-refused');
       }
+      sipDest = r.d; sipAccount = r.account;
       host = `sip:${sipDest.target}@${sipDest.host}`;
+      if (audio === 'connect' || audio === 'call') { sipAudio = audio; tagFrames = true; }
       port = sipDest.port;
       // The menu's modulation as a ceiling (AT+MS), V.8 and V.42 as the dial or the
       // site's lists say; or (Telnet, max speed) everything this modem has.
       if (PROTOS_OK.includes(protocol)) {
         const d = site.webCallDefaults(protocol);
         sipOffer = callOffer(protocol, { v8: typeof v8 === 'boolean' ? v8 : d.v8, v42: typeof v42 === 'boolean' ? v42 : d.v42,
+                                         comp: typeof comp === 'boolean' ? comp : d.comp,
                                          minBps: +minBps || 0, maxBps: protocol === 'V34' ? +v34Rate || null : null });
       }
       dest = { host, port };
@@ -1089,7 +1099,7 @@ wss.on('connection', (ws, req) => {
         ws.on('txblock', modemFlow);
         live.proto = 'SIP'; live.bps = ws.bps || 0;
       }
-      logger.dial(peer, id, host, port, `${sipCaller ? 'sip-caller' : 'web'}${sipDest ? ` to SIP, ${sipOffer ? sipOffer.protocols.join('/') + (sipOffer.protocols[0] === 'V34' ? '@' + sipOffer.v34Rate : '') + (sipOffer.v8 ? '' : ' noV8') + (sipOffer.v42 ? '' : ' noV42') : 'any'}` : ''}`);
+      logger.dial(peer, id, host, port, `${sipCaller ? 'sip-caller' : 'web'}${sipDest ? ` to SIP, ${sipOffer ? sipOffer.protocols.join('/') + (sipOffer.protocols[0] === 'V34' ? '@' + sipOffer.v34Rate : '') + (sipOffer.v8 ? '' : ' noV8') + (sipOffer.v42 ? '' : ' noV42') + (sipOffer.v42 && !sipOffer.comp ? ' noComp' : '') : 'any'}` : ''}`);
       openSocket(host, port, () => {
         const info = sipDest && sock && sock.info;
         if (info) { live.proto = info.protocol; live.bps = info.bps; }
@@ -1180,11 +1190,12 @@ wss.on('connection', (ws, req) => {
     const site_ = site.webCallDefaults(proto);
     const useV8  = typeof v8  === 'boolean' ? v8  : site_.v8;
     const useV42 = typeof v42 === 'boolean' ? v42 : site_.v42;
+    const useComp = typeof comp === 'boolean' ? comp : site_.comp;
     config.modem.native.enableV8 = useV8;
-    config.modem.native.errorControl = { ...config.modem.native.errorControl, enabled: useV42 };
+    config.modem.native.errorControl = { ...config.modem.native.errorControl, enabled: useV42, compression: useComp ? 'both' : 'none' };
     const how = `${proto}${proto === 'V34' ? '@' + config.modem.native.v34Rate : ''}` +
                 `${proto === 'V90' ? '@56000/33600' : ''}` +
-                `${useV8 ? '' : ' noV8'}${useV42 ? '' : ' noV42'}`;
+                `${useV8 ? '' : ' noV8'}${useV42 ? '' : ' noV42'}${useV42 && !useComp ? ' noComp' : ''}`;
     // The window size is worth having in the log now that it varies: 40 columns
     // means the visitor is on the 9×14 font, which is a different reflow path.
     logger.dial(peer, id, host, port, `${how} ${filter.cols}x${filter.rows}`);
@@ -1319,7 +1330,16 @@ wss.on('connection', (ws, req) => {
   // and hands back something shaped like the telnet socket, minus telnet.
   function openSip(host, port, onConnect) {
     const key = sipdial.boardKey(sipDest);
+    // A saved account's limits, per caller and per board; minutes run from the answer.
+    const ticket = sipAccount ? sip.admit(sipAccount, peer, key) : null;
+    if (ticket && ticket.why) {
+      logger.warn('dial', `id=${id} ${peer} ${host} on account ${sipAccount} refused: ${ticket.why}`);
+      sendJSON({ type: 'status', level: 'error', text: ticket.why });
+      return noConnect('sip-limit');
+    }
+    if (ticket) log(`account ${sipAccount}${ticket.toll ? ' (toll)' : ''}, ${Number.isFinite(ticket.capMs) ? Math.floor(ticket.capMs / 60000) + ' min allowed' : 'no time limit'}`);
     if (!boardAcquire(key)) {
+      if (ticket) ticket.end();
       logger.warn('dial', `id=${id} ${peer} ${host} at the per-board limit`);
       return noConnect('board-busy');
     }
@@ -1328,7 +1348,30 @@ wss.on('connection', (ws, req) => {
       onStatus: (text) => sendJSON({ type: 'status', level: 'info', text }),
       ...(sipOffer || {}),
     });
+    if (ticket) {
+      let capTimer = null;
+      sock.on('leg', () => {
+        ticket.answered();
+        if (!Number.isFinite(ticket.capMs)) return;
+        capTimer = setTimeout(() => {
+          logger.info('sip', `id=${id} ${host} reached its time limit on account ${sipAccount}`);
+          sendJSON({ type: 'status', level: 'error', text: 'call time limit reached' });
+          teardown('sip-time-limit');
+        }, ticket.capMs);
+        if (capTimer.unref) capTimer.unref();
+      });
+      sock.on('close', () => { if (capTimer) clearTimeout(capTimer); ticket.end(); });
+    }
+    if (sipAudio) {
+      sock.on('leg', (leg) => {
+        sendJSON({ type: 'sipAudio', law: sock.rtp.codecName });
+        const fwd = (tag) => (oct) => { if (sipAudio && ws.readyState === ws.OPEN) ws.send(Buffer.concat([tag, oct])); };
+        leg.on('rx', fwd(FRAME_FAR));
+        sock.rtp.on('sent', fwd(FRAME_OURS));
+      });
+    }
     sock.on('connect', () => {
+      if (sipAudio === 'connect') sipAudio = null;      // a modem's speaker goes off at carrier
       sendJSON({ type: 'status', level: 'info', text: `connected to ${host}` });
       if (onConnect) onConnect();
     });
@@ -1427,7 +1470,7 @@ wss.on('connection', (ws, req) => {
       // any, and only the last one does anything: the board is dialled there.
       if (msg.type === 'step') return simStep(msg.step);
       if (msg.type === 'dial') dial(msg.host, msg.port, msg.protocol, msg.v34Rate, msg.link,
-                                    msg.cols, msg.rows, msg.v8, msg.v42, msg.minBps);
+                                    msg.cols, msg.rows, msg.v8, msg.v42, msg.minBps, msg.audio, msg.comp);
       return;
     }
     // Binary frames mean different things per transport: PCM audio for the

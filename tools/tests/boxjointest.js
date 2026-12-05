@@ -117,12 +117,9 @@ const SIZES = [
 
 (async () => {
   let chromium;
-  try { ({ chromium } = require('playwright-core')); }
-  catch (_) {
-    console.log('playwright-core not installed — skipping.');
-    console.log('  npm install --no-save playwright-core && node tools/tests/boxjointest.js');
-    process.exit(0);
-  }
+  const pkg = ['playwright', 'playwright-core'].find((p) => { try { require.resolve(p); return true; } catch (_) { return false; } });
+  if (!pkg) { console.error('boxjointest: needs Playwright. Run:  npm install --no-save playwright-core'); process.exit(2); }
+  ({ chromium } = require(pkg));
 
   const wantPng = process.env.PNG !== '0';
   if (wantPng) fs.mkdirSync(OUT, { recursive: true });

@@ -226,7 +226,9 @@ foreach ($t in $tests) {
             $said += "$st $(if ($r2) { $r2.Trim() } else { 'no result' })"
           } else {
             Send $st
-            $r2 = WaitFor @('(asked|refused)\r?\n') (10 * $slow)
+            # /stats ends with its host line; a V.34 or V.90 retrain holds the reply ~15 s.
+            if ($st -like '/stats*') { $r2 = WaitFor @('host: [^\r\n]*\r?\n') (10 * $slow); if ($r2) { $r2 = 'ok' } }
+            else { $r2 = WaitFor @('(asked|refused)\r?\n') (45 * $slow) }
             $said += "$st $(if ($r2) { $r2.Trim() } else { 'no reply' })"
             Start-Sleep -Seconds 15
           }

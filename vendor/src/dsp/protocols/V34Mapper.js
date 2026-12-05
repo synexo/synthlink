@@ -1,9 +1,23 @@
 'use strict';
 
+/*!
+ * @license
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Copyright (C) 2026 Joseph Quinn
+ *
+ * The 16-, 32- and 64-state trellis codes (`TRELLIS_CODES`), the exact energies
+ * Θ divides by and Table 11 as the encoder runs it are ported from BinModem
+ * <https://github.com/CasualArclamp/BinModem>, crates/datapump/src/v34/
+ * trellis.rs and data.rs, at commit 623f935e28fe6de3a8a4f41492feb46e1bb86c3a of
+ * <https://github.com/synexo/BinModem>. Copyright the BinModem authors;
+ * GPL-3.0-or-later. See NOTICE.
+ */
+
 /**
- * V34Mapper — the genuine V.34 encode/decode chain, clean-room from ITU-T V.34
- * (02/98): parser (§9.3.1), shell mapper (§9.4), differential encoder (§9.5), and
- * mapper + trellis encoder (§9.6). Config-driven so one implementation serves every
+ * V34Mapper — the genuine V.34 encode/decode chain from ITU-T V.34 (02/98),
+ * clean-room but for the parts named above: parser (§9.3.1), shell mapper (§9.4),
+ * differential encoder (§9.5), and mapper + trellis encoder (§9.6). Config-driven so one implementation serves every
  * data-mode rate; four configurations are provided:
  *
  *   19200 / 2400 sym/s : b=64 SWP=FFFF; K=28 M=12 q=3 L=384

@@ -1,0 +1,13 @@
+# m28: only what this session's changes touch.
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-all.ps1 -Port COM10 -Plan tools\sip\plans\m28-check.txt
+# then the outbound ladder case, which passed once in m27 (run it three times):
+#   powershell -ExecutionPolicy Bypass -File tools\sip\test-outbound.ps1 -Port COM10 -Ata 192.168.100.3 -Parts ata -Only 'ladder to a V.32bis'
+#
+# runtests.ps1 now reads /stats' reply and waits out a V.34/V.90 retrain for
+# "/retrain asked" and "/reneg asked" (m27 said "no reply" to all three). CONNECT
+# names the rate when V.42 settles (outbound m27 01 renegotiated during detection).
+#
+# Field order: answer.js options | AT commands | flood kB | times | mid-call steps
+--proto V90                                                   | AT&F;ATX0              | 16 | 1 | /stats; /retrain
+--proto V34                                                   | AT&F;ATX0              | 16 | 1 | /stats; /reneg 24000
+--proto V32bis                                                | AT&F;ATX0;AT+MS=V32B,1 | 8  | 1 | /stats; /reneg 9600; /reneg 14400

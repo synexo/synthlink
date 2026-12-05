@@ -500,6 +500,8 @@ class V32 extends EventEmitter {
 
   /** §5.4's round-trip counts once measured (symbols): NT at the call modem, MT at the answer modem. */
   get roundTrip() { return this.role === 'originate' ? this._pre.nt : this._pre.mt; }
+  /** The same in ms, for V.42's T400 (9.1.1). */
+  get roundTripMs() { return (this.roundTrip || 0) * 1000 / BAUD; }
 
   get carrierDetected() { return this.rxOn || this.acq; }
   /** Circuit 109 in data mode (acq latches), for the lost-carrier hangup. */
@@ -681,7 +683,7 @@ class V32 extends EventEmitter {
   /** Whether the signal this rate stage waits for has arrived (§5.4). */
   _suRateGateOpen() {
     switch (this._su.which) {
-      case 'r1': return this._sawPeerS;                 // §5.4.2 "cease transmitting"
+      case 'r1': return this._sawPeerS || this._sawR2;  // §5.4.2 "cease transmitting"; R2 follows the S we missed
       case 'r2': return this._sawR3;                    // §5.4.1 "until R3 is detected"
       default:   return this._sawPeerE;                 // §5.4.2, R3 ends on the peer's E
     }
@@ -1375,7 +1377,13 @@ class V32 extends EventEmitter {
 
   /** A conforming 16-bit sequence: §5.4's own dispatch, by which one is due. */
   _suSequenceSeen(hit, lastRot) {
-    this._retrainProgress();
+    const was = this._sawR1 + this._sawR2 * 2 + this._sawR3 * 4;
+    this._suSeen(hit, lastRot);
+    // Only a new stage is progress: one sequence repeated is a retrain stuck.
+    if (this._sawR1 + this._sawR2 * 2 + this._sawR3 * 4 !== was) this._retrainProgress();
+  }
+
+  _suSeen(hit, lastRot) {
     if (hit.kind === 'e') {
       // §5.4: E comes only after the rate exchange it ends: the call modem has
       // heard R3, the answer modem R2, and it names the rate R3 settled on. A

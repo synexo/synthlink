@@ -29,8 +29,8 @@ section 3. The original works remain LGPL-2.1 upstream.
 
 
 BinModem — V.32bis trellis, echo canceller, V.34 equaliser solve, pre-emphasis
-and encoder options, V.32 retrain, V.42 error control and V.42bis/V.44
-compression, V.90 impairment learning
+and encoder options, V.32 retrain, data-mode resync, V.42 error control and
+V.42bis/V.44 compression, V.90 impairment learning
 -----------------------------------------------------------------------------
 
 Copyright the BinModem authors
@@ -54,6 +54,10 @@ License version 3 or later.
                                        crates/datapump/src/v32/startup.rs
                                        (UNSATISFACTORY_GAP, stop_offering)
   vendor/src/dsp/protocols/V32.js      the same measure and rate choice
+  vendor/src/dsp/Resync.js             the loss watch and the dense resync after
+                                       a step in the far signal, adapted from
+                                       crates/dsp/src/qam/resync.rs and
+                                       qam/mod.rs; V32bis.js runs it in data
   vendor/src/dsp/protocols/V34.js      the receive equaliser's least-squares solve on
                                        PP, the raw S-to-S̄ detector and the solved
                                        equaliser's reuse, from

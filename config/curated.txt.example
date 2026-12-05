@@ -7,6 +7,13 @@
 #   - '#' comments and blank lines are ignored
 #   - edits are picked up live, no restart needed
 #   - there is no limit on the number of entries
+#   - a SIP board: Name, sip:<number>@<server>  (dialled as is), or
+#     Name, sip:<number>[@<server>];account=<name>  (a site.json sipAccounts
+#     entry supplies the login). Never put a password here: this list is
+#     served to every visitor, and a line with ;pass= is ignored.
+#     With config/site.json.example's two accounts, for instance:
+#       Some SIP Board,   sip:2225551234@sip2sip.info;account=sip2sip
+#       Some Phone BBS,   sip:+15035551234;account=paid
 
 BirdEnuf BBS,      bbs.birdenuf.com:2003
 PlayPen BBS,       playpenbbs.com:23
