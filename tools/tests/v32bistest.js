@@ -85,7 +85,9 @@ for (const [name, mk] of [['V.32bis', (r) => new V32bis(r)], ['V.32', (r) => v32
   all &= run(`${name} answerer without S`, 'to it\r\n', 'from it\r\n', { A: mk('originate'), B: noS(mk('answer')), rate });
   const trnAxis = V32S.trnAxis;
   V32S.trnAxis = () => null;
-  const blind = run(`NEGATIVE CONTROL: ${name} caller that needs S`, 'to it\r\n', 'from it\r\n', { A: mk('originate'), B: noS(mk('answer')), rate });
+  // A retrain sends S, so the stalled start-up's own retrain is refused here.
+  const firstOnly = (m) => { const b = m._beginRetrain; m._beginRetrain = function (w) { if (!/^no (E|R3) after/.test(w)) b.call(this, w); }; return m; };
+  const blind = run(`NEGATIVE CONTROL: ${name} caller that needs S`, 'to it\r\n', 'from it\r\n', { A: firstOnly(mk('originate')), B: firstOnly(noS(mk('answer'))), rate });
   V32S.trnAxis = trnAxis;
   console.log(`  control ${blind ? 'connected: FAIL ❌' : 'did not connect: as it should ✅'}`);
   all &= !blind;

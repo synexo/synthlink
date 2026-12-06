@@ -283,6 +283,10 @@ const RETRAIN_HOLD = 15.0;      // s: 109 stays ON through a retrain (§5.5.2 no
 // The answer modem's R1 unanswered this long (no S from the call modem) starts a
 // retrain: a far end whose TRN lost a packet can await R1 for good.
 const R1_PATIENCE = 6.0;
+// The first start-up's last rate signal unanswered this long (the answer modem's
+// R3 with no E, the call modem's R2 with no R3) starts a retrain: a far end that
+// missed it sends on for good. R3 can take 8.7 s after R2 on an 800 ms round trip.
+const RATE_PATIENCE = 12.0;
 // Rate-signal groups in a row that are no sequence: R1's transmission is over.
 const R1_ENDED = 8;
 // Start-up symbols of a burst before its error counts: S's 256 and the first of
@@ -1039,6 +1043,10 @@ class V32 extends EventEmitter {
     if (!inR1) this._r1At = null;
     else if (this._r1At == null) this._r1At = this._clockRx;
     else if (this._retrainAt == null && this._clockRx - this._r1At > R1_PATIENCE * SR) this._beginRetrain('no S after R1');
+    const last = su && su.stage === 'rate' && su.which === (this.role === 'answer' ? 'r3' : 'r2');
+    if (!last) this._rateAt = null;
+    else if (this._rateAt == null) this._rateAt = this._clockRx;
+    else if (this._retrainAt == null && this._clockRx - this._rateAt > RATE_PATIENCE * SR) this._beginRetrain(this.role === 'answer' ? 'no E after R3' : 'no R3 after R2');
   }
 
   /**

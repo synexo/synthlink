@@ -1,0 +1,11 @@
+# m49 against the real modem: LAPM's T401 now restarts only on an acknowledgement
+# (m24-check's "no reply" rows, a reply cut by the retrain), and V.32/V.32bis
+# retrain when the first start-up's R3 or R2 goes unanswered (degraded 21).
+#
+# Field order: answer.js options | AT commands | flood kB | times | mid-call steps
+--proto V32bis | AT&F;ATX0;AT+MS=V32B,1 | 8  | 2 | /reneg 9600; /reneg 14400
+--proto V32bis | AT&F;ATX0;AT+MS=V32B,1 | 8  | 2 | /retrain
+--proto V34    | AT&F;ATX0              | 16 | 2 | /retrain
+--proto V34    | AT&F;ATX0              | 16 | 2 | /reneg 24000
+--proto V32bis --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0;AT+MS=V32B,1 | 8 | 3
+--proto V32    --jitter 60 --sim delay=60,jitter=20,loss=0.5 | AT&F;ATX0;AT+MS=V32,1  | 8 | 2

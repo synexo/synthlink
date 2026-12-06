@@ -292,9 +292,12 @@ class Lapm {
   /** Retire acknowledged frames; N(R) is valid when V(A) ≤ N(R) ≤ V(S) (8.2.3.2.3). */
   _acknowledge(nr) {
     if (!inWindow(this.va, nr, this.vs)) return;
+    const was = this.va;
     while (this.va !== nr) { this.unacked.shift(); this.va = mod(this.va + 1); }
     if (this.va === this.vs) { this._stopTimer(); this.retries = 0; }
-    else { this.awaitingMs = null; this._startTimer(); }   // the oldest outstanding is a later one now
+    // Only when something was acknowledged: a peer polling faster than T401 would
+    // otherwise hold off timer recovery for good, and a lost frame is never resent.
+    else if (this.va !== was) { this.awaitingMs = null; this._startTimer(); }
   }
 
   _retransmitFrom(nr) {

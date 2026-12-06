@@ -1009,6 +1009,16 @@ Moved here from HANDOFF.md's watch-outs. Each cost a round to find.
   resets the stall clock** (V32.js and V32bis.js). An answerer that missed S sent R1
   for good against a caller sending R2, each repeat resetting the other's 5 s
   patience: a retrain that never ended and never gave up.
+- **The first start-up's last rate signal has a patience too** (V32.js and
+  V32bis.js). A retrain's stall clock and the answerer's 6 s on R1 left nothing
+  watching once our answerer sent R3, or our caller R2: across a lossy simulated
+  internet a Conexant sent R2 for 18 s without hearing our R3, then went silent,
+  and we sent R3 until it hung up at 55 s (degraded 21, 2026-12-05). Now 12 s of
+  R3 without E, or of R2 without R3, starts a retrain (`no E after R3`, `no R3 after
+  R2`); R3 can follow R2 by 8.7 s on an 800 ms round trip (8 s failed
+  v32-echo-check's 400 ms line). The retrain sends S, so v32bistest's S-less
+  controls refuse it. `v32-retrain-check` holds both roles with a control that
+  refuses the retrain and never comes up.
 
 ---
 
@@ -2846,6 +2856,16 @@ in `v42-sabme` for 116 s until the Conexant hung up (degraded 12, 2026-12-04).
 where detection confirmed nothing), counted only while carrying, then start-stop
 and `CONNECT … NONE`, as the caller does; `ec-check` holds it with a SABME inside
 the wait and a suspended wait as controls.
+
+**T401 restarts only on an acknowledgement.** An RR or I frame whose N(R) acknowledges
+nothing new left T401 running for the rest of the outstanding frames, but restarted
+it. After a retrain or renegotiation the Conexant polls (RR P) about every 1.0–1.2 s;
+our T401 (1.0–1.6 s) was reset each time with tens of ms left, never ran out, and a
+frame lost in the retrain was resent only when the far end next sent data: 38–60 s
+of nothing in m24-check's V.32bis `/reneg 14400` and V.34 `/retrain` and `/reneg
+24000` calls (2026-12-05, read by replay). Ported from BinModem's lapm.rs, which
+does the same. `ec-check` holds a peer polling every 0.9 T401, and that a partial
+acknowledgement still restarts the timer.
 
 **Timers are the modem's own**, counted in samples generated (`tick` from
 Handshake's data-mode generate), and frozen while the pump is not carrying data

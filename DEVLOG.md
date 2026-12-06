@@ -15,6 +15,55 @@ digest. When sessions move there, condense them the same way.
 
 ---
 
+## Session — the 2026-12-05 battery read; T401, R3's patience, dial.js's probe (m49)
+
+The battery after m48 (clean 33/33, internet 25/25, m24 15/15, degraded 24/27,
+outbound 19/20, bulk 6/16, Netstalgia 3/3) was read by replay before any change;
+every replay was byte-faithful against tx.wav. Three changes followed, agreed with
+the owner first.
+
+**LAPM restarted T401 on a poll.** m24's notes of "no reply" (rows 05/06/11/12:
+V.32bis `/reneg`, V.34 `/retrain` and `/reneg 24000`) were our reply's I frame lost
+in the retrain and resent 38–60 s later, when the Conexant next sent data. After a
+retrain the Conexant polls RR P every 1.0–1.2 s; `_acknowledge` restarted T401 on
+each, though N(R) acknowledged nothing new, and our T401 (1035–1615 ms, from the
+measured round trip) never ran out. In call 05 the first `/reneg` recovered only
+because T401 was then 1077, under the poll interval; that expiry raised it to 1615
+and the second stalled. Now the timer restarts only when V(A) moved; ec-check holds
+a peer polling every 0.9 T401 (fails on the old code) and a partial acknowledgement.
+BinModem's lapm.rs, the source of the port, likely has the same. This corrects m27's
+reading that those rows were runtests.ps1 alone.
+
+**Degraded 21: R3 forever.** Over the lossy simulated internet our V.32bis answerer
+reached R3 at 12.2 s; the Conexant sent R2 until 30.4 s, never hearing it, then went
+silent, and we sent R3 until it hung up at 55 s. Nothing watched that stage:
+RETRAIN_PATIENCE covers retrains only, R1_PATIENCE the answerer's R1. V32.js and
+V32bis.js now begin a retrain after 12 s of the last rate signal unanswered (R3
+without E for the answerer, R2 without R3 for the caller). R3 can follow R2 by
+8.7 s on v32-echo-check's 400 ms one-way line, so 8 s, the first try, failed it; E
+follows R3 in about 1. It does not step the rate down. The capture's replay
+retrains at 24.0 s, before the Conexant gave up at 30.4. v32bistest's "caller that
+needs S" controls refuse that retrain: it sends S, and rescued them.
+v32-retrain-check makes one end deaf to that signal, both roles and both protocols,
+with a control refusing the retrain that never comes up in 40 s.
+
+**The bulk rows' RTP stall.** In every `--ec off` call, and never one where our V.42
+ran (even when it fell back to NONE), RTP arrivals stopped for seconds; `--bulk-after
+8` did not avoid it, and after V.8 it began about 0.5 s after the echo of the
+Conexant's garbage did. From the captures it is not possible to tell the PC from the
+network or the ATA, so dial.js now logs `host stall N ms` (a 10 ms hrtime probe) and
+`rtp gap N ms` at 100 ms or more, with the call time, and counts host stalls on the
+stats line. Checked against a local answer.js: none on a clean call, both lines at a
+400 ms block made by a preload.
+
+Read, not changed: outbound 04 ended at 7200 (AT#UD 34/35) and the Conexant still
+decoded our idle as garbage while our receive was exact; the mirror +1 rows retrain
+about 1 s into data in both runs. Degraded 27: a retrain spent the `/bye` wait.
+Degraded 09: the third time, no NO CARRIER and an empty AT#UD. The far clock of 390
+ppm at `--jitter 100` is the PI's reading in a short call (−126 to +310 across the
+bulk calls), not a clock. README.md needs no change. `plans/m49-check.txt` reruns
+the m24 rows and the degraded internet V.32/V.32bis rows.
+
 ## Session — the harnesses' comments trimmed (m48)
 
 CLAUDE.md rule 9's 20% for `tools/tests/`: 24.5% → 19.9% over 98 files (5873 →

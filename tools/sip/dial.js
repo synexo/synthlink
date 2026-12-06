@@ -79,6 +79,7 @@ function askHidden(prompt) {
 }
 
 const t0 = Date.now();
+const STALL_MS = 100;     // a host stall or an arrival gap this long is logged with its time
 let logFd = null;
 const toLog = (s) => { if (logFd !== null) fs.writeSync(logFd, s.replace(/\r/g, '') + '\n'); };
 const say = (s) => {
@@ -175,11 +176,27 @@ class G711Wav {
       if (firstRx) return; firstRx = true;
       toLog(`first rx after ${txOct} tx samples; rx packets of ${oct.length} samples; network clock, tx first`);
     });
+    // A long gap in arrivals with this loop on time is the network's or the OS's; with
+    // a host stall at the same moment it is this process's.
     let last = null, gapMax = 0;
-    rtp.on('audio', () => { const n = Date.now(); if (last) gapMax = Math.max(gapMax, n - last); last = n; });
+    rtp.on('audio', () => {
+      const n = Date.now();
+      if (last) { gapMax = Math.max(gapMax, n - last); if (n - last >= STALL_MS) toLog(`${((n - t0) / 1000).toFixed(2)}s rtp gap ${n - last} ms`); }
+      last = n;
+    });
+    let tick = process.hrtime.bigint(), stalls = 0, stallMax = 0;
+    const probe = setInterval(() => {
+      const now = process.hrtime.bigint(), late = Number(now - tick) / 1e6 - 10;
+      tick = now;
+      if (late < STALL_MS) return;
+      stalls++; stallMax = Math.max(stallMax, late);
+      toLog(`${((Date.now() - t0) / 1000).toFixed(2)}s host stall ${late.toFixed(0)} ms`);
+    }, 10);
+    probe.unref();
     board.stats = () => { const s = rtp.stats;
       return `rtp ${s.rxPackets} in (${(s.rxSamples / 8000).toFixed(1)} s), ${s.txPackets} out, ${s.lost} lost, ${s.late} late, ` +
-             `${s.otherPt} other-PT, ${s.ssrcChanges} SSRC changes; largest gap between arrivals ${gapMax} ms` +
+             `${s.otherPt} other-PT, ${s.ssrcChanges} SSRC changes; largest gap between arrivals ${gapMax} ms; ` +
+             `host stalls of ${STALL_MS} ms or more: ${stalls}${stalls ? `, longest ${stallMax.toFixed(0)} ms` : ''}` +
              (leg.jitterText() ? `; ${leg.jitterText()}` : ''); };
   });
   const finish = async (code) => {

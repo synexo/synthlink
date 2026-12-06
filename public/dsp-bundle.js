@@ -8460,6 +8460,7 @@ var SynthModemDSP = (() => {
         /** Retire acknowledged frames; N(R) is valid when V(A) ≤ N(R) ≤ V(S) (8.2.3.2.3). */
         _acknowledge(nr) {
           if (!inWindow(this.va, nr, this.vs)) return;
+          const was = this.va;
           while (this.va !== nr) {
             this.unacked.shift();
             this.va = mod(this.va + 1);
@@ -8467,7 +8468,7 @@ var SynthModemDSP = (() => {
           if (this.va === this.vs) {
             this._stopTimer();
             this.retries = 0;
-          } else {
+          } else if (this.va !== was) {
             this.awaitingMs = null;
             this._startTimer();
           }
@@ -13106,6 +13107,7 @@ var SynthModemDSP = (() => {
       var STEP_WINDOW = 20;
       var RETRAIN_HOLD = 15;
       var R1_PATIENCE = 6;
+      var RATE_PATIENCE = 12;
       var R1_ENDED = 8;
       var SU_MEASURE_FROM = 512;
       var TRN_MARGIN = 0.85;
@@ -13918,11 +13920,11 @@ var SynthModemDSP = (() => {
               this.rxLevel = 0;
               this.rxLow = RX_HANG + 1;
             } else if (drop) {
-              const at = this.rxBase + this.rx.length, d = this._drops, last = d[d.length - 1];
-              if (run === DROP_MIN || !last) {
+              const at = this.rxBase + this.rx.length, d = this._drops, last2 = d[d.length - 1];
+              if (run === DROP_MIN || !last2) {
                 d.push([at - (run - 1), at]);
                 this.dropouts++;
-              } else last[1] = at;
+              } else last2[1] = at;
             } else this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
             if (drop) {
             } else if (this.rxLevel > RX_HI) {
@@ -13951,6 +13953,10 @@ var SynthModemDSP = (() => {
           if (!inR1) this._r1At = null;
           else if (this._r1At == null) this._r1At = this._clockRx;
           else if (this._retrainAt == null && this._clockRx - this._r1At > R1_PATIENCE * SR) this._beginRetrain("no S after R1");
+          const last = su && su.stage === "rate" && su.which === (this.role === "answer" ? "r3" : "r2");
+          if (!last) this._rateAt = null;
+          else if (this._rateAt == null) this._rateAt = this._clockRx;
+          else if (this._retrainAt == null && this._clockRx - this._rateAt > RATE_PATIENCE * SR) this._beginRetrain(this.role === "answer" ? "no E after R3" : "no R3 after R2");
         }
         /**
          * §5.2's conditioning signal, received. The whole method — the S confirmation,
@@ -14685,6 +14691,7 @@ var SynthModemDSP = (() => {
       var RETRAIN_PATIENCE = 5;
       var RETRAIN_HOLD = 15;
       var R1_PATIENCE = 6;
+      var RATE_PATIENCE = 12;
       var R1_ENDED = 8;
       var SU_MEASURE_FROM = 512;
       var TRN_MARGIN = 0.85;
@@ -15391,11 +15398,11 @@ var SynthModemDSP = (() => {
               this.rxLevel = 0;
               this.rxLow = RX_HANG + 1;
             } else if (drop) {
-              const at = this.rxBase + this.rx.length, d = this._drops, last = d[d.length - 1];
-              if (run === DROP_MIN || !last) {
+              const at = this.rxBase + this.rx.length, d = this._drops, last2 = d[d.length - 1];
+              if (run === DROP_MIN || !last2) {
                 d.push([at - (run - 1), at]);
                 this.dropouts++;
-              } else last[1] = at;
+              } else last2[1] = at;
             } else this.rxLevel += RX_A * (Math.abs(s) - this.rxLevel);
             if (drop) {
             } else if (this.rxLevel > RX_HI) {
@@ -15423,6 +15430,10 @@ var SynthModemDSP = (() => {
           if (!inR1) this._r1At = null;
           else if (this._r1At == null) this._r1At = this._clockRx;
           else if (this._retrainAt == null && this._clockRx - this._r1At > R1_PATIENCE * SR) this._beginRetrain("no S after R1");
+          const last = su && su.stage === "rate" && su.which === (this.role === "answer" ? "r3" : "r2");
+          if (!last) this._rateAt = null;
+          else if (this._rateAt == null) this._rateAt = this._clockRx;
+          else if (this._retrainAt == null && this._clockRx - this._rateAt > RATE_PATIENCE * SR) this._beginRetrain(this.role === "answer" ? "no E after R3" : "no R3 after R2");
         }
         /**
          * §5.2's conditioning signal, received. S and S̄ have the same differential

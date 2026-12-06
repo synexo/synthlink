@@ -10,7 +10,8 @@
 // its own role's signal or on data. Then whole calls through a noise burst: both
 // ends find reception unsatisfactory, retrain at a rate the error leaves room for,
 // and carry text again after it. A retrain whose S is lost in the noise is begun
-// again rather than left waiting, and a clean call never retrains.
+// again rather than left waiting, as is a first start-up whose last rate signal
+// (R3, or R2) the far end missed; and a clean call never retrains.
 
 const path = require('path');
 const ROOT = path.join(__dirname, '..', '..');
@@ -50,7 +51,7 @@ console.log('[the cue: RetrainWatch]');
  * One SynthLink call in lockstep, each direction through `line(t)`'s choice of
  * noise. Each end writes HELLO on ready and AFTER on retrained.
  */
-function call(cls, secs, noisy, prep) {
+function call(cls, secs, noisy, prep, deaf) {
   const M = require(path.join(P, cls))[cls];
   const o = new M('originate'), a = new M('answer');
   const ends = { o, a };
@@ -70,7 +71,8 @@ function call(cls, secs, noisy, prep) {
     const t = b / 50, db = noisy(t);
     const L = db == null ? clean : (lines[db] = lines[db] || [lineDirection({ noiseDb: db, seed: 3 }), lineDirection({ noiseDb: db, seed: 4 })]);
     const x = o.generateAudio(160), y = a.generateAudio(160);
-    a.receiveAudio(L[0](x)); o.receiveAudio(L[1](y));
+    const d = deaf ? deaf(o, a) : {};
+    a.receiveAudio(d.a ? new Float32Array(160) : L[0](x)); o.receiveAudio(d.o ? new Float32Array(160) : L[1](y));
   }
   return { log, rx, afterAt, o, a };
 }
@@ -112,6 +114,24 @@ console.log('[V32: the retrain begins in the noise and loses the far end\'s S]')
     const other = k === 'o' ? 'A' : 'O';
     ok(r.afterAt[k] != null && r.rx[k].slice(r.afterAt[k]) === `${other} AFTER\r\n`, `${who} carries text after it`);
   }
+}
+
+// The far end misses the last rate signal of the FIRST start-up (degraded 21: a
+// Conexant sent R2 for 18 s, never hearing our R3) and keeps sending; the end
+// waiting on it must retrain. Control: those retrains refused, nothing comes up.
+const lastRate = (m, which) => m._su && m._su.stage === 'rate' && m._su.which === which && m._retrainAt == null && !m.retrains;
+for (const [cls, who, deaf, why] of [
+  ['V32bis', 'answer', (o, a) => ({ o: lastRate(a, 'r3') }), 'no E after R3'],
+  ['V32bis', 'originate', (o, a) => ({ a: lastRate(o, 'r2') }), 'no R3 after R2'],
+  ['V32', 'answer', (o, a) => ({ o: lastRate(a, 'r3') }), 'no E after R3'],
+]) {
+  const k = who === 'answer' ? 'a' : 'o', other = k === 'a' ? 'O' : 'A';
+  console.log(`[${cls}: the ${who === 'answer' ? 'call modem misses R3' : 'answer modem misses R2'} in the first start-up]`);
+  const r = call(cls, 40, () => null, null, deaf);
+  const whys = r.log[k].filter((e) => e.why).map((e) => e.why);
+  ok(whys[0] === why && r.rx[k].includes(`${other} HELLO\r\n`), `${who} modem: ${whys.join(', ') || 'no retrain'}; then text ${JSON.stringify(r.rx[k].slice(0, 12))}`);
+  const c = call(cls, 40, () => null, (m) => { const b = m._beginRetrain; m._beginRetrain = function (w) { if (w !== why) b.call(this, w); }; }, deaf);
+  ok(!c.rx.o && !c.rx.a, `control, that retrain refused: nothing comes up in 40 s`);
 }
 
 console.log('[a clean call never retrains]');

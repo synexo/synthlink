@@ -364,6 +364,15 @@ section('lapm', () => {
     ok(none && eq(dataFrom(b), bytes('the last frame goes missing')), 'a lost final frame is recovered by the timer'); }
   { const [a, b] = pair({ t401Ms: 1000, n401: 4 }); a.connect(); settle(a, b); events(b); a.sendData(bytes('abcdefghijkl')); settle(a, b); const first = dataFrom(b); a.tick(1000); settle(a, b);
     ok(eq(first, bytes('abcdefghijkl')) && dataFrom(b).length === 0, 'timer recovery does not resend what was already acknowledged'); }
+  // A real Conexant after a retrain: the frame cut by it is lost, and the peer polls
+  // (RR P, acknowledging nothing new) every 0.9 T401 for as long as the call lasts.
+  { const [a, b] = pair({ t401Ms: 1000 }); a.connect(); settle(a, b); events(b); a.sendData(bytes('/retrain asked')); while (a.pollTransmit());
+    let got = [];
+    for (let k = 0; k < 10 && !got.length; k++) { a.tick(900); a.receive({ type: 'RR', nr: 0, pf: true }, C); settle(a, b); got = dataFrom(b); }
+    ok(eq(got, bytes('/retrain asked')), 'a peer polling faster than T401 does not hold off the recovery of a lost frame'); }
+  { const [a, b] = pair({ t401Ms: 1000, n401: 1 }); a.connect(); settle(a, b); a.sendData(bytes('ab')); while (a.pollTransmit());
+    a.tick(900); a.receive({ type: 'RR', nr: 1, pf: false }, R); a.tick(500); const early = []; let x; while ((x = a.pollTransmit())) early.push(x[0].type); a.tick(500);
+    ok(early.length === 0 && a.pollTransmit() !== null, 'an acknowledgement of some frames still restarts the timer for the rest'); }
   { const [a, b] = pair({ n401: 1 }); a.connect(); settle(a, b); events(b); const p = Array.from({ length: 300 }, (_, i) => i % 251); a.sendData(p); settle(a, b);
     ok(eq(dataFrom(b), p), 'sequence numbers wrap past the modulus'); }
 });

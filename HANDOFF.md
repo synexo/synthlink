@@ -61,8 +61,8 @@ the three `/reneg 9600; /reneg 14400` calls passed. Outbound 04's case (the V.8
 ladder to a V.32bis answerer) passed: it renegotiated to 12 000 during V.42
 detection, and our CONNECT named the start-up's 14 400 (fixed in m28: CONNECT names
 the rate when V.42 settles). The script's "no reply" to `/stats`, `/retrain` and
-`/reneg 24000` was runtests.ps1 (it waited for "asked" from /stats, and 10 s across
-a 15 s retrain); the replies are in modem.txt.
+`/reneg 24000` was partly runtests.ps1 (it waited for "asked" from /stats) and partly
+our LAPM: a reply cut by the retrain was resent 38–60 s late (fixed in m49).
 
 **Outbound 04, found and fixed (m32).** A real Conexant answering after V.8 slips its
 transmit clock one 12 kHz sample (0.664 of ours) about 165 symbols into data, on every
@@ -93,6 +93,19 @@ stall (now avoided, PROTOCOLS.md §0.1), and after V.8 the Conexant still cannot
 read our 14 400: m36's fall-back works (AT#UD: final 12 000, 9600 or 7200), but
 V.42 never comes up at 14 400 and the damage before the step down shows. A rerun of
 `bulk` is next, to see what is left once the rig's stall is gone.
+
+**The 2026-12-05 battery and m49.** Clean 33/33, internet 25/25, m24 15/15 (with
+"no reply" rows), degraded 24/27, outbound 19/20, bulk 6/16, Netstalgia 3/3. Read
+by replay and fixed (DEVLOG, m49): m24's "no reply" to `/retrain` and `/reneg` was
+our LAPM restarting T401 on every poll that acknowledged nothing, so a frame lost in
+the retrain waited for the far end's next data; degraded 21 was our V.32bis answerer
+sending R3 for 43 s to a Conexant that never heard it (now a retrain after 12 s of R3
+without E, or R2 without R3). dial.js now logs host stalls and RTP arrival gaps of
+100 ms or more with their time, to tell the bulk rows' RTP stall (every `--ec off`
+call, never one where our V.42 ran) from the network. Read, not fixed: outbound 04
+(the Conexant at 7200 still decodes our idle as garbage; our receive was exact),
+degraded 27 (a retrain spent the `/bye` wait) and degraded 09 (the third time: no NO
+CARRIER and an empty AT#UD). `tools/sip/plans/m49-check.txt` reruns the cases.
 
 **m24 (now run).** V.22bis's §6.4 retrain (both ways, against
 libv90modem too), V.32bis's §8 rate renegotiation (against libv90modem's responder,
@@ -167,7 +180,7 @@ constant tiny value inside a burst is a dropout, held for up to 40 ms, teaching
 no loop and giving marks (`DROP_MIN` in V34.js); `bm-wan` v34-in at 1 % loss
 toward us carries 32 kB exact where it never connected before. V32.js and
 V32bis.js do the same, and their answer modem retrains when R1 goes unanswered
-for 6 s; bm-wan v32bis-in/out and v32-in now pass on the 60 ms line. The real modem
+for 6 s (and either role when the first start-up's R3, or R2, goes unanswered for 12); bm-wan v32bis-in/out and v32-in now pass on the 60 ms line. The real modem
 across a simulated internet: see Forward, 3. A SIP dial from the page now offers
 the speed menu's modulation (`ModemLeg.callOffer`), checked through
 server.js (sip-server-check 2c), against answer.js (sip-loop-check `V32bis:menu`)
@@ -224,6 +237,12 @@ Ordered by gain for the work, highest first. Each says roughly how big it is.
   spent 92 s in SABME across two retrains before CONNECT 9600 NONE. Options: start
   V.32bis after V.8 at 12 000, or hold V.42 until a first step-down. One modem's
   fault, so possibly not worth it; read the `bulk` rerun first.
+- **Read the bulk rows' RTP stall with dial.js's new probe** (small, a rerun). If
+  call.log shows `host stall` lines at the gap, it is the PC; `rtp gap` alone is the
+  network or the ATA. The mirror +1 rows retrain about 1 s into data in both runs:
+  try −1, or retire them.
+- **Degraded 09** (watch, third time): the Conexant gives no NO CARRIER and an empty
+  AT#UD; read whether the call was up at all.
 - **dial.js's RESULT names the CONNECT rate**, not the rate a later retrain left
   (small, tooling): the bulk calls that fell to 7200 reported 14 400.
 - **The jitter buffer's far clock at its ±500 ppm limit** against Netstalgia on
