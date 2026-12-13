@@ -50,18 +50,13 @@ nat.v8ModulationModes = menu.slice();
   try { const m = /V\.34 rate ceiling (\d+)/.exec(fs.readFileSync(path.join(dir, 'call.log'), 'utf8')); if (m) fromLog = +m[1]; } catch (_) {}
   nat.v34Rate = +opt('--v34-rate', fromLog || 33600);
 }
-// answer.js's --v34-p4-trn, read back from its call.log ("V.34 Phase 4 TRN N s"), or given.
+// answer.js's --v34-j-cap and --v34-j-stop, the same way.
 {
-  let fromLog = null;
-  try { const m = /V\.34 Phase 4 TRN ([\d.]+) s/.exec(fs.readFileSync(path.join(dir, 'call.log'), 'utf8')); if (m) fromLog = +m[1]; } catch (_) {}
-  const v = opt('--v34-p4-trn', null);
-  if (v !== null) nat.v34Phase4TrnS = +v; else if (fromLog !== null) nat.v34Phase4TrnS = fromLog;
-}
-// answer.js's --v34-hc3429 and --v34-emph, read back from its call.log.
-{
-  const logTxt = (() => { try { return fs.readFileSync(path.join(dir, 'call.log'), 'utf8'); } catch (_) { return ''; } })();
-  nat.v34HighCarrier3429 = /V\.34 high carrier at 3429/.test(logTxt) || opt('--v34-hc3429', '0') === '1';
-  nat.v34PreEmphasis = !/V\.34 pre-emphasis off/.test(logTxt) && opt('--v34-emph', 'on') !== 'off';
+  let txt = '';
+  try { txt = fs.readFileSync(path.join(dir, 'call.log'), 'utf8'); } catch (_) {}
+  const m = /V\.34 J cap (\d+) ms/.exec(txt);
+  if (opt('--v34-j-cap', null) !== null) nat.v34JCapMs = +opt('--v34-j-cap', 0); else if (m) nat.v34JCapMs = +m[1];
+  if (opt('--v34-j-stop', null) === 's' || /V\.34 J stops on S/.test(txt)) nat.v34JStopOnS = true;
 }
 // answer.js's --v8 off and --ec off, read back from its call.log ("V.8 off", "V.42 off").
 {

@@ -1,0 +1,15 @@
+# m66 against the CX93010, with the ATA back at jitter level HIGH (round trip ~135 ms).
+# - Phase 2's reversals were timed up to a block late: both round-trip estimates read
+#   8.7-28.7 ms long and our tone A answer went out ~20 ms past 40 ms. Fixed in
+#   every row; the first rows are that fix alone.
+# - Phase 3: our J runs a round trip into the modem's own training (S, PP, TRN).
+#   --v34-j-stop s ends it on the modem's S rather than S-bar; --v34-j-cap ends it
+#   after a fixed time, so the tail the modem hears no longer grows with the delay.
+# Read per V.34 call: the 3429 attempt's far MP in call.log (12 000/Θ 0 or 33 600).
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V34                                                   | AT&F;ATX0               | 16 | 4
+--proto V34 --v34-j-stop s                                    | AT&F;ATX0               | 16 | 4
+--proto V34 --v34-j-cap 160                                   | AT&F;ATX0               | 16 | 4
+--proto V34 --v34-j-cap 120                                   | AT&F;ATX0               | 16 | 4
+--proto auto                                                  | AT&F;ATX0               | 16 | 2

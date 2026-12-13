@@ -36,7 +36,7 @@ const V8_SIGNALS = ['CI', 'CM', 'JM', 'CJ', 'ANSam'];
 if (process.env.V8SKIP_CHILD) {
   const config = require('../../vendor/synthlink-config');
   const { ModemDSP } = require('../../vendor/src/dsp/ModemDSP');
-  const { proto, v8, v42, secs, offer, deaf, ansOffer, mute } = JSON.parse(process.env.V8SKIP_CHILD);
+  const { proto, v8, v42, secs, offer, deaf, ansOffer, mute, hangup } = JSON.parse(process.env.V8SKIP_CHILD);
   if (deaf) require('../../vendor/src/dsp/AutomodeListen').AutomodeListen.prototype.process = () => null;
   const nat = config.modem.native;
   const set = (list, v8_) => {
@@ -52,8 +52,8 @@ if (process.env.V8SKIP_CHILD) {
     let o = 0;
     while (o < f.length) { const n = 1 + Math.floor(Math.random() * 60); dst.receiveAudio(f.subarray(o, Math.min(f.length, o + n))); o += n; }
   };
-  let sent = 0;
-  A.on('audioOut', (f) => { sent += f.length; jitter(B, sent <= (mute || 0) * 8000 ? new Float32Array(f.length) : f); });
+  let sent = 0, dropped = false;
+  A.on('audioOut', (f) => { sent += f.length; jitter(B, dropped || sent <= (mute || 0) * 8000 ? new Float32Array(f.length) : f); });
   B.on('audioOut', (f) => jitter(A, f));
   const sigs = { A: [], B: [] }, up = {};
   A.on('phase', (d) => sigs.A.push(d.signal));
@@ -70,13 +70,21 @@ if (process.env.V8SKIP_CHILD) {
   B.on('connected', (i) => { up.B = { ms: Date.now() - t0, protocol: i.protocol, ec: i.errorControl }; typeWhenUp(); });
   A.on('data', (d) => { rxA += d.toString('latin1'); });
   B.on('data', (d) => { rxB += d.toString('latin1'); });
+  const gone = {};
+  B.on('carrierLost', (e) => { if (!gone.why) gone.why = e.why, gone.lostMs = Date.now() - gone.at; });
   const done = () => {
     try { A.stop(); B.stop(); } catch (_) {}
-    process.send({ sigs, up, rxA, rxB });
+    process.send({ sigs, up, rxA, rxB, gone });
     process.exit(0);
   };
   const iv = setInterval(() => {
-    if (rxA.includes('BANNER from the board\r\n') && rxB.includes('hi there\r')) { clearInterval(iv); done(); }
+    if (!(rxA.includes('BANNER from the board\r\n') && rxB.includes('hi there\r'))) return;
+    clearInterval(iv);
+    if (!hangup) { done(); return; }
+    // The caller hangs up: 'release' as ATH does, 'drop' (the control) just goes quiet.
+    gone.at = Date.now();
+    const quiet = () => { dropped = true; gone.doneMs = Date.now() - gone.at; gone.ua = A._handshake.released; setTimeout(done, 4000); };
+    if (hangup === 'release') A.hangup(quiet); else quiet();
   }, 100);
   setTimeout(done, secs * 1000);
   B.start();
@@ -116,6 +124,8 @@ const FULL = ['V90', 'V34', 'V32bis', 'V32', 'V22bis', 'V22', 'V23', 'V21', 'Bel
 // [caller's protocol without V.8, what our answerer should start, seconds].
 const ANSWER = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V23', 'V23', 30], ['V21', 'V21', 30],
                 ['Bell103', 'Bell103', 30], ['V22bis', 'V22bis', 30]];
+// [protocol, how the caller hangs up]: V.42's DISC (8.7.2), and the control without it.
+const RELEASE = [['V22bis', 'release'], ['V34', 'release'], ['V22bis', 'drop']];
 const AUTOMODE = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V22bis', 'V22bis', 30], ['V22', 'V22bis', 30],
                   ['V23', 'V23', 30], ['V21', 'V21', 30]];
 
@@ -126,12 +136,14 @@ const AUTOMODE = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V22bis', 'V
   const auto = AUTOMODE.filter(([p]) => !only || only.includes(p));
   const answer = ANSWER.filter(([p]) => !only || only.includes(p));
   const v23 = !only || only.includes('V23'), v32b = !only || only.includes('V32bis');
+  const releases = RELEASE.filter(([p]) => !only || only.includes(p));
   // One pool of four over every call, so no CPU waits on a batch's longest call.
   const jobs = [
     ...cases.map(([proto, v8, v42, secs]) => ({ proto, v8, v42, secs })),
     ...auto.map(([proto, , secs]) => ({ proto, v8: false, v42: true, secs, offer: LADDER })),
     ...answer.map(([proto, , secs]) => ({ proto, v8: false, v42: true, secs, ansOffer: FULL })),
     ...(v23 ? [[4.7, FULL], [6, ['V34', 'V23']]].map(([mute, ansOffer]) => ({ proto: 'V23', v8: false, v42: true, secs: 30, ansOffer, mute })) : []),
+    ...releases.map(([proto, hangup]) => ({ proto, v8: false, v42: true, secs: 40, hangup })),
     ...(v32b ? [{ proto: 'V32bis', v8: false, v42: true, secs: 40, ansOffer: FULL, deaf: true },
                 { proto: 'V32bis', v8: false, v42: true, secs: 30, offer: LADDER, deaf: true }] : []),
   ];
@@ -143,7 +155,7 @@ const AUTOMODE = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V22bis', 'V
   let at = 0;
   const take = (n) => out.slice(at, at += n);
   const results = take(cases.length), autoRes = take(auto.length), ansRes = take(answer.length);
-  const late = take(v23 ? 2 : 0);
+  const late = take(v23 ? 2 : 0), relRes = take(releases.length);
   const [ansControl = null, control = null] = v32b ? take(2) : [];
   cases.forEach(([proto, v8, v42], k) => {
     const r = results[k];
@@ -189,6 +201,13 @@ const AUTOMODE = [['V32bis', 'V32bis', 40], ['V32', 'V32bis', 40], ['V22bis', 'V
     const tag = [`answerer offering all with V.8, a V.23 caller silent for 4.7 s:`, `answerer offering V.34 and V.23, a V.23 caller silent for 6 s (the probe):`][k];
     ok(r && r.up.A && r.up.B && r.up.B.protocol === 'V23', `${tag} ours starts V23 and both connect`, r && JSON.stringify(r.up));
     ok(r && r.rxA.includes('BANNER from the board\r\n') && r.rxB.includes('hi there\r'), `${tag} banner and echo exact`, r && JSON.stringify([r.rxA.slice(0, 40), r.rxB.slice(0, 40)]));
+  });
+  releases.forEach(([proto, how], k) => {
+    const r = relRes[k], g = (r && r.gone) || {}, tag = `${proto}, the caller hangs up (${how}):`;
+    if (!r || !r.up.A || !r.up.B || r.up.A.ec !== 'LAPM') { ok(false, `${tag} a V.42 call ran`, r && JSON.stringify(r.up)); return; }
+    if (how === 'drop') { ok(g.why === 'no carrier', `${tag} without DISC the answerer drops only on lost carrier`, JSON.stringify(g)); return; }
+    ok(g.ua === true && g.doneMs < 2000, `${tag} our DISC is answered with UA before the wait runs out`, JSON.stringify(g));
+    ok(g.why === 'far end released' && g.lostMs < 2000, `${tag} the answerer drops on the DISC, not on lost carrier`, JSON.stringify(g));
   });
   if (ansControl) ok(!(ansControl.up.A && ansControl.up.B), 'answerer control, the listener deaf: a V.32bis caller does not connect', JSON.stringify(ansControl.up));
   if (control) ok(!(control.up.A && control.up.B), 'automode control, the listener deaf: no connection with V.32bis', JSON.stringify(control.up));

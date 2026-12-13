@@ -272,6 +272,19 @@ section('v44', () => {
     for (const n2 of [256, 512, 1024, 2048, 8192]) for (const n7 of [32, 46, 47, 78, 142, 255]) if (!eq(safe(() => rt(t, V.Params.of(n2, n7))), t)) all = false;
     ok(all, 'the negotiable parameters all work'); }
   { const t = new Array(5000).fill(0x7a); ok(eq(safe(() => rt(t, V.Params.of(1024, 32))), t), 'a string stops at the agreed maximum length'); }
+  // 7.11.4: the far decoder's history is N8 long and ours does not mind an overrun,
+  // so the depth is measured. A CX93010 offered 512/32/1024 and hung up on 1052.
+  { class Deep extends Decoder { _data(c, o) { super._data(c, o); this.deepest = Math.max(this.deepest || 0, this.history.length); } }
+    const flood = []; for (let i = 1; i <= 131; i++) flood.push(...bytes(`${String(i).padStart(6, '0')} The quick brown fox jumps over the lazy dog 0123456789\r\n`));
+    const deepest = (t, enc, dec, chunk) => { const e = new Encoder(enc), d = new Deep(dec), back = []; let at = 0;
+      while (at < t.length) { const w = []; e.encode(t.slice(at, at + chunk), w); at += chunk; if (at >= t.length) e.flush(w); d.decode(w, back); }
+      return eq(back, t) ? d.deepest : -1; };
+    let worst = '';
+    for (const p of [new V.Params(512, 32, 1024), new V.Params(256, 32, 512), new V.Params(1024, 255, 1024), new V.Params(2048, 255, 6144), new V.Params(512, 142, 600)])
+      for (const t of [flood, cycle('a longer phrase repeated so that strings are found and extended, ', 20000), new Array(9000).fill(0x7a)])
+        for (const chunk of [1, 61, 4096]) { const got = deepest(t, p, p, chunk); if (got < 0 || got > p.n8) worst += ` ${p.n2}/${p.n7}/${p.n8}:${got}`; }
+    ok(worst === '', `the history never outgrows N8${worst}`);
+    ok(deepest(flood, new V.Params(512, 32, 2048), new V.Params(512, 32, 1024), 61) > 1024, 'an encoder told a longer history than the decoder has does outgrow it'); }
   { const e = new Encoder(P()), d = new Decoder(P()); const t = cycle('login: cactus\r\npassword: \r\nWelcome back.\r\n', 4000); const back = [];
     const err = safe(() => { for (const b of t) { const w = []; e.encode([b], w); e.flush(w); d.decode(w, back); } return null; });
     ok(err === null && eq(back, t), 'compression survives being handed data a byte at a time'); }
@@ -577,6 +590,21 @@ section('stack', () => {
     const g1 = a.compressionName() === 'V.44' && both.length > 0 && both.every((x) => x.v44 && x.compression === null);
     [a, b] = negotiated(); b.withoutV44(); a.connect(); settle(a, b, 40000); const ans = answers(a, O);
     ok(g1 && a.compressionName() === 'V.42bis' && ans.length > 0 && ans.every((x) => x.compression !== null && x.v44 === null), 'an XID response names one compression algorithm'); }
+  // A late XID answer agreeing what already runs (a CX93010's came after the banner)
+  // keeps the dictionaries. CONTROL: rebuilding the compressor on it garbles the far end.
+  for (const control of [false, true]) {
+    const [a, b] = negotiated(); a.connect(); settle(a, b, 40000);
+    const sent = (st, role) => st.takeLog().filter((f) => f.outbound).map((f) => F.decodeFrame(f.body, F.peerOf(role))).filter((r) => r.ok && r.ok.frame.type === 'XID' && r.ok.address.kind === F.RESPONSE);
+    const fromA = sent(a, O), fromB = sent(b, A);
+    const [late, to, from] = fromA.length ? [fromA[0], b, a] : [fromB[0], a, b];
+    const one = cycle('the banner, line after line of it, the banner\r\n', 3000), two = cycle('and what follows the banner, line after line\r\n', 3000);
+    to.send(one); settle(a, b, 600000); const r1 = eq(from.takeReceived(), one);
+    if (control) to._runs = () => false;
+    to._receiveXid(late.ok.frame.info, F.RESPONSE);
+    to.send(two); settle(a, b, 600000); const r2 = eq(from.takeReceived(), two);
+    if (control) ok(r1 && !r2, 'CONTROL: rebuilding the compressor on a late XID answer garbles what follows');
+    else ok(!!late && r1 && r2 && to.compressionName() === 'V.44', 'a late XID answer agreeing what runs keeps the dictionaries, text exact after');
+  }
   { const [a, b] = negotiated(); a.withoutV42bis(); a.connect(); settle(a, b, 40000); const n = a.compressionName() === 'V.44' && b.compressionName() === 'V.44';
     a.send(bytes('through V.44 alone')); settle(a, b, 200000); ok(n && eq(b.takeReceived(), bytes('through V.44 alone')), 'V.44 alone is offered and used with a far end that has both'); }
   { const [a, b] = negotiated(); a.withoutV42bis(); b.withoutV44(); a.connect(); settle(a, b, 40000); const n = a.isConnected() && b.isConnected() && a.compressionName() === null && b.compressionName() === null;

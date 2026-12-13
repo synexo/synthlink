@@ -2744,7 +2744,12 @@ function connect(opts) {
         return;
       }
       if (m.type === 'status') setStatus(m.text);
-      if (m.type === 'closed') { setStatus(`closed (${m.reason})`); hangup(); }
+      if (m.type === 'closed') {
+        setStatus(`closed (${m.reason})`);
+        // Simulated, the board's modem is the one in this tab: its ATH releases V.42 too.
+        if (simDsp && carrier && !releasing) { releasing = true; const g = callGen; simDsp.hangup(() => { if (callGen === g) hangup(); }); }
+        else hangup();
+      }
       return;
     }
     // Direct mode: binary frames are payload bytes, not PCM.
@@ -2862,6 +2867,16 @@ function _maybeAutoConnect() {
 
 function hangup() { try { ws && ws.close(); } catch {} cleanup(); }
 
+/** The caller's ATH: V.42's release first (8.7.2), the modem running through it. */
+let releasing = false;
+function userHangup() {
+  if (releasing || !dsp || !carrier) { hangup(); return; }   // a second press does not wait
+  releasing = true;
+  const gen = callGen;
+  setStatus('hanging up');
+  dsp.hangup(() => { if (callGen === gen) hangup(); });
+}
+
 /** The call did not go through: BUSY, a reorder tone, hang up. */
 function noConnect() {
   // linkMode is read BEFORE the hang-up, which resets it to 'modem'.
@@ -2893,6 +2908,7 @@ function noConnect() {
 
 function cleanup() {
   callGen++;                 // orphan every callback the finished call scheduled
+  releasing = false;
   // A transfer cannot outlive the carrier it was riding. Stopped rather than
   // cancelled: cancel() writes CAN bytes at a board that is no longer there,
   // and the engine's own timer would otherwise keep running over a dead link.
@@ -5171,7 +5187,7 @@ const WHATSNEW_KEY = 'whatsnewSeen';
 })();
 
 // ─── Buttons ─────────────────────────────────────────────────────────────────
-dialBtn.addEventListener('click', () => { if (dialing) hangup(); else connect(); });
+dialBtn.addEventListener('click', () => { if (dialing) userHangup(); else connect(); });
 extBtn.addEventListener('click', () => {
   if (!carrier) return;
   extension.trigger();

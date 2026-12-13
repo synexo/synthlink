@@ -178,6 +178,14 @@ class Stack {
   withCompression(params) { this._enableCompression(params); this.compression.negotiated = false; return this; }
   _enableCompression(params) { this.compression = Compressor.v42bis(params); }
   _enableV44(transmit, receive) { this.compression = Compressor.v44(transmit, receive); }
+  /** Whether negotiated compression already runs with exactly `agreed`'s parameters. */
+  _runs(agreed) {
+    const c = this.compression, same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    if (!c || !c.negotiated) return false;
+    if (agreed.v44) return c.codec.kind === 'V.44' && same(c.codec.transmit, agreed.v44.transmit) && same(c.codec.receive, agreed.v44.receive);
+    const p = agreed.v42bisParams();
+    return !!p && c.codec.kind === 'V.42bis' && same(c.codec.params, p);
+  }
 
   compressionName() { return this.compression ? this.compression.name() : null; }
 
@@ -212,6 +220,8 @@ class Stack {
   role() { return this._role; }
   state() { return this.lapm.state(); }
   isConnected() { return this.lapm.isConnected(); }
+  /** A release of ours under way (8.7.2): DISC sent, its UA not yet heard. */
+  releasing() { return this.lapm.state() === State.AwaitingRelease; }
   damagedFrames() { return this.damaged; }
   undecodableStreams() { return this.undecodable; }
   takeLog() { const l = this.log; this.log = []; return l; }
@@ -307,6 +317,8 @@ class Stack {
         this._note(true, true, body);
         queued = true;
       }
+      // 8.7.3: the far end's release counts once our UA to its DISC is all out.
+      if (!queued && this._farDisc) this.farReleased = true;
       if (!queued) this.encoder.idle(1);
     }
     const b = this.encoder.nextBit();
@@ -371,8 +383,11 @@ class Stack {
     try { theirs = Xid.decode(info); } catch (e) { this._trace('XID recv DID NOT DECODE'); this.damaged++; return; }
     if (kind === COMMAND) this.heardXid = theirs; else this.heardAnswer = theirs;
     const agreed = this._proposal().resolve(theirs);
+    // A late answer to our own XID that agrees what already runs restarts nothing: the far
+    // decoder's dictionary already holds what we sent (a CX93010's came after the banner).
+    if (kind === RESPONSE && this._runs(agreed)) this._trace('XID answer agrees what runs: compression kept');
     // V.44 first where both offered it, V.42bis otherwise (7.3).
-    if (agreed.v44) { this._trace('XID enabling V.44'); this._enableV44(agreed.v44.transmit, agreed.v44.receive); }
+    else if (agreed.v44) { this._trace('XID enabling V.44'); this._enableV44(agreed.v44.transmit, agreed.v44.receive); }
     else if (agreed.v42bisParams()) { this._trace('XID enabling V.42bis'); this._enableCompression(agreed.v42bisParams()); }
     else if (!this.lapm.isConnected()) {
       // An XID can take compression away again before the link is up (an Agere
@@ -454,6 +469,8 @@ class Stack {
       else if (e.type === 'Reset') { if (this.compression) this.compression.reinitialize(); }
       // N400 SABMEs unanswered, or refused, before ever establishing: start-stop it is.
       else if (e.type === 'Released' && (e.cause === Cause.NoResponse || e.cause === Cause.Refused) && !this.established) { this.gaveUp = true; this._phase = Phase.Transparent; }
+      // 8.7.3: the far end's DISC ends the call, as its modem's ATH did.
+      else if (e.type === 'Released' && e.cause === Cause.Peer && this.established) this._farDisc = true;
     }
     if (!arrived.length) return;
     // A decoder for a far end that may switch without asking, built on the first

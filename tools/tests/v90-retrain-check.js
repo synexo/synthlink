@@ -153,5 +153,26 @@ for (const control of [false, true]) {
   ok(rx.o === 'A HELLO\r\n' && rx.a === 'O HELLO\r\n', `text exact both ways — ${JSON.stringify(rx)}`);
 }
 
+// A caller without PCM (a CX93010 at its defaults): JM keeps V.34's bit, which
+// V.90's offer carries, and the call is V.34. The control selects by the menu's
+// list alone: JM said V.34 and this end ran nothing.
+for (const control of [false, true]) {
+  console.log(`\n[the digital modem, a caller offering V.34 and no PCM${control ? ' — NEGATIVE CONTROL' : ''}]`);
+  const S = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'V8Sequencer')).V8Sequencer.prototype;
+  const keep = S._selectProtocol;
+  if (control) S._selectProtocol = function (m) { return require(path.join(ROOT, 'vendor', 'src', 'dsp', 'V8')).selectProtocol(m, ['V90']); };
+  const o = wholeModem('originate', 'V34'), a = wholeModem('answer', 'V90');
+  const up = {}, rx = { o: '', a: '' };
+  o.on('ready', (i) => { up.o = i; o.write(Buffer.from('O SAYS HI\r\n')); });
+  a.on('ready', (i) => { up.a = i; a.write(Buffer.from('A SAYS HI\r\n')); });
+  o.on('data', (d) => { rx.o += d.toString('latin1'); });
+  a.on('data', (d) => { rx.a += d.toString('latin1'); });
+  for (let b = 0; b < 30 * 50 && !(rx.o && rx.a); b++) { const x = o.generateAudio(160), y = a.generateAudio(160); a.receiveAudio(x); o.receiveAudio(y); }
+  S._selectProtocol = keep;
+  const v34 = up.o && up.a && up.o.protocol === 'V34' && up.a.protocol === 'V34' && rx.o === 'A SAYS HI\r\n' && rx.a === 'O SAYS HI\r\n';
+  if (control) ok(!up.a, 'the digital modem never connects');
+  else ok(v34, `both V.34, text exact both ways — ${up.a && up.a.protocol} ${up.a && up.a.bps}`);
+}
+
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

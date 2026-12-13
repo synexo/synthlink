@@ -1,0 +1,21 @@
+# m50 against the real modem (written against a CX93010 at factory defaults):
+# - V.44's encoder now stops at the agreed history (the CX93010's N8 is 1024): every
+#   V.44 flood ended in DISC.
+# - V.22 without V.8 now tells its own guard tone's echo from a far tone: V.22
+#   answered no caller.
+# - A V.90 dial against a modem without PCM now runs V.34 (the last row).
+# - A V.34 Phase 3 that draws no J at 3429 steps the symbol rate down.
+# The V.22bis no-V.8 rows are the open item (our receiver missing the caller's 2400
+# ones); they are here to see it again, not as a pass condition.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V22 --v8 off      | AT&F;ATX0;AT+MS=V22,0   | 2  | 2
+--proto V22               | AT&F;ATX0;AT+MS=V22,0   | 2  | 1
+--proto V22bis            | AT&F;ATX0;AT+MS=V22B,1  | 4  | 2
+--proto V22bis --v8 off   | AT&F;ATX0;AT+MS=V22B,0  | 4  | 2
+--proto V32               | AT&F;ATX0;AT+MS=V32,1   | 8  | 2
+--proto V32bis            | AT&F;ATX0;AT+MS=V32B,1  | 8  | 2
+--proto V34               | AT&F;ATX0               | 16 | 3
+--proto V90               | AT&F;ATX0;AT+MS=V90     | 16 | 2
+# The CX93010's AT&F leaves AT+MS at V34 (no PCM in its CM): our V.90 dial runs V.34.
+--proto V90               | AT&F;ATX0               | 16 | 1

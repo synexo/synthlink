@@ -1,0 +1,13 @@
+# m54 against the CX93010 (V.34 part; firmware CX93001-EIS_V0.2013-V34):
+# - Our V.22bis answerer now answers a V.22 caller's scrambled ones at once
+#   (§6.3.1.1.2) and turns its receiver on at its DATA. With V.8 offered (ANSam,
+#   timeout, then the V.22bis answerer) a V.22 caller connected 4 of 9 across m50,
+#   m51 and m53; without V.8 (the V.22 class) 6 of 6. Six of the first form now.
+# - The V.22bis rows check the S1 path the change sits beside (2400 with V.8 and
+#   without), unchanged in replays of the old modem's captures.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V22               | AT&F;ATX0;AT+MS=V22,0   | 2  | 6
+--proto V22 --v8 off      | AT&F;ATX0;AT+MS=V22,0   | 2  | 2
+--proto V22bis            | AT&F;ATX0;AT+MS=V22B,1  | 4  | 2
+--proto V22bis --v8 off   | AT&F;ATX0;AT+MS=V22B,0  | 4  | 2

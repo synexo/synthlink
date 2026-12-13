@@ -454,12 +454,12 @@ headers cannot warn you about.
 - `node tools/sip/answer.js --proto V34` binds 0.0.0.0:5060 as synthmodem does (stop
   synthmodem first); one protocol per run, offered alone in V.8, or `--proto auto`.
   `--v8 off`, `--ec off`, `--ptime`, `--tx-gain dB` (diagnostic line loss),
-  `--v32-trellis`, `--v34-rate`, `--v34-p4-trn s`, `--v34-emph off`, `--v34-hc3429 1`
+  `--v32-trellis`, `--v34-rate`, `--v34-j-cap ms` and `--v34-j-stop s` (diagnostics)
   are recorded in call.log and read back by replay.js. After CONNECT the line echoes,
   with `/stats`, `/flood [kB]` and `/bye`; `--telnet host:port` bridges a BBS.
 - `tools/sip/plans/`: `all-protocols.txt` (every protocol with V.8, without, and the
   automode-0 probe calls), `extensive.txt` (d-modem beside SynthLink at four levels),
-  `m60`–`m64-check.txt` (the V.34 experiments), `v32-v23-recheck.txt`, `m17-check.txt`
+  `m63`–`m66-check.txt` (the V.34 experiments), `v32-v23-recheck.txt`, `m17-check.txt`
   (the answerer's automode, V.32 interworking, delay and V.90 loss steps).
   `test-outbound.ps1` is the other direction: `dial.js` in script mode (`--say`,
   `--expect`, `--min-bytes`, `--hold`) calls the ATA straight, the Conexant answers

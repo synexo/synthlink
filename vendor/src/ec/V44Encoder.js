@@ -123,7 +123,9 @@ class Encoder {
     if (this.at >= this.params.n8 || !this._room()) this._restart(out);
     if (this.at >= this.history.length) return;
     const first = this.history[this.at];
-    const found = this._find();
+    // 7.11.4: C4 never passes N8T; the far decoder's history is no longer.
+    const fits = this.params.n8 - this.at;
+    const found = this._find(fits);
     if (!found) {
       // String-matching failure: the ordinal, and a 1-character segment off this
       // root from the next character (6.3.3), owed until it is here.
@@ -134,7 +136,7 @@ class Encoder {
     }
     this.at += found.used;
     this._putCodeword(N5 + found.node, out);
-    const room = Math.max(0, this.params.n7 - found.used);
+    const room = Math.max(0, Math.min(this.params.n7, fits) - found.used);
     const extension = this._extension(found, room);
     if (extension > 0) {
       const at = this.at;                       // 6.3.2: the copy just matched
@@ -162,7 +164,7 @@ class Encoder {
   }
 
   /** The longest string match from the first pending character (6.3.1), or null. */
-  _find() {
+  _find(fits) {
     const h = this.history;
     const first = h[this.at];
     let level = this.root[first];
@@ -175,7 +177,7 @@ class Encoder {
         let same = 0;
         const base = this.at + used;
         while (same < n.len && base + same < h.length && h[n.at + same] === h[base + same]) same++;
-        if (same === n.len && same > 0) { best = index; break; }
+        if (same === n.len && same > 0 && used + same <= fits) { best = index; break; }
       }
       if (best < 0) break;
       const n = this.nodes[best];

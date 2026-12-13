@@ -93,6 +93,31 @@ async function main() {
     }
   }
 
+  // A V.22 caller (no S1) against our V.22bis answerer: §6.3.1.1.2 answers its 270 ms
+  // of scrambled ones with ours at once. A real CX93010 hung up on the 1.3 s our
+  // answerer held them while its receiver trained; the control holds them so again.
+  if (!only || only.includes('V22')) {
+    const { QAMDemodulator } = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'protocols', 'V22Demodulator'));
+    const emit = QAMDemodulator.prototype.emit;
+    const gap = {};
+    for (const held of [false, true]) {
+      if (held) QAMDemodulator.prototype.emit = function (ev, ...a) { return ev === 'v22-caller' ? false : emit.call(this, ev, ...a); };
+      const synth = wholeModem('answer', 'V22bis', { v8: false, v42: true });
+      let n = 0; const at = {};
+      const gen = synth.generateAudio;
+      synth.generateAudio = (k) => { const d = synth.describe(); if (d && d.signal && !(d.signal in at)) at[d.signal] = n; n += k; return gen(k); };
+      const res = await call({ synth, secs: 24, send: TO_BM, peer: ['--proto', 'v22', '--role', 'call', '--send', TO_SL, '--v42', 'both', '--send-delay', '1'] });
+      QAMDemodulator.prototype.emit = emit;
+      gap[held] = at['v22-sb1'] != null && at['v22-usb1'] != null ? (at['v22-sb1'] - at['v22-usb1']) / 8 : null;
+      console.log(`\n[V22 caller, our V.22bis answerer${held ? ', reply held (control)' : ''}] USB1 to our SB1 ${gap[held]} ms`);
+      if (!held) {
+        ok(res.slReady && res.slReady.info.bps === 1200 && res.bmRx.toString('latin1') === TO_BM, `connected at 1200, text exact — ${res.slReady ? res.slReady.info.bps : 'no'}`);
+        // 155 + 456 ms of the caller's §6.3.1.2.1 b), its 270 ms, our acquisition.
+        ok(gap[held] !== null && gap[held] < 1200, `our scrambled ones answered the caller's within the clause (${gap[held]} ms)`);
+      } else ok(gap[held] === null || gap[held] > 1600, `control: held for our receiver's training, the reply is late (${gap[held]} ms)`);
+    }
+  }
+
   console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 1);
 }

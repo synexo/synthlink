@@ -203,10 +203,17 @@ class G711Wav {
     if (finished) return; finished = true;
     if (process.stdin.isTTY) try { process.stdin.setRawMode(false); } catch (_) {}
     if (board.stats) say(board.stats());
+    const exit = () => {
+      if (rx) { rx.close(); tx.close(); }
+      if (dir) say(`capture: ${dir}`);
+      setTimeout(async () => { await stack.stop(); if (logFd !== null) fs.closeSync(logFd); process.exit(code); }, 1500);
+    };
+    // A connected board releases V.42 first (its 'close' comes after); anything else closes now.
+    let gone = false;
+    const once = () => { if (!gone) { gone = true; exit(); } };
+    board.once('close', once);
     board.destroy();
-    if (rx) { rx.close(); tx.close(); }
-    if (dir) say(`capture: ${dir}`);
-    setTimeout(async () => { await stack.stop(); if (logFd !== null) fs.closeSync(logFd); process.exit(code); }, 1500);
+    if (board.destroyed) setImmediate(once);     // closed already, its 'close' maybe gone
   };
   board.on('error', (e) => { say(`failed: ${e.code} ${e.message}`); if (scripted) result(false); else finish(1); });
   // A far end that hangs up after the last timed key (a board's log-off) is judged, not failed.

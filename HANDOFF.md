@@ -107,6 +107,42 @@ call, never one where our V.42 ran) from the network. Read, not fixed: outbound 
 degraded 27 (a retrain spent the `/bye` wait) and degraded 09 (the third time: no NO
 CARRIER and an empty AT#UD). `tools/sip/plans/m49-check.txt` reruns the cases.
 
+**A second modem: the CX93010 (2026-12-10, m50).** The V.92 Conexant died. Its
+replacement, a USB CX93010 at factory defaults on the same SPA2102, ran the clean
+plan on m48's code. Three of our faults showed up, and all are fixed (DEVLOG, m50):
+- V.44's encoder overran the agreed history. The CX93010 offers N8 = 1024, so
+  every V.44 flood ended in DISC: V.22bis automode, V.32, V.32bis and V.34.
+- Our V.22 answerer without V.8 failed the anti-AA test against its own guard
+  tone's echo, because the line's return loss is about 15 dB against 28 before.
+- A V.90 dial against a modem without PCM chose nothing after V.8.
+
+A fourth followed from row 30: a V.34 Phase 3 that draws no J at 3429 now steps
+the symbol rate down, as a Phase 4 failure already did. Read, not fixed: V.23's
+first bytes garbled on the modem's side (rows 18–21), V.22bis without V.8 never
+seeing the caller's 2400 ones (15/16), and row 30's third try stalling in B1. All
+are in the forward list. The old modem's final captures (run
+2026-12-05_15-48-27) replay through the new code as the regression net for a
+modem that can no longer be tested.
+
+The m50-check run on the CX93010 (2026-12-10_18-11-19) confirmed the fixes. Every
+flood passed, V.22 and V.22bis came up with LAPM / V.44, and the V.90 rows ran
+V.34. It found one more fault, fixed: a late XID answer rebuilt our V.44
+compressor mid-stream (V.22 row 1). It also left the release item below, and
+every V.32/V.32bis/V.34/V.90 call still lacked NO CARRIER after `/bye`.
+
+**The m67 battery on the CX93010 (2026-12-12, the ATA at high), against m54's on
+the same modem:** clean 30/33 (30/33), degraded 24/27 (21/27), internet 22/25
+(22/25), m24 15/15 (14/15), outbound 17/20 (15/20), bulk 8/16 (6/16), Netstalgia
+3/3 (V.90 56 000). Every V.34 call fell back from 3429 and connected at 3200. No
+loss traced to the code: the old modem's 33 clean calls replay to the same CONNECT
+in 32 (row 12, V.22 without V.8, now answers the caller's ones a second sooner and
+the recorded ODP comes too late for it; live V.22 calls came up with LAPM). The
+owner judged the protocols good enough for now. What failed is all on the forward
+list: V.23's missing NO CARRIER (clean ×3, degraded ×2) and an outbound V.23
+garble (outbound 14); internet 04/06/15, V.34 walking into data without the far
+MP at 240–330 ms; outbound 11/12, the CX93010 answering in automode without V.42;
+degraded 12, V.22bis without V.42 on a lossy line; the bulk rows without V.42.
+
 **m24 (now run).** V.22bis's §6.4 retrain (both ways, against
 libv90modem too), V.32bis's §8 rate renegotiation (against libv90modem's responder,
 and ours both roles) and `retrain()`, and a lost-carrier hangup after 1.4 s for every
@@ -207,7 +243,116 @@ bridge harnesses, Playwright UI harnesses), `tools/bridge/` (BinModem), `tools/s
 
 Ordered by gain for the work, highest first. Each says roughly how big it is.
 
+**0. The likely necessary path for further real-modem progress: a second modem**
+(owner's hardware first, then medium tooling). The CX93010 alone cannot say
+whether our signal or the rig is at fault, and the open items are mostly that
+question: 3429 failing at the ATA's high jitter (0 of 44), V.23's missing NO
+CARRIER and outbound garble, no V.42 in automode, and V.34 walking into data at
+long round trips. Plan, agreed with the owner:
+- **Hardware:** a second V.34 (33 600) modem on the SPA2102's other RJ11 port,
+  ideally another chipset (USRobotics, Lucent/Agere, Rockwell; not a driver-run
+  "winmodem"), external serial or USB with a plain AT set. Two analogue modems top
+  out at V.34; V.90 stays with Netstalgia, BinModem and libv90modem.
+- **A relay** (`tools/sip/relay.js`, to write): both lines point at the PC; it
+  answers line 1's INVITE, calls line 2, passes the G.711 untouched, and records
+  each leg as answer.js does (rx/tx WAV, call.log), with `--sim` between them.
+  Through the PC because the ATA might connect its ports internally.
+- **A runner** (PowerShell, two COM ports, a plan format like runtests.ps1's): AT
+  set-up per modem, dial on one, answer on the other, echo and flood both ways,
+  each modem's own report (rate, error control, `AT#UD`) into a results file.
+- **Analysis:** the two modems' start-ups lined up against ours (levels,
+  pre-emphasis, timing, J, MP), and their signals through our receiver by replay.
+What it settles: if two modems hold 33 600 through the ATA at high, the fault is
+our 3429 signal and their capture is the reference to match; if they fall back,
+it is the ATA path. Whether the CX93010's V.23 and automode habits are its own.
+What a real modem does when Phase 3 or MP fails at 240–330 ms (`--sim`), to copy
+in place of walking into data. A lead, not a guaranteed fix. Build once the modem
+is known, so the runner fits its AT set.
+
 **1. Quick, and each closes a real gap**
+- **The CX93010 has no V.90: it is the V.34 part.** The datasheet's Table 1-1:
+  CX93010-21Z (UCM92) has V.92/V.90, -22Z (UCM34) V.34 and below, -23Z V.32bis.
+  Its `AT+MS=?` matches the -22Z exactly: carriers to V34, every rate range
+  300–33600. A V.92 part lists V90,V92 and receive rates to 56000. On it every V90
+  row of the plans runs V.34. Our V.90 interop is BinModem and libv90modem
+  (`bm-v90`, `lv-v90`, `bm-wan`) until a V.90 modem is on the rig again.
+  The firmware confirms it: `+GMM: V34`, `+GMR: CX93001-EIS_V0.2013-V34`. One
+  `+MS?` without `AT&F` read V92; `tools/sip/plans/m53-check.txt` dials on the
+  stored profile to see whether its CM ever carries PCM.
+- **Rerun on the CX93010** (a run): `tools/sip/plans/m50-check.txt`, then the
+  clean plan and the rest of the batteries. The old modem's captures are the regression net, so replay that run
+  through any change to the pumps or to V.42 as well.
+- **The CX93010's settings.** After `AT&F` it reports `+MS: V34,1,300,33600,300,56000`.
+  Its CM has no PCM because the part has no V.90 (above). A V.90 dial runs V.34
+  (carried since m50). `AT+MS=V90` answers ERROR: m50-check's two rows that send
+  it ran at the defaults. `S36=7`: when V.42 detection fails it tries MNP, which we do not run, then
+  plain. That is how rows 15/16 ended NONE.
+- **V.23 against the CX93010** (owner experiments first). In rows 18–21 the
+  modem's PC got about 228 non-ASCII bytes in place of the 417-byte banner just
+  after CONNECT, in a deterministic pattern. Later text came through. Our tx.wav
+  decodes exactly with our own receiver, and it is not a 600 baud, inverted or Bell
+  202 reading. Rows 19–21 also lacked NO CARRIER after `/bye`. Try `AT&V`, and a
+  V.23 call whose banner waits a second or two after CONNECT.
+- **V.34 at 3429 against the CX93010** (row 30, NO CARRIER; rerun). Our answerer
+  heard no J at 3429 twice. That spent START_RETRAINS, and the third try went on
+  at 3429: its MP asked answer→call 12 000, it reached B1 at 12 000 / 28 800 and
+  stalled there until the modem hung up 60 s later. A Phase 3 that draws no J now
+  steps down a symbol rate, as row 31's Phase 4 failure did (31 200 at 3200).
+  Still open: why the third try sat in B1 for 60 s instead of retraining or
+  clearing down ("V.34 walks into data without the far MP" is the nearest item).
+- **V.34's answer-side Phase 3 recovery against the CX93010** (m56; a run). In
+  every V.34 call of test-full on m54, the modem missed our J at 3429, and in
+  internet rows 11–13 at 3200 too. Our answer modem now sends INFOMARKSa at
+  §11.3.2.2.1/.2.2's bounds instead of going silent and retraining (PROTOCOLS,
+  V.34 Phase 3). m55-check showed the CX93010 answering INFOMARKSa with nothing:
+  tone B after 10.8 s once, silence to NO CARRIER twice. So m56 bounds INFOMARKSa
+  and retrains past 2.8 s + 2 RTD. Run `tools/sip/plans/m56-check.txt`. Each V.34
+  row should either connect first time or show INFOMARKSa, then a retrain ("no
+  INFO1c") about 3 s later, then a connect. INFOMARKSa followed directly by INFO1a
+  would mean the modem sent INFO1c. m56: 12 of 14. The modem never sent INFO1c.
+  Replays of 97 Phase 3s show it missing our J with our signal identical and
+  intact (DEVLOG). Next is `tools/sip/plans/m57-check.txt`, which varies
+  pre-emphasis and the Phase 3 TRN length (both removed in m59). When the retrains run
+  out, the call goes on rather than hanging up (the owner's call: robustness).
+  The owner's order: a call first, the fastest call second, and 3429 kept, never
+  dropped from the offer; the fallback to 3200 is how both hold today.
+  m57: neither knob helped, and every 3429 Phase 4 failure is the modem's MP at
+  12 000. m58: neither the 3429 roll-off nor
+  the 16-point level helped (both removed). 3429 needs the round trip near 113 ms
+  and the plain line is now 153 ms: the ATA's own loop (DEVLOG). 10 ms packets
+  did not shorten it (m59). The ATA's jitter level decides 3429 (m65): high 0/26,
+  medium 5/6, low 2/6. Where it holds we receive the modem at 28 800 against its
+  33 600 offer. m66 (the ATA back at high): Phase 2's round trip no longer reads up
+  to 29 ms long, and two diagnostics shorten our Phase 3 J (`--v34-j-cap`,
+  `--v34-j-stop s`) to test whether J running into the modem's training spoils its
+  canceller. m66 at high: 18 of 18 connected at 3200, 3429 0 of 18 with J at
+  121–219 ms, so J is not it. Tabled by the owner (protocols good enough for now).
+  When it resumes: Forward 0 (a second modem) first. Without one, libv90modem
+  cannot answer it (its V.34 never offers 3429), so the probe is BinModem behind
+  answer.js (`--modem bmpeer`, a Windows bmpeer build, its level 13 dB down): if it
+  holds 3429 through the ATA at high, our signal is at fault; if not, the ATA is.
+  Then the C port. Still open, the matching call-modem side: on no J, our caller
+  retrains rather than listening for INFOMARKSa (§11.3.2.1.1). That matters for
+  outbound calls and for SynthLink to SynthLink, and is not yet asked for.
+- **V.22bis without V.8 against the CX93010** (rows 15/16; investigation). Both
+  connected and flooded exact, but as `NONE`, after our own retrain. Read by
+  replay:
+  - Our receiver never left WAIT_FOR_SCRAMBLED_ONES_AT_2400 (9 symbols of 1111),
+    so V.42 detection heard no bit in its 1.5 s and settled on NONE.
+  - The loss watch then retrained, about 3 s into data. After that the modem
+    sent MNP LR frames (SYN DLE STX), not ODP.
+  - The CX93010 is at 2400 about 0.45 s after our S1, where the old modem stayed
+    at 1200 for about 1 s.
+  - Its 2400 constellation is clean for 0.35 s (mean squared error 0.006) but
+    descrambles to random bits rather than ones. It then smears at about 7.13 s
+    and never recovers.
+  - Cancelling both echoes offline (ours at 31 ms, and a second at 145 ms,
+    correlation 0.75) changes nothing, so it is not the echo.
+  - With V.8 (rows 13/14) the same pair reaches LAPM.
+
+  Next: read §6.3.1.1.1/§6.3.1.2.2 for what the answerer owes a caller that
+  shortens SB1 at 1200, and dump the far end's 2400 symbols raw (before our
+  descrambler) to see what it sends there.
 - **V.34 walks into data without the far MP** (medium). When `START_RETRAINS` is
   spent, `_startupTimeout` returns false and Phase 4 goes on through MP′ and E at our
   own rates; the Conexant hung up (degraded call 23, −10 dB with −50 dBm0 noise). A
@@ -219,9 +364,6 @@ Ordered by gain for the work, highest first. Each says roughly how big it is.
   harness covers that path (`v90-retrain-check` covers the start-up one).
 - **Host stalls of 21–38 ms in V.32bis data** on the owner's PC (answer.js notes them
   since m26): the V.32bis receiver's per-block work. None cost a call yet.
-- **Count a Phase 3 failure toward V.34's symbol-rate fallback** (small). It steps
-  down only once Phase 4 was reached; one m61 call failed in Phase 3 at 3429,
-  retried 3429 and later lost carrier.
 - **The answer tone without V.8** (small, then a real-modem rerun). It is the forced
   path's: 1.8 s silence, 3.3 s ANS, and Te of 1 s (V.21, V.23) or 150 ms (V.22,
   V.22bis) where V.25 has 75 ± 20 ms. The shipped browser settings start V.21, V.22,
@@ -283,6 +425,11 @@ Ordered by gain for the work, highest first. Each says roughly how big it is.
 - **Not done in §9.6**: CPs's silence form, and stepping down on its own.
 
 **4. Small checks** (low gain)
+- **sip-server-check's burst=4 line is unseeded** (small, harness only).
+  `lib/sip/netsim.js` draws with `Math.random`, and the check wants 30–90 of 300
+  lost at 20 % in bursts of 4: about 15 bursts, so a draw near 28 (one m50
+  `--full` run) is roughly a 2σ low. A seeded generator for the harness, or a
+  wider bound, would remove it.
 - **Trim comments, the rest** (CLAUDE.md rule 9: runtime at most 10% comment,
   harnesses 20%). m45 did vendor/: 39.9% → 25.4%, code identical (esbuild
   minify-whitespace against the old tree), stale headers corrected, no repo-doc cites
@@ -309,8 +456,6 @@ Ordered by gain for the work, highest first. Each says roughly how big it is.
 - **Watch: v8-skip-check's "automode, answerer V22 without V.8"** came up on
   neither end in 30 s once, in the first parallel `npm test` (72 runs since, alone
   and loaded: up in 9–15 s). If it comes back, keep the log.
-- **V.22 answering without V.8 on a 2-wire line** still hears its own guard tone in
-  the anti-AA test, as a real automode answerer would need to filter.
 - **Parked, no far end has them**: V.32/V.32bis §8 rate change without a retrain;
   V.42 Break (8.13), multi-frame SREJ (8.4.5.2), T402/T403. **Vendor CONNECT
   strings** (`CONNECT 28800/ARQ/V34/LAPM/V42BIS`) are tabled by the owner.

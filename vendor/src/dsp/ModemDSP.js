@@ -22,6 +22,8 @@ const rcfg = config.rtp;
 
 const SR          = rcfg.sampleRate;          // 8000
 const BLOCK       = rcfg.packetIntervalMs * SR / 1000; // 160 samples at 20ms/8kHz
+// How long a hangup waits for the UA to its DISC, in our own audio time.
+const RELEASE_MS  = 2000;
 const SAMPLES_PER_MS = SR / 1000;
 
 class ModemDSP extends EventEmitter {
@@ -104,6 +106,22 @@ class ModemDSP extends EventEmitter {
     this.emit('audioOut', audio);
     if (this._line) { const heard = this._line.sent(audio); if (heard.length) this._handshake.receiveAudio(heard); }
     this._txSamplesEmitted += BLOCK;
+    const r = this._releasing;
+    // After this block's caller has finished with us: `done` usually stops the modem.
+    if (r && ((r.left -= BLOCK) <= 0 || this._handshake.released)) { this._releasing = null; Promise.resolve().then(r.done); }
+  }
+
+  /**
+   * Hang up as a modem's ATH does: a V.42 link is released first (8.7.2), the far
+   * end's UA awaited for up to RELEASE_MS of our own audio; then `done`. The caller
+   * still stops the modem; the audio has to keep flowing until `done`. True if a
+   * release was started.
+   */
+  hangup(done) {
+    if (this._releasing) return true;
+    if (!this._started || this._lost || !this._handshake.release()) { done(); return false; }
+    this._releasing = { done, left: Math.round(RELEASE_MS * SR / 1000) };
+    return true;
   }
 
   stop() {
@@ -200,9 +218,12 @@ class ModemDSP extends EventEmitter {
   /** Lost carrier: the protocol's circuit 109 off for carrierLossMs in data mode, or a call it gave up. */
   _watchCarrier(n) {
     const p = this._connected && !this._lost ? this._handshake._protocol : null;
-    if (!p || p.carrierOn === undefined) return;
-    this._cdOff = p.carrierOn ? 0 : this._cdOff + n;
-    const why = p.lost || (this._cdOff >= ncfg.carrierLossMs * SR / 1000 ? 'no carrier' : null);
+    if (!p) return;
+    // V.42's release is the link's, so it ends a call over a pump with no circuit 109 too.
+    const cd = p.carrierOn !== undefined;
+    if (cd) this._cdOff = p.carrierOn ? 0 : this._cdOff + n;
+    const why = (this._handshake.farReleased ? 'far end released' : null) ||
+      (cd ? p.lost || (this._cdOff >= ncfg.carrierLossMs * SR / 1000 ? 'no carrier' : null) : null);
     if (!why) return;
     this._lost = true;
     log.warn(`lost carrier (${why}) — emitting carrierLost`);

@@ -504,10 +504,22 @@ hardware. Making the **originate** side work JS↔JS required:
    constructors.
 2. **The anti-AA test only where AA can be.** The answer-side detector requires
    carrier-bin energy > 3× the 1800 Hz bin, to tell a V.32 caller's AA from a V.22
-   caller. It cannot pass on a 2-wire line, where the answerer hears its own guard
-   tone's echo at 1800 Hz. After V.8 has agreed V.22 or V.22bis no V.32 caller is
-   on the line, so `setV8Complete` drops it, as a negotiated modem would; without
-   V.8 it stands. (`v22MagOnlyDetect` dropped it always; it is no longer set.)
+   caller. After V.8 has agreed V.22 or V.22bis no V.32 caller is on the line, so
+   `setV8Complete` drops it, as a negotiated modem would; without V.8 it stands.
+   (`v22MagOnlyDetect` dropped it always; it is no longer set.) On a 2-wire line
+   the answerer hears its own guard tone's echo in that bin, so the 1800 Hz bin
+   is taken as a complex phasor on our own sample clock: our echo holds still
+   there and a far tone turns. The echo phasor is learnt only from blocks with no
+   far carrier (the caller is silent 456 ms after our USB1, §6.3.1.2.1), and only
+   the remainder counts against the carrier. "No far carrier" is the matched filter
+   below threshold AND the block's 1200 Hz bin under half its 1800 Hz bin: the
+   matched filter lags a carrier's onset by a block, and that first block splashes
+   into the 1800 Hz bin. Learnt there, the splash stays as a phantom echo, and a
+   loaded v8-skip-check failed about 1 call in 30. A CX93010 through the SPA2102 (return
+   loss about 15 dB) failed every V.22 answer without V.8 until this (m50);
+   `v22-level-check` holds echo at 40, 200 and 500 ms and −10 dB, an 1800 Hz
+   tone that must still hold V.22 off, and an echo-blind control that never
+   connects.
 3. **V.22bis's calling modem is §6.3.1.1.1's**, which spandsp never had — its
    originate side fell through to the answer flow, and a "caller-lead" stand-in
    sent S1 on the first sign of carrier. Against a real answerer that S1 landed
@@ -553,6 +565,14 @@ hardware. Making the **originate** side work JS↔JS required:
    S1); 270 ms of the answerer's scrambled ones (carrier without the unscrambled
    line) is circuit 109, and data 765 ms later. It had been running the answerer's
    flow.
+5a. **V.22bis's answerer answers a V.22 caller at once** (§6.3.1.1.2, with V.22
+   §6.3.1.2.2 b, c). The caller's 270 ms of scrambled ones without S1 starts our
+   scrambled ones at 1200 (the demodulator's `v22-caller`), and our DATA 765 ms
+   later turns our receiver on (`endSustain`). Before m54 the reply waited for the
+   demodulator's own 270 + 765 ms sustain, about 1.3 s late. A CX93010 V.22 caller
+   (`AT+MS=V22,0`) gave up on it in 5 of 9 calls, and V.42's bits were dropped
+   through that stage. `bm-nov8` times a BinModem V.22 caller against it; its
+   control holds the reply as before.
 6. **The demodulator's last 1200 training stage decodes through the UART** and
    holds what it gets until NORMAL_OPERATION. spandsp counts that stage as 270 +
    765 ms from the start of the far end's scrambled ones and decoded nothing in
@@ -1266,7 +1286,12 @@ what `dsptest2` and `v34test` do, so all four stay covered.
   about one run in twenty, seen as the peer restarting §11.2.1.2.3.
 - **The round trip delay is genuinely measured**, from the recorded reversal
   timestamps (§11.2.1.1.4, §11.2.1.2.4). It is the one measurement in Phase 2 this
-  transport can actually make.
+  transport can actually make. The reversal's instant is read on the absolute
+  sample counters: the per-block ones sit up to a block apart, which read the
+  round trip up to 29 ms long and sent tone A's answer late by as much. To those
+  counters is added the lead the transmit count holds over the receive count (the
+  least seen at a block's end; a jitter buffer's depth). A packet arriving late
+  only raises the lead, so it never counts as round trip.
 - **§11.2.2's recovery bounds are the Recommendation's own**, per step — 2000 ms
   for a second reversal, 900 ms + RTD for a third, 700 ms + RTD for INFO1a, and
   §11.2.2.1.2's *no bound at all* while waiting for the first.
@@ -1325,8 +1350,22 @@ Recommendation's.
 **Divergences, stated:** every recovery deadline is the clause's — §11.3.2.1.1's
 2800 ms for J (plus two round trips: a Conexant at a 433 ms round trip sent its J
 2.82 s after its S-to-S̄, and 2.8 s alone retrained it), §11.4.2.1.1's 600 ms + RTD for the answer modem's Phase 4 S,
-§11.4.2's 2500 ms + RTD for E — and the action on expiry is the clause's, a
-retrain (§11.5, below; `_startupTimeout`). It is scheduled for the next block,
+§11.4.2's 2500 ms + RTD for E — and the action on expiry is the clause's. For
+those, that is a retrain (§11.5, below; `_startupTimeout`). The answer modem's two
+Phase 3 bounds are not retrains: §11.3.2.2.1 (no S-to-S̄ within 600 ms + RTD of the
+start of its J) and §11.3.2.2.2 (no J from the call modem within 2600 ms + two
+RTD of the end of its J; ours keeps the 2800 ms gate) send 70 ms of silence,
+then INFOMARKSa until INFO1c, then INFO1a and Phase 3 again, with Phase 2's
+measurements kept (`_p3Recover`, `_beginMarks`, at most START_RETRAINS a call).
+The fresh INFO1a picks a symbol rate lower, as the fallback below does. Tone B
+heard instead is the call modem retraining, and is answered as one. The clause
+sets no bound on INFOMARKSa. A CX93010 that had missed our J sent neither INFO1c
+nor tone B (85 s twice, tone B after 10.8 s once; m55). So past 2800 ms + two RTD
+(the call modem's own §11.3.2.1.1 window) our answer modem retrains (§11.5.2.1),
+about when it used to. Neither our
+call modem nor BinModem's sends INFO1c on INFOMARKSa (§11.3.2.1.1): both retrain
+at their J bound instead, so only a real modem takes the INFO1c branch. The
+retrain is scheduled for the next block,
 only once Phase 2 has run (its INFO0s are what a retrain keeps), and at most twice
 in a row; past that the modem proceeds as it used to, a call that may still train
 where hanging does not. The far end's retrain tone is watched for from Phase 3 on,
@@ -1409,11 +1448,13 @@ without Phase 2, PP or a silence, in the 4-point form whatever J asked.
   buffer it keeps and takes them as a new burst's, from the equaliser it has. Our
   own S follows the far end's S-to-S̄ (§11.6.1.2.2), or comes 300 ms after S if no
   S̄ was read (`RN_S_ANSWER`, libv90modem's). A lost S̄ once left the initiator to
-  time out into a retrain.
+  time out into a retrain. Without S̄ the far end's reflection is unknown, so MP is
+  decoded both ways and the one with a good CRC is taken.
 - **Received data is held 56 symbols** (about 16 ms at 3429 baud) before the
   UART. That is how late S is found, and what was decoded of it is dropped.
 - **The rate**: each end's MP offers what its data-mode error allows, capped by
-  `maxBps` for the one that begins.
+  `maxBps` for the one that begins. A responder whose own error is already past
+  its rate's bound takes the step down's margin, below, as if it had begun.
 - **On its own**: a line worsened past the rate's bound (the slow error above
   0.16 per dimension, against the 0.125 a rate is chosen at) for a second is
   renegotiated down (`_stepDown`), to a rung with 3 dB to spare (`RX_DOWN_MARGIN`,
@@ -1501,8 +1542,10 @@ data lattice, so a RECEIVER needs it for the rate it receives.
   keeps a single rate, the digital modem's MP's. A call modem whose MP goes out
   before enough fine training offers the configured rate, as before.
 - **A start-up that fails steps down a symbol rate.** One that trained through to
-  Phase 4 and did not come up, whichever end began the retrain, leaves that symbol
-  rate out of INFO0 and INFO1 next time (`_symCeil`, `symbolRateFallbacks`). V.90's
+  Phase 4 and did not come up, whichever end began the retrain, or whose Phase 3
+  drew no J (§11.3.2.1.1's bound), leaves that symbol
+  rate out of INFO0 and INFO1 next time; the answer modem's §11.3.2.2 bounds leave
+  it out of the INFO1a that follows INFOMARKSa (`_symCeil`, `symbolRateFallbacks`). V.90's
   upstream instance does not: its rate is the digital modem's.
 - **The symbol rate is per call too, from INFO1.** Each front end (SPS, carrier
   table, RRC banks, rolloff, span, line gains) is built once per rate and kept.
@@ -1567,8 +1610,7 @@ text exact both ways, in both roles (`bm-v34` §3).
 
 - **Phase 3's and Phase 4's TRN are 2 s** (`TRN_S`), the Conexant's own and
   d-modem's; §11.3's 512T floor was not trained on. A renegotiation and V.90's
-  analogue lead keep the short one. `config.modem.native.v34Phase4TrnS` (answer.js
-  `--v34-p4-trn`) sets Phase 4's for a test.
+  analogue lead keep the short one.
 - **Every rate in the MP, and asymmetric rates.** The capability mask is every
   ladder rate up to the configured one (it had nothing under 19 200, so a far end
   that rated us at 4800 had nothing to choose), and bit 50 is set: each direction
@@ -1577,18 +1619,22 @@ text exact both ways, in both roles (`bm-v34` §3).
 - **Pre-emphasis.** This transmitter applies the filter the far end asks for in
   INFO1c/INFO1a (§5.4, Tables 3 and 4; `emphasisFilter`, after BinModem's
   `qam.rs`); ours asks for none (index 0). INFO1a names the LOW carrier at 3429,
-  which the Conexant accepts where it reported the high one as unknown.
-  `v34PreEmphasis: false` (`--v34-emph off`) and `v34HighCarrier3429`
-  (`--v34-hc3429 1`) are diagnostics; neither changed the Conexant's results.
+  which the Conexant accepts where it reported the high one as unknown. Sending
+  flat, and naming the high carrier, changed nothing at 3429 (diagnostics, removed).
 - **The symbol-rate fallback.** A start-up that reached Phase 4 at a symbol rate
   and still did not come up retrains a symbol rate lower (`_beginRetrain`,
   `symbolRateFallbacks`), as a modem does: INFO0 and INFO1 stop offering it. It is
-  what turns a failed 3429 into 31 200 at 3200. A Phase 3 failure does not count
-  yet (HANDOFF.md). A retrain from DATA steps down too when our transmit ran under
+  what turns a failed 3429 into 31 200 at 3200. A Phase 3 that drew no J counts
+  too (m50): a CX93010 sent none at 3429 twice, START_RETRAINS was spent, and the
+  third try at 3429 stalled in Phase 4 until it hung up. The answer modem's own
+  Phase 3 bounds step down as well, in the INFO1a that follows INFOMARKSa (m55): a
+  CX93010 calling missed our J at 3429 and at 3200, and never sent S. A retrain from DATA steps down too when our transmit ran under
   3/4 of our receive: a Conexant through an ATA with a jitter buffer read us at
   3429 as 16 800 or 21 600, renegotiated to 4800 and hung up (three of eight such
   calls). The cost is a lower symbol rate after a retrain on a line genuinely worse
-  toward the far end. `v34-retrain-check` holds both, with a symmetric control.
+  toward the far end. `v34-retrain-check` holds all three: Phase 4 or Phase 3 lost
+in either direction, with a control that does not count the Phase 3 failure and
+stays at 3429; and the data case, with a symmetric control.
 - **Delay sensitivity at 3429**: §0.1.
 - **Still different from d-modem**: it sends MP Type 1 (precoder coefficients for
   the far transmitter), asks pre-emphasis 6, max data rate 9 and power reduction
@@ -1976,6 +2022,17 @@ instance in, same sample frame, V.42 relinked if it was already up. A Conexant d
 this on a retrain when PCM will not hold (m26 degraded 27, internet 08: a V.34
 INFO1a whose 37:39 is its call-to-answer symbol rate index, 5). `v90-retrain-check`
 holds it with a V.34 answerer behind INFO0d, and a control that stays on V.90.
+
+**A caller without PCM gets V.34 from our V.90 answerer.** V.90 is advertised
+with V.34's bit set (§6.3), so our JM to a caller whose CM carries V.34 but not PCM
+names V.34. `_selectProtocol` then looked only for V90 in the preference and chose
+nothing. The CX93010 (the V.34-only CX93010-22Z) sends no PCM, and both V.90 rows
+of its first run died after JM (m50). On the answer side the preference now expands V90 to V90
+then V34. The caller side is unchanged: a V.90-only caller handed a JM of V.34
+clears down on no-deal (the owner's choice; `lv-v90` §5). `v90-retrain-check`
+holds a V.90 answerer against a V.34 caller, with the old selection as the control
+that never connects. The sequencer also takes Handshake's per-call preference now,
+not the shared config at JM time, which the next call may have rewritten.
 
 **Phase 1 is a real V.8 exchange.** V.90 signals capability through bit **b5 of
 the V.8 modn0 octet** ("PCM avail"), and §9.1.1/V.90 requires two more things
@@ -2535,7 +2592,12 @@ then signal CJ shall be transmitted", and now it does, on the same carrier. Unde
 the 2-wire echo the answerer still loses CJ's almost all-space octets at 25 dB of
 loss, so it also takes §8's alternative, "the absence of CM for a suitably long
 period of time": 200 ms with no CM octet in JM_ON (CM is continuous, one every
-33 ms). And "a minimum of 2 identical" CMs or JMs is now any two received, not
+33 ms). That counts only from a CM octet that arrived once two of our JMs were out
+(`_cjPossible`). §8's caller sends CJ after two identical JMs, so a gap that began
+sooner is the line. A CX93010's CM lost one whole CM where our JM's echo began
+(200–240 ms against 80 ms at most in 111 other calls), and the old rule stopped JM
+after one. The modem never got two, called on, and we waited in Phase 2 until NO
+CARRIER (m55, m57). And "a minimum of 2 identical" CMs or JMs is now any two received, not
 two in a row, so one corrupted on the line between two good ones does not start
 the count again. These showed up when the LAPM octet lengthened CM and JM by one
 byte, and V.22 at 25 dB under the echo stopped connecting.
@@ -2866,6 +2928,38 @@ of nothing in m24-check's V.32bis `/reneg 14400` and V.34 `/retrain` and `/reneg
 24000` calls (2026-12-05, read by replay). Ported from BinModem's lapm.rs, which
 does the same. `ec-check` holds a peer polling every 0.9 T401, and that a partial
 acknowledgement still restarts the timer.
+
+**V.44's encoder never outgrows the agreed history (N8).** §7.11.4: when C4
+reaches N8T the encoder ends the string in progress and reinitialises. Ported
+from BinModem, the encoder checked for a full history only between strings, so a
+match or extension running from just under N8 carried C4 past it (1022 → 1052
+against N8 = 1024). A far decoder that keeps only N8 then decodes garbage. The
+CX93010 offers N8 = 1024 (the V.92 Conexant offered 8192, more than our 6144), and
+every V.44 flood against it ended in DISC (m50). `_find` and string extension now
+stop at the room left in N8. `ec-check` sweeps five parameter sets, three texts and
+three chunk sizes against a decoder that records its deepest history. Its control,
+an encoder told twice the decoder's N8, must overrun.
+
+**Hanging up releases the link (8.7), as ATH does.** `ModemDSP.hangup(done)`
+sends DISC and calls `done` on the UA, or after 2 s of our own audio. The caller
+keeps the audio flowing until then, and then stops the modem. No link, a lost
+carrier or a failed handshake call `done` at once. A far DISC is answered with UA.
+Once the UA's last bit is out, `carrierLost` fires with why `far end released`.
+That holds over V.34 and V.90 too, which have no circuit 109 of their own. Every
+hangup that is ours, not a lost line, uses it, whatever is at the far end:
+- answer.js: `/bye`, telnet closed and Ctrl-C.
+- dial.js.
+- lib/sip: the outbound SIP board's `destroy()` and inbound's `hangup`.
+- server.js `hangUp()`: the board closed, idle, the SIP time limit, and a telnet
+  or SIP error.
+- The page: the dial button. A second press does not wait. In a simulated call,
+  the tab's answering modem releases on the server's `closed`.
+
+ModemLeg and answer.js add a 3 s wall-clock backstop, because a network clock
+stops with the far end. Before m50
+nothing sent DISC, and the CX93010 gave no NO CARRIER within 20 s of `/bye` on any
+call above V.22bis. `v8-skip-check` holds it over V.22bis and V.34. Its control, a
+caller that just goes quiet, must end on `no carrier` instead.
 
 **Timers are the modem's own**, counted in samples generated (`tick` from
 Handshake's data-mode generate), and frozen while the pump is not carrying data

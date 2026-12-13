@@ -136,6 +136,7 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
         dsp = new ModemDSP('originate');
         dsp.on('audioOut', (f) => rtp.send(f));
         dsp.on('data', (b) => { text += b.toString('latin1'); check(); });
+        dsp.on('carrierLost', (e) => { if (!got.bye && !got.lost) got.lost = e.why; });
         dsp.start();
         // An NSE stand-in every second; the answerer must drop it.
         nse = setInterval(() => { const p = Buffer.alloc(16); p[0] = 0x80; p[1] = 100; rtp._sock.send(p, port, '127.0.0.1'); }, 1000);
@@ -192,6 +193,7 @@ async function oneCall(proto, sipPort, rtpBase, extra = {}) {
   ok(d && size('rx.wav') > 8000 * 5 && size('tx.wav') > 8000 * 5, `${tag}: capture has rx.wav and tx.wav (${d ? size('rx.wav') + '/' + size('tx.wav') : 'no dir'} bytes)`);
   const callLog = d ? fs.readFileSync(path.join(d, 'call.log'), 'utf8') : '';
   const conn = (callLog.match(/CONNECT [^\n]*/) || [''])[0]; if (conn) console.log(`       ${conn}`);
+  if (/LAPM/.test(conn)) ok(got.lost === 'far end released', `${tag}: /bye released V.42 (DISC) before the BYE (${got.lost || 'nothing heard'})`);
   ok(/CONNECT /.test(callLog) && /re-INVITE/.test(callLog), `${tag}: call.log names the CONNECT and the re-INVITE`);
   // By default what we send goes out from the modem's thread with no lead, 20 ms
   // packets: through a real SPA2102 the lead's delay cost 3429 baud its connect.

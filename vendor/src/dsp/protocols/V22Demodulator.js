@@ -342,6 +342,13 @@ class QAMDemodulator extends EventEmitter {
     return true;
   }
 
+  /** §6.3.1.2.2 c): the answerer's circuit 109 is on, so a sustain stage still running ends. */
+  endSustain() {
+    if (this._training !== RX_TRAINING.SCRAMBLED_ONES_AT_1200_SUSTAINING) return;
+    this._training = RX_TRAINING.NORMAL_OPERATION;
+    for (const b of this._sustainHeld.splice(0)) this.emit('data', b);
+  }
+
   /** Mean squared slicer error in data mode; 1 is the squared distance to a decision boundary. */
   get errLong()       { return this._errLong; }
 
@@ -787,6 +794,10 @@ class QAMDemodulator extends EventEmitter {
       this.emit('sixteen-way-change', {
         sixteenWay: this._sixteenWayDecisions,
       });
+    }
+    // 270 ms of scrambled ones and no S1: a V.22 caller, which the answerer answers now.
+    if (this._training !== prevTraining && this._training === RX_TRAINING.SCRAMBLED_ONES_AT_1200_SUSTAINING) {
+      this.emit('v22-caller', {});
     }
     if (this._training !== prevTraining
         && this._training === RX_TRAINING.NORMAL_OPERATION) {

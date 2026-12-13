@@ -1,0 +1,9 @@
+# m59 against the CX93010: is 3429 a matter of the round trip?
+# - Every plain-line call since m49 measured 153 ms; 3429 held only at 113 ms
+#   (2/2), and 30 ms packets added ~60 ms (the ATA's buffer counts packets).
+#   10 ms packets may take the buffer down with them.
+# Read per V.34 call: "round trip" and the 3429 attempt's far MP in call.log.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V34                                                   | AT&F;ATX0               | 16 | 3
+--proto V34 --ptime 10                                        | AT&F;ATX0               | 16 | 6

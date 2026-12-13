@@ -751,12 +751,15 @@ class V34 extends EventEmitter {
     this._reneg = { initiating, txStarted: false, rxStarted: false, at: this._ecRx };
     this._retraining = true;
     this.emit('retrain', { why: initiating ? 'renegotiate' : 'far end renegotiates' });
-    // V.90's upstream rate is its digital modem's MP's (V90._rateUp), not this end's.
-    if (!this._renegInData) this._mpCap = Math.min(this._dataCap(), maxBps || this._configuredRate);
+    // V.90's upstream rate is its digital modem's MP's (V90._rateUp), not this end's. A
+    // responder already past its rate's bound steps down as its own step down would.
+    const down = !this._renegInData && !initiating && !maxBps && this._rxD && this._dataCap() < this._rxD.bitRate;
+    if (!this._renegInData) this._mpCap = Math.min(this._dataCap(down ? RX_DOWN_MARGIN : 1), maxBps || this._configuredRate);
     this._mpTxCap = null;
     this._mpBitsTx = null; this._mppBitsTx = null;
     this.peerMP = null; this.peerMPPrime = null; this._peerE = false; this._mpScan = 0;
     this._rate = this._configuredRate;
+    return !!down;
   }
 
   /** Our S, S̄, TRN, MP inside the data burst: carrier and symbol clock carry on. */
@@ -803,15 +806,12 @@ class V34 extends EventEmitter {
    */
   _beginRetrain(why) {
     this.retrains = (this.retrains || 0) + 1;
-    // A start-up that reached Phase 4 and failed steps the next down a symbol rate
-    // (a Conexant read 33 600's as 4800, then ran 31 200 at 3200); so does a data mode
-    // with our transmit far under our receive. Not V.90's upstream.
+    // A start-up that reached Phase 4, or got no J for its Phase 3, and failed steps the
+    // next down a symbol rate (a Conexant read 33 600's as 4800, then ran 31 200 at 3200);
+    // so does a data mode with our transmit far under our receive. Not V.90's upstream.
     const lopsided = this._ready && this.txBps && this.txBps < TX_LOPSIDED * this.rxBps;
-    if ((!this._ready || lopsided) && this._p4Reached && !this._v90Up) {
-      const lower = Object.values(CONFIGS).map((c) => c.sRate).filter((r) => r < CFG.sRate).sort((a, b) => b - a)[0];
-      if (lower) { this._symCeil = Math.min(this._symCeil, lower); (this.symbolRateFallbacks = this.symbolRateFallbacks || []).push(CFG.sRate); }
-    }
-    this._p4Reached = false;
+    if ((!this._ready || lopsided) && (this._p4Reached || this._p3Failed) && !this._v90Up) this._lowerSymCeil();
+    this._p4Reached = false; this._p3Failed = false;
     this._txEmph = null;              // the next Phase 2's INFO1 sets it again
     this._peerTx = null;              // a start-up's MP sets this transmitter afresh
     this._retraining = true;
@@ -833,7 +833,11 @@ class V34 extends EventEmitter {
     this._p2.peerInfo0 = was && was.peerInfo0;
     this._p2Started = false;
     this._rtw = null;
-    // Phases 3 and 4 are received afresh: a new S, a new PP solve, a new MP.
+    this._resetP3();
+  }
+
+  /** Phases 3 and 4 are received afresh: a new S, a new PP solve, a new MP. */
+  _resetP3() {
     this.p3 = this._newP3();
     this._peerJ = 0; this._peerE = false; this._sGateTimedOut = false;
     this.peerMP = null; this.peerMPPrime = null; this._mpScan = 0;
@@ -860,6 +864,41 @@ class V34 extends EventEmitter {
     if (this._noRetrain || !(this._p2 && this._p2.peerInfo0) || (this._startupRetrains || 0) >= START_RETRAINS) return false;
     if (!this._pendingRetrain) { this._startupRetrains = (this._startupRetrains || 0) + 1; this._pendingRetrain = `no ${what}`; }
     return true;
+  }
+
+  _lowerSymCeil() {
+    const lower = Object.values(CONFIGS).map((c) => c.sRate).filter((r) => r < CFG.sRate).sort((a, b) => b - a)[0];
+    if (lower) { this._symCeil = Math.min(this._symCeil, lower); (this.symbolRateFallbacks = this.symbolRateFallbacks || []).push(CFG.sRate); }
+  }
+
+  /** §11.3.2.2.1 / §11.3.2.2.2: the answer modem's Phase 3 bounds go back to INFO1c, at most START_RETRAINS a call. */
+  _p3Recover(what) {
+    if (this._pendingMarks) return true;
+    const done = this.p3Recoveries ? this.p3Recoveries.length : 0;
+    if (this.role !== 'answer' || this._ready || this._noRetrain || this._phase2Only || this._v90Lead ||
+        !(this._p2 && this._p2.peerInfo1) || done >= START_RETRAINS) return false;
+    (this.startupTimeouts = this.startupTimeouts || []).push(what);
+    this._pendingMarks = what;
+    return true;
+  }
+
+  /** 70 ms of silence, INFOMARKSa until INFO1c (or tone B), INFO1a a symbol rate lower, Phase 3 again. */
+  _beginMarks(why) {
+    (this.p3Recoveries = this.p3Recoveries || []).push(why);
+    this._lowerSymCeil();
+    this._p4Reached = false; this._p3Failed = false;
+    this._txEmph = null; this._peerTx = null;
+    this.txState = 'idle';
+    this._resetTxBurst();
+    this._idleSamples = 0;
+    this._connectQ = this._buildConnectScript(this.role).filter((st) => st.kind !== 'tone');
+    this._p2Marks = true;
+    // Phase 2's measurements stand; its receiver listens again, for INFO1c or tone B.
+    Object.assign(this._p2, { settled: false, peerInfo1: null, info1Repeats: 0, peerMarks: false,
+      haveRef: false, pend: null, toneOn: false, lowRuns: 0, chosenRate: null });
+    for (const q of this._p2.info) { q.bits.length = 0; q.haveRef = false; q.low = 0; q.ones = 0; }
+    this._p2Started = false;
+    this._resetP3();
   }
 
   /** The far end's retrain tone, held RT_HELD (§11.5.1.2, §11.5.2.2), sample by sample. */
@@ -1083,10 +1122,17 @@ class V34 extends EventEmitter {
   _p3Advance(p3, t) {
     switch (p3.stage) {
       // ── Plain V.34, answer modem: §11.3.1.2.4, J until the S-to-S̄ transition, then silence.
-      case 'j-answer':
-        if (p3.reps >= P4_SEQ_MIN_REPS &&
-            (this.p3.sbarCount >= 1 || p3.reps >= this._jCap())) return false;
+      case 'j-answer': {
+        // Diagnostics (answer.js): J ended on the far S, or after a fixed time.
+        const nat = config.modem && config.modem.native;
+        const heard = this.p3.sbarCount >= 1 || (!!(nat && nat.v34JStopOnS) && this.p3.sCount >= 1);
+        const capped = !!(nat && nat.v34JCapMs > 0) && p3.reps * (P3.J_BITS / 2) >= nat.v34JCapMs * BAUD / 1000;
+        if (p3.reps >= P4_SEQ_MIN_REPS && (heard || capped || p3.reps >= this._jCap())) {
+          if (!heard && !capped) this._p3Recover('S-to-S̄');               // §11.3.2.2.1
+          return false;
+        }
         p3.reps++; p3.bits = P3.jPattern(4); return true;
+      }
 
       // ── Plain V.34, call modem: §11.3.1.1.7, J until the answer modem's Phase 4 S
       // and S̄ (its second S-to-S̄), then J′ and TRN (§11.4.1.1.1).
@@ -1109,11 +1155,8 @@ class V34 extends EventEmitter {
         // §11.6: "all sent using a 4-point constellation during rate renegotiation".
         p3.size16 = this._peerJ === 16 && !p3.reneg;
         this.scr3.fill(0);
-        // config.modem.native.v34Phase4TrnS: a diagnostic length, in seconds.
-        const nat = config.modem && config.modem.native;
-        const p4s = nat && typeof nat.v34Phase4TrnS === 'number' ? nat.v34Phase4TrnS : TRN_S;
         // A whole number of 2D symbol pairs, as §10.1.3.8 builds TRN.
-        const trnLen = (p3.reneg || this._v90Lead || this._p3Tail) ? P4_TRN_SYMBOLS : Math.max(P4_TRN_SYMBOLS, 2 * Math.round(p4s * BAUD / 2));
+        const trnLen = (p3.reneg || this._v90Lead || this._p3Tail) ? P4_TRN_SYMBOLS : Math.max(P4_TRN_SYMBOLS, 2 * Math.round(TRN_S * BAUD / 2));
         const syms = new Array(trnLen);
         if (p3.size16) {
           // 16-point TRN is not differentially encoded; MP's encoder starts from the final In.
@@ -1468,9 +1511,7 @@ class V34 extends EventEmitter {
       mdLength: 0,
       // The call modem's carrier, which our front end demodulates: high at 3200. At
       // 3429 Table 2 has one, named low: a Conexant given "high" seldom read our MP.
-      // config.modem.native.v34HighCarrier3429 (a diagnostic) names it high.
-      highCarrier: (chosen !== 3429 || !!(config.modem && config.modem.native && config.modem.native.v34HighCarrier3429)) &&
-        RF[chosen] && RF[chosen].high ? 1 : 0,
+      highCarrier: chosen !== 3429 && RF[chosen] && RF[chosen].high ? 1 : 0,
       preEmphasis: 0,
       maxDataRate: Math.min(14, best),
       answerToCallSymbolRate: idx,
@@ -1493,6 +1534,7 @@ class V34 extends EventEmitter {
       prev: null, modRing: new Array(P2_MOD_WINDOW).fill(0), modAt: 0, modSum: 0,
       modulated: false,
       peerRev: 0, revAt: [], txRevAt: [],
+      txAbs0: null, rxAbs0: 0, rxLead: null,
       // The peer's INFO0/INFO1, repeat counts (§11.2.2.1.1, §11.2.2.2.1), INFOMARKS (§11.2.2.1.6).
       peerInfo0: null, peerInfo1: null, info0Repeats: 0, info1Repeats: 0,
       peerMarks: false, recoveries: 0, forceTurnaround: false,
@@ -1509,6 +1551,7 @@ class V34 extends EventEmitter {
   /** One block of Phase 2; true while it owns the audio. The carrier phase continues across steps (§10.1.2.1). */
   _p2Generate(out, count) {
     const p2 = this._p2;
+    p2.txAbs0 = this._ecTx - p2.tn;
     const idxOf = (id) => p2.steps.findIndex((s) => s.id === id);
     // Normal advance steps over recovery-only steps.
     const onward = (i) => { let k = i + 1; while (p2.steps[k] && p2.steps[k].recovery) k++; return k; };
@@ -1648,6 +1691,11 @@ class V34 extends EventEmitter {
   _p2Receive(f32) {
     const p2 = this._p2;
     if (!p2) return;
+    // How far transmit runs ahead of receive (a jitter buffer's depth): a late block
+    // only raises it, and under a block is the same tick.
+    p2.rxAbs0 = this._ecRx - p2.n;
+    const lead = this._ecTx - this._ecRx - f32.length;
+    p2.rxLead = p2.rxLead == null ? lead : Math.min(p2.rxLead, lead);
     for (let i = 0; i < f32.length; i++) {
       const n = p2.n++;
       const x = f32[i];
@@ -1715,9 +1763,10 @@ class V34 extends EventEmitter {
           // Conditioned to detect (§11.2.1.1.2, §11.2.1.2.3) and the peer's INFO0 in (§11.2.1.2.2).
           if (p2.wantRev && p2.peerInfo0) {
             p2.peerRev++;
-            // On the transmit clock, where the procedure's durations are counted:
-            // receive and transmit run separate schedules.
-            p2.revAt.push(p2.tn - (p2.n - p2.pendAt));
+            // On the transmit clock, where the procedure's durations are counted: the
+            // sample counts, not the block's, whose two ends were up to a block apart.
+            p2.revAt.push(p2.txAbs0 == null ? p2.tn - (p2.n - p2.pendAt)
+              : p2.rxAbs0 + p2.pendAt + Math.max(0, p2.rxLead) - p2.txAbs0);
           }
           p2.refI = p2.pend[0]; p2.refQ = p2.pend[1];
           p2.pend = null;
@@ -1856,9 +1905,7 @@ class V34 extends EventEmitter {
 
   /** The far receiver's pre-emphasis index and power reduction (dB), at the current symbol rate. */
   _setTxShaping(pre, red) {
-    // config.modem.native.v34PreEmphasis === false (a diagnostic) sends flat.
-    const off = config.modem && config.modem.native && config.modem.native.v34PreEmphasis === false;
-    const taps = off ? null : emphasisFilter(pre | 0, BAUD, FC);
+    const taps = emphasisFilter(pre | 0, BAUD, FC);
     this._txEmph = (taps || red) ? {
       taps: taps || Float64Array.of(1), hist: new Float64Array(taps ? taps.length : 1),
       gain: Math.pow(10, -red / 20), index: pre | 0, reductionDb: red, armed: false,
@@ -1908,6 +1955,16 @@ class V34 extends EventEmitter {
         this._p2Retrain = false;
         const at = this._p2.steps.findIndex((st) => st.id === (this._p2Profile.part === 'toneA' ? 'A' : 'B'));
         this._p2.steps = [{ name: 'silence', emit: 'silence', dur: RETRAIN_SILENCE }, ...this._p2.steps.slice(at)];
+      }
+      if (this._p2Marks) {
+        this._p2Marks = false;
+        // The clause sets no bound; a CX93010 that missed our J sent neither INFO1c nor tone B
+        // for 85 s. Past the call modem's own §11.3.2.1.1 window, retrain (§11.5.2.1).
+        const steps = this._p2.steps, k = steps.findIndex((st) => st.id === 'INFOMARKSa');
+        const marks = steps[k], lim = S_GATE_TIMEOUT + 2 * this._p2.rtd;
+        steps[k] = { ...marks, interrupt: (past) => marks.interrupt(past) ||
+          (past >= lim && this._startupTimeout('INFO1c') ? { stay: true } : null) };
+        this._p2.steps = [{ name: 'silence', emit: 'silence', dur: RETRAIN_SILENCE, next: 'INFOMARKSa' }, ...steps];
       }
       this._p2.step = 0; this._p2.entered = false;
       this.txMode = 'phase2';
@@ -1973,7 +2030,8 @@ class V34 extends EventEmitter {
     if (this._idleSamples < step.gap) return;
     if (step.gate === 'j' && !this._peerJ) {
       if (this._idleSamples < S_GATE_TIMEOUT + 2 * (this.rtdSamples || 0)) return;
-      if (this._startupTimeout('J')) return;               // §11.3.2.1.1
+      if (this._p3Recover('J')) return;                                  // §11.3.2.2.2
+      if (this._startupTimeout('J')) { this._p3Failed = true; return; }   // §11.3.2.1.1
       this._sGateTimedOut = true;
     }
     // §9.3.2.7 — the analogue modem begins S only "after receiving Jd".
@@ -2044,6 +2102,7 @@ class V34 extends EventEmitter {
   /** Every transmitted sample, on the clock the receiver shares, into the echo canceller. */
   generateAudio(count) {
     if (this._pendingRetrain) { const why = this._pendingRetrain; this._pendingRetrain = null; this._beginRetrain(why); }
+    if (this._pendingMarks) { const why = this._pendingMarks; this._pendingMarks = null; this._beginMarks(why); }
     const n0 = this._ecTx;
     const out = this._generateAudio(count);
     // §5.4: the far end's pre-emphasis, armed when a burst is built, never inside
@@ -2937,9 +2996,24 @@ class V34 extends EventEmitter {
         const drop = p.bits.length - P3_BIT_CAP;
         p.bits.splice(0, drop); p.trimmed += drop;
       }
+      if (this._reneg && !p.parityKnown) this._altBits(p, rot, symIdx);
       this._huntMP();
       this._huntE();
     }
+  }
+
+  /** §11.6 with S̄ lost leaves the reflection unknown: the other one's bits, decoded alongside. */
+  _altBits(p, rot, symIdx) {
+    const a = p.alt || (p.alt = { dec: new P3.JDecoder(), des3: new Array(23).fill(0), bits: [], trimmed: p.trimmed, anchor: null, scan: p.trimmed });
+    const ib = a.dec.bits(p.reflect ? rot : (3 - rot) & 3);
+    if (!ib) return;
+    for (const bit of ib) {
+      const ob = bit ^ a.des3[this._rxTap] ^ a.des3[22];
+      a.des3.unshift(bit); a.des3.pop();
+      if (!a.anchor) a.anchor = { abs: a.trimmed + a.bits.length, sym: symIdx };
+      a.bits.push(ob);
+    }
+    if (a.bits.length > P3_BIT_CAP) { const drop = a.bits.length - P3_BIT_CAP; a.bits.splice(0, drop); a.trimmed += drop; }
   }
 
   /** J (§10.1.3.3): two repetitions of a Table 18 pattern. */
@@ -3022,10 +3096,28 @@ class V34 extends EventEmitter {
   }
 
   /** §11.4's MP in the same stream (§10.1.3.9's 4-point form); the CRC rejects TRN. Not V.90's analogue. */
+  /** An MP (Type 0 or 1) CRC-checked in `b` from `from`; `seen(scanned)` keeps the cursor. */
+  _findMP(b, from, seen) {
+    const hit = V34Phase4.findSequence(b, from, V34Phase4.MP_BITS, 17, (at) => {
+      if (b[at + 18] === 1) {
+        if (at + V34Phase4.MP1_BITS > b.length) return null;
+        return V34Phase4.mp1CrcBits(b, at) === V34Phase4.getUInt(b, at + V34Phase4.MP1_CRC_START + 1, at + V34Phase4.MP1_CRC_START + 16);
+      }
+      return V34Phase4.mpCrcBits(b, at) === V34Phase4.getUInt(b, at + V34Phase4.MP_CRC_START + 1, at + V34Phase4.MP_CRC_START + 16);
+    });
+    seen(hit.scanned);
+    return hit;
+  }
+
   _huntMP() {
     // Kept running past the first MP, for MP′.
     if (this._p4 || this.peerMPPrime) return;
     const p = this.p3;
+    if (p && p.alt && !p.parityKnown && this._findMP(p.alt.bits, p.alt.scan - p.alt.trimmed, (s) => { p.alt.scan = s + p.alt.trimmed; }).at >= 0) {
+      // The other reflection reads an MP: it is the far end's.
+      Object.assign(p, { reflect: !p.reflect, dec: p.alt.dec, des3: p.alt.des3, bits: p.alt.bits, trimmed: p.alt.trimmed, anchor: p.alt.anchor, parityKnown: true, alt: null });
+      this._mpScan = p.trimmed;
+    }
     const b = p && p.bits;
     if (!b) return;
     let N = V34Phase4.MP_BITS;
@@ -3112,7 +3204,7 @@ class V34 extends EventEmitter {
       }
       {
         if ((!this._noRetrain || this._renegInData) && !(this._reneg && this._reneg.rxStarted) && this._sInData(xI, xQ)) {
-          if (!this._reneg) { this._beginReneg(false); this._ownStepDown = false; }
+          if (!this._reneg) this._ownStepDown = this._beginReneg(false);
           this._clamp104 = true;
           this._renegRx();
           return;

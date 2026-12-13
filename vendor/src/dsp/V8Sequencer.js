@@ -282,7 +282,8 @@ class V8Sequencer extends EventEmitter {
     }
     if (this._state === ST.JM_ON) {
       this._sinceRxByte = (this._sinceRxByte || 0) + len;
-      if (this._sinceRxByte > Math.round(CM_ABSENT_MS * SR / 1000)) {
+      this._jmOnSamples = (this._jmOnSamples || 0) + len;
+      if (this._cjPossible() && this._sinceRxByte > Math.round(CM_ABSENT_MS * SR / 1000)) {
         log.info(`${this._tag} V.8 CM absent ${CM_ABSENT_MS} ms in JM_ON — taking it as CJ`);
         this._onCjReceived();
       }
@@ -481,7 +482,14 @@ class V8Sequencer extends EventEmitter {
     this._fskTxOn = true;          // V.21 will run after the silence drains
 
     this._sinceRxByte = 0;
+    this._jmOnSamples = 0; this._lastByteJm = 0;
     this._setState(ST.JM_ON);
+  }
+
+  /** §8: the caller stops CM only once two JMs are in, so a gap that began sooner is the line, not CJ. */
+  _cjPossible() {
+    const jm = (10 + 10 * this._jmBytes.length) / 300;
+    return (this._lastByteJm || 0) >= Math.round((POST_SIG_MS / 1000 + 2 * jm) * SR);
   }
 
   _onCjReceived() {
@@ -732,6 +740,7 @@ class V8Sequencer extends EventEmitter {
     this._onV21Data = (buf) => {
       log.trace(`${this._tag} V.21 RX bytes: ` + buf.toString('hex') + ' (state=' + this._state + ')');
       this._sinceRxByte = 0;
+      this._lastByteJm = this._jmOnSamples || 0;
       const msgs = V8.parseV8Bytes(this._parser, buf);
       for (const m of msgs) this._handleParsedMsg(m);
     };
@@ -851,8 +860,12 @@ class V8Sequencer extends EventEmitter {
     if (!modes) return null;
     // Caller's preference order from config; the FIRST mode that's
     // both advertised by us AND in the JM wins.
-    const preference = cfg.protocolPreference || ['V22bis', 'V22', 'V23', 'V21'];
-    return V8.selectProtocol(modes, preference);
+    // The call's own list (the shared config is rewritten for the next call).
+    const preference = this._parms.preference || cfg.protocolPreference || ['V22bis', 'V22', 'V23', 'V21'];
+    // V.90 is offered with V.34's bit (§6.3), so our JM to a caller without PCM agreed V.34: run it.
+    // A V.90 caller handed a JM of V.34 alone clears down instead (no-deal), as before.
+    const agreed = this._role === 'answer' ? preference.flatMap((p) => (p === 'V90' ? ['V90', 'V34'] : [p])) : preference;
+    return V8.selectProtocol(modes, agreed);
   }
 
   _summarize(modes) {

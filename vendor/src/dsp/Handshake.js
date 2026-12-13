@@ -304,6 +304,7 @@ class HandshakeEngine extends EventEmitter {
       parms: {
         modulations: advertised,
         callFn:      6,    // V_SERIES — modem data
+        preference:  this._prefs.length ? this._prefs : undefined,
         // V.8 Table 6: say LAPM where this call can run V.42 over its pump.
         lapm: this._ecfg.enabled !== false &&
               advertised.some((m) => V42_PUMPS.has(m)),
@@ -998,6 +999,11 @@ class HandshakeEngine extends EventEmitter {
       this.emit('connected', { ...now, errorControl: r.errorControl, compression: r.compression });
     });
   }
+
+  /** Start V.42's release (8.7.2) if a link is up; true if one was started. */
+  release() { return !!(this._ec && this._ec.release()); }
+  get released() { return !this._ec || this._ec.released; }
+  get farReleased() { return !!(this._ec && this._ec.farReleased); }
 
   write(data) {
     if (this._ec) this._ec.write(data);

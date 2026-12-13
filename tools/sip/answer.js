@@ -26,6 +26,8 @@
 // Options:
 //   --proto P       V21 Bell103 V22 V22bis V23 V32 V32bis V34 V90, or auto (default V22bis)
 //   --v34-rate R    28800 | 31200 | 33600 (V34 only; default 33600)
+//   --v34-j-cap ms  Phase 3's J ends after this long, S̄ or not (diagnostic)
+//   --v34-j-stop s  Phase 3's J ends on the far S rather than S̄ (diagnostic)
 //   --v90-rate R    V.90 downstream ceiling in bps (default 56000)
 //   --ec on|off     V.42 (default on)       --compression both|v44|v42bis|none
 //   --v8 on|off     V.8 (default on). off answers as a modem of the protocol's own
@@ -55,9 +57,6 @@
 //   --ptime ms      the packets we send: 20 (default), 30, or mirror (the gateway's
 //                   own size). m62: through the SPA2102 at 3429 baud, --tx-lead 0's
 //                   20 ms packets connected 7 of 8, mirrored 30 ms ones 0 of 6
-//   --v34-p4-trn s  V.34 Phase 4 TRN length in seconds (diagnostic; default 2)
-//   --v34-hc3429 1  INFO1a names the high carrier at 3429 (diagnostic; default low)
-//   --v34-emph off  no pre-emphasis on our transmitter, whatever INFO1 asks (diagnostic)
 //   --stall ms@secs hold the main thread that long, once, at that line time
 //                   (diagnostic: what --tx-lead absorbs)
 //   --jitter ms     the product's playout buffer (lib/sip/JitterBuffer.js) in front
@@ -145,11 +144,9 @@ const menu = proto === 'auto' ? AUTO : [proto];
 nat.protocolPreference = menu.slice();
 nat.v8ModulationModes = menu.slice();
 nat.v34Rate = +opt('--v34-rate', 33600);
-// --v34-p4-trn s: Phase 4's TRN length (a diagnostic; the modem's own default is 2 s).
-if (opt('--v34-p4-trn', null) !== null) nat.v34Phase4TrnS = +opt('--v34-p4-trn', 2);
-// --v34-hc3429 1 / --v34-emph off: the two INFO1 choices m58 changed, undone for a test.
-nat.v34HighCarrier3429 = opt('--v34-hc3429', '0') === '1';
-nat.v34PreEmphasis = opt('--v34-emph', 'on') !== 'off';
+// --v34-j-cap ms / --v34-j-stop s: Phase 3's J cut short (diagnostics).
+if (opt('--v34-j-cap', null) !== null) nat.v34JCapMs = +opt('--v34-j-cap', 0);
+if (opt('--v34-j-stop', null) === 's') nat.v34JStopOnS = true;
 nat.v90Rate = +opt('--v90-rate', 56000);
 nat.enableV8 = v8Opt !== 'off';
 nat.errorControl = { ...(nat.errorControl || {}), enabled: opt('--ec', 'on') !== 'off',
@@ -327,7 +324,8 @@ class Call extends EchoLine {
     if (m && m.rates) note('mask', m.rates.join(','), `far MP enables ${m.rates.length ? m.rates[0] + '–' + m.rates[m.rates.length - 1] : 'no rates'} (${m.rates.length})`);
     if (p._mpOurs) note('ours', JSON.stringify(p._mpOurs), `our MP: call→answer ${p._mpOurs.callToAnswer}, answer→call ${p._mpOurs.answerToCall}, asymmetric ${p._mpOurs.asymmetric ? 1 : 0}, enables ${p._mpOurs.rates[0]}–${p._mpOurs.rates[p._mpOurs.rates.length - 1]}`);
     if (p.txBps) note('rates', `${p.txBps}/${p.rxBps}`, `data: we transmit ${p.txBps}, receive ${p.rxBps}`);
-    if (p.symbolRateFallbacks) note('fall', p.symbolRateFallbacks.join(','), `start-up failed at ${p.symbolRateFallbacks.join(', ')} baud: retraining a symbol rate lower`);
+    if (p.symbolRateFallbacks) note('fall', p.symbolRateFallbacks.join(','), `start-up failed at ${p.symbolRateFallbacks.join(', ')} baud: the next try a symbol rate lower`);
+    if (p.p3Recoveries) note('p3rec', p.p3Recoveries.join(','), `Phase 3 bound (${p.p3Recoveries.join(', ')}): INFOMARKSa, for INFO1c`);
     note('e', !!p._peerE, p._peerE ? 'far E received' : 'far E cleared');
     const st = p._p3 && p._p3.stage;
     if (st) note('stage', st, `our stage ${st}${st === 'p4-mp' && p._p3.run ? ` (Phase 4 TRN ${p._p3.run.length} symbols)` : ''}`);
@@ -398,10 +396,9 @@ class Call extends EchoLine {
     if (sim) this.note(`simulated internet: ${require('../../lib/sip/netsim').describe(sim)}`);
     this.note(`ACK: modem started (${clock} clock${clock === 'network' ? ', tx first' : ''}${txGainDb ? `, tx gain ${txGainDb} dB` : ''}${rxGainDb ? `, rx gain ${rxGainDb} dB` : ''}${noiseDbm0 != null ? `, noise ${noiseDbm0} dBm0` : ''}` +
               `${this.rtp.lead ? `, tx lead ${txLeadMs} ms` : ''}, tx packets ${txPtime === 'mirror' ? 'mirrored' : txPtime + ' ms'})`);
-    if (typeof nat.v34Phase4TrnS === 'number') this.note(`V.34 Phase 4 TRN ${nat.v34Phase4TrnS} s`);
     if (proto === 'V34' || proto === 'auto') this.note(`V.34 rate ceiling ${nat.v34Rate}`);
-    if (nat.v34HighCarrier3429) this.note('V.34 high carrier at 3429');
-    if (nat.v34PreEmphasis === false) this.note('V.34 pre-emphasis off');
+    if (nat.v34JCapMs > 0) this.note(`V.34 J cap ${nat.v34JCapMs} ms`);
+    if (nat.v34JStopOnS) this.note('V.34 J stops on S');
     if (nat.enableV8 === false) this.note('V.8 off');
     if (nat.errorControl.enabled === false) this.note('V.42 off');
   }
@@ -452,10 +449,18 @@ class Call extends EchoLine {
 
   // ─── End ────────────────────────────────────────────────────────────────
 
-  hangup(why) {
-    if (this.ended) return;
-    if (this.dlg.canBye()) this.sip.sendBye(this.dlg);
-    this.end(why);
+  hangup(why, after) {
+    if (this.ended || this._releasing) { if (after) after(); return; }
+    this._releasing = true;
+    let byed = false;
+    const bye = () => {
+      if (byed) return; byed = true;
+      if (!this.ended) { if (this.dlg.canBye()) this.sip.sendBye(this.dlg); this.end(why); }
+      if (after) after();
+    };
+    if (!this.dsp) { bye(); return; }
+    const t = setTimeout(bye, 3000);     // the gateway's clock may have stopped with the far end
+    if (this.dsp.hangup(() => { clearTimeout(t); bye(); })) this.note('V.42 release (DISC)');
   }
 
   end(why) {
@@ -505,7 +510,7 @@ async function main() {
   log.info(`answering with ${menu.join('/')}` + (proto === 'V34' ? ` @ ${nat.v34Rate}` : '') +
            `; ${clock} clock; V.8 ${nat.enableV8 ? 'on' : 'off'}; V.42 ${nat.errorControl.enabled ? 'on' : 'off'}; ` +
            (captureOn ? `captures in ${captureRoot}` : 'no capture') + (telnetTarget ? `; telnet ${telnetTarget}` : ''));
-  const stop = async () => { if (call && !call.ended) call.hangup('stopped'); await sip.stop(); process.exit(0); };
+  const stop = async () => { if (call && !call.ended) await new Promise((r) => call.hangup('stopped', r)); await sip.stop(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   return sip;
 }

@@ -139,5 +139,34 @@ console.log('\n[CJ lost: the absence of CM ends JM]');
   ok(after !== null && after > 150 && after < 400, `the answerer proceeded ${after && after.toFixed(0)} ms after the caller's CM stopped, with no CJ`);
 }
 
+// A CX93010's CM, lost for one whole CM where our JM's echo began, was taken as CJ:
+// we stopped JM, it never got two and called on (m55, m57). §8's CJ follows two
+// identical JMs, so absence counts only once two are out. CONTROL: counted at once.
+for (const control of [false, true]) {
+  console.log(`\n[a CM hole as JM starts is not CJ${control ? ': negative control, absence counted at once' : ''}]`);
+  const a = new V8Sequencer({ role: 'answer', parms: { modulations: ['V34'] } });
+  if (control) a._cjPossible = () => true;
+  let agreedAt = null, jmAt = null, n = 0;
+  a.on('agreed', () => { if (agreedAt === null) agreedAt = n; });
+  a.start();
+  const m = new V21Modulator(1);
+  const cm = V8.buildCMBytes({ v34: true });
+  for (let k = 0; k < 20; k++) { m.writeBits(new Array(10).fill(1)); m.write(cm); }
+  let lastCm = null, holeEnd = null;
+  for (let b = 0; b < 8 * 50 && agreedAt === null; b++) {
+    if (jmAt === null && a.describe && a.describe() && a.describe().signal === 'JM') jmAt = n;
+    const inHole = jmAt !== null && n >= jmAt + 800 && n < jmAt + 800 + 1920;
+    if (inHole) holeEnd = n + 160;
+    const cmLeft = m._bits.length > 0;
+    const x = cmLeft ? m.generate(160) : new Float32Array(160);
+    if (cmLeft) lastCm = n + 160;
+    a.generateAudio(160); a.receiveAudio(inHole ? new Float32Array(160) : x); n += 160;
+  }
+  const inGap = agreedAt !== null && holeEnd !== null && agreedAt <= holeEnd + 800;
+  if (control) ok(inGap, `CONTROL: taken as CJ in the hole — ${agreedAt && (agreedAt / 8).toFixed(0)} ms, hole to ${holeEnd && (holeEnd / 8).toFixed(0)} ms`);
+  else ok(jmAt !== null && holeEnd !== null && agreedAt !== null && agreedAt > lastCm,
+          `JM went on through a 240 ms hole; proceeded ${agreedAt && ((agreedAt - lastCm) / 8).toFixed(0)} ms after the CM stopped`);
+}
+
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

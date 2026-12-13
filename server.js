@@ -566,7 +566,7 @@ wss.on('connection', (ws, req) => {
       logger.info('idle', `id=${id} ${dest.host}:${dest.port} idle ${IDLE_MS / 60000}m — disconnecting`);
       sendJSON({ type: 'status', level: 'info',
                  text: `idle for ${IDLE_MS / 60000} minutes — disconnecting` });
-      teardown('idle');
+      hangUp('idle');
     }, IDLE_MS);
     if (idleTimer.unref) idleTimer.unref();
   }
@@ -641,6 +641,16 @@ wss.on('connection', (ws, req) => {
                         Date.now() - (linkAt || openedAt),
                         track ? count : null, reason);
     }
+  }
+
+  // The board side ended the call: hang up as ATH does, V.42's release (8.7.2)
+  // first while the modem still runs. A lost line (ws, carrier) just tears down.
+  let releasing = false;
+  function hangUp(reason) {
+    if (releasing || torndown) return;
+    if (!dsp || ws.readyState !== ws.OPEN) { teardown(reason); return; }
+    releasing = true;
+    dsp.hangup(() => { if (!torndown) teardown(reason); });
   }
 
   // ── The transport, as a swappable sink ────────────────────────────────────
@@ -1118,7 +1128,7 @@ wss.on('connection', (ws, req) => {
         capTimer = setTimeout(() => {
           logger.info('sip', `id=${id} ${host} reached its time limit on account ${sipAccount}`);
           sendJSON({ type: 'status', level: 'error', text: 'call time limit reached' });
-          teardown('sip-time-limit');
+          hangUp('sip-time-limit');
         }, ticket.capMs);
         if (capTimer.unref) capTimer.unref();
       });
@@ -1139,11 +1149,11 @@ wss.on('connection', (ws, req) => {
     });
     sock.on('data', (buf) => toClient(buf));
     sock.on('drain', () => { try { ws.resume(); } catch (_) {} });
-    sock.on('close', () => { log('sip board closed'); teardown('remote-closed'); });
+    sock.on('close', () => { log('sip board closed'); hangUp('remote-closed'); });
     sock.on('error', (e) => {
       if (!connected) { noteFail(host, port, e.code || e.message); return noConnect('sip-failed'); }
       logger.warn('sip', `id=${id} ${host} ${e.code || e.message} (mid-session)`);
-      teardown('sip-error');
+      hangUp('sip-error');
     });
   }
 
@@ -1171,7 +1181,7 @@ wss.on('connection', (ws, req) => {
     });
     // Bytes FROM the BBS → strip/answer telnet, then on to the client.
     sock.on('data', (buf) => filter.process(buf));
-    sock.on('close', () => { log('telnet closed'); teardown('remote-closed'); });
+    sock.on('close', () => { log('telnet closed'); hangUp('remote-closed'); });
     sock.on('error', (e) => {
       if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
       if (!connected) noteFail(host, port, e.code || e.message);
@@ -1184,7 +1194,7 @@ wss.on('connection', (ws, req) => {
       // port scan needs. The operator still gets the real code, above.
       if (!connected) return noConnect('telnet-error');
       sendJSON({ type: 'status', level: 'error', text: `telnet error: ${e.message}` });
-      teardown('telnet-error');
+      hangUp('telnet-error');
     });
   }
 

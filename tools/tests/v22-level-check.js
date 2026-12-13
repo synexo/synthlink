@@ -146,5 +146,43 @@ console.log('\n[V22, V.42 detection 250 ms away, the caller\'s CM without LAPM]'
   ok(c.ec.a === 'NONE', `NEGATIVE CONTROL: one T400, the answerer went without error control — ${JSON.stringify(c.ec)}`);
 }
 
+// Without V.8 the answerer tells a V.32 caller's AA (1800 Hz) from V.22 by the
+// 1800 Hz bin, where a 2-wire line also returns its own guard tone: a CX93010
+// behind an ATA, 15 dB down, and no V.22 call ever came up.
+function echoed(proto, { echoDb = -15, delayMs = 40, tone = null, echoBlind = false, magOnly = false, secs = 16 }) {
+  const P = require(path.join(ROOT, 'vendor', 'src', 'dsp', 'protocols', 'V22'))[proto];
+  if (echoBlind) Object.defineProperty(P.prototype, '_echo', { get: () => ({ re: 0, im: 0 }), set() {}, configurable: true });
+  const ncfg = require(path.join(ROOT, 'vendor', 'synthlink-config')).modem.native, keepMag = ncfg.v22MagOnlyDetect;
+  ncfg.v22MagOnlyDetect = magOnly;
+  const o = wholeModem('originate', proto, { v8: false }), a = wholeModem('answer', proto, { v8: false });
+  const rx = { o: '', a: '' }, up = {};
+  o.on('ready', (i) => { up.o = i.bps; o.write(Buffer.from('O SAYS HI\r\n')); });
+  a.on('ready', (i) => { up.a = i.bps; a.write(Buffer.from('A SAYS HI\r\n')); });
+  o.on('data', (d) => { rx.o += d.toString('latin1'); });
+  a.on('data', (d) => { rx.a += d.toString('latin1'); });
+  const g = Math.pow(10, echoDb / 20), back = new Array(delayMs * 8).fill(0);
+  for (let b = 0, n = 0; b < secs * 50; b++) {
+    const x = o.generateAudio(160), y = a.generateAudio(160), ra = new Float32Array(160);
+    for (let i = 0; i < 160; i++, n++) {
+      back.push(y[i]);
+      ra[i] = x[i] * 0.5 + back.shift() * g + (tone && n >= tone * 8000 ? 0.03 * Math.cos(2 * Math.PI * 1800.3 * n / 8000) : 0);
+    }
+    a.receiveAudio(ra); o.receiveAudio(y.map((v) => v * 0.5));
+  }
+  if (echoBlind) delete P.prototype._echo;
+  ncfg.v22MagOnlyDetect = keepMag;
+  return up.o && up.a && rx.o === 'A SAYS HI\r\n' && rx.a === 'O SAYS HI\r\n';
+}
+
+for (const proto of ['V22', 'V22bis']) {
+  console.log(`\n[${proto} answering without V.8, its own echo 15 dB down]`);
+  ok([40, 200, 500].every((d) => echoed(proto, { delayMs: d })), 'up, text exact both ways, the echo 40, 200 and 500 ms back');
+  ok(echoed(proto, { echoDb: -10 }), 'and 10 dB down');
+}
+// V22bis knows its caller by S1 and comes up through this tone, as it always has.
+ok(!echoed('V22', { tone: 5.6 }), 'V22: a far 1800 Hz tone from before the caller starts still holds it off');
+ok(echoed('V22', { tone: 5.6, magOnly: true }), 'NEGATIVE CONTROL: without the 1800 Hz test the same call comes up');
+ok(!echoed('V22', { echoBlind: true }), 'NEGATIVE CONTROL: V22 taking its own guard tone for the far end\'s never comes up');
+
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

@@ -162,6 +162,17 @@ class ErrorControl extends EventEmitter {
     }
   }
 
+  /** Hang up as ATH does over V.42: release the link (8.7.2). False where there is none. */
+  release() {
+    if (this._plain || !this.stack.isConnected()) return false;
+    this.stack.disconnect();
+    return true;
+  }
+  /** Our release answered, or given up on. */
+  get released() { return this._plain || !this.stack.releasing(); }
+  /** The far end released the link: its modem hung up. */
+  get farReleased() { return !!this.stack.farReleased; }
+
   get settled() { return this._settled; }
   get plain() { return this._plain; }
   describe() {

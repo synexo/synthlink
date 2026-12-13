@@ -1,0 +1,10 @@
+# m65 against the CX93010: does 3429 come back with a shorter round trip?
+# - The round trip is 153 ms on every plain-line call, 134 ms of it the ATA's own
+#   loop; 10 ms packets did not move it (m59). 3429 held only at 113 ms.
+# - Before this run, set the ATA's line "Network Jitter Level" one or two steps
+#   lower than high (adjustment stays disabled); restore it afterwards.
+# Read per V.34 call: "round trip" and the 3429 attempt's far MP in call.log.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V34                                                   | AT&F;ATX0               | 16 | 6
+--proto V32bis                                                | AT&F;ATX0;AT+MS=V32B,1  | 8  | 2

@@ -1,0 +1,15 @@
+# m53 against the CX93010 (firmware CX93001-EIS_V0.2013-V34, +GMM: V34):
+# - Does its CM ever carry PCM? Its +MS=? has no V90/V92 (the V.34-only -22Z), yet
+#   one +MS? read V92 without AT&F. Read "V.8 CM accepted: modes=" in each V90 row's
+#   call.log: pcm there means V.90 is reachable after all.
+#   Row 1: the stored profile only (the runner's ATZ, no AT&F). Row 2: +MS=V92 asked
+#   for (ERROR expected; the row still runs).
+# - V.22 against AT+MS=V22,0: with V.8 offered it connected 2 of 5 (m50, m51), our
+#   transmit identical in the passes and the failures; without V.8, 2 of 2. Four of
+#   each, to see whether the V.8 form is the one that fails.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V90               |                         | 16 | 1
+--proto V90               | AT+MS=V92               | 16 | 1
+--proto V22               | AT&F;ATX0;AT+MS=V22,0   | 2  | 4
+--proto V22 --v8 off      | AT&F;ATX0;AT+MS=V22,0   | 2  | 4

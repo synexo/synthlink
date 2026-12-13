@@ -1,0 +1,16 @@
+# m55 against the CX93010 (V.34 part; firmware CX93001-EIS_V0.2013-V34):
+# - Our answer modem's Phase 3 bounds (§11.3.2.2.1: no S-to-S̄ within 600 ms + RTD of
+#   our J; §11.3.2.2.2: no J) now send INFOMARKSa until the modem's INFO1c, then
+#   INFO1a a symbol rate lower and Phase 3 again, where they went silent and
+#   retrained. The modem missed our J at 3429 in every V.34 call of test-full, and
+#   at 3200 too in internet rows 11-13, which never connected.
+# - Read each call.log for "INFOMARKSa": whether the modem answered it with INFO1c
+#   (Phase 3 again without tone A) or retrained with tone B.
+#
+# Field order: answer.js options | AT commands | flood kB | times
+--proto V34                                                   | AT&F;ATX0              | 16 | 3
+--proto V34 --jitter 60 --sim delay=30                        | AT&F;ATX0              | 16 | 2
+--proto V34 --jitter 60 --sim delay=60                        | AT&F;ATX0              | 16 | 2
+--proto V34 --jitter 60 --sim delay=60,jitter=20              | AT&F;ATX0              | 16 | 2
+--proto auto                                                  | AT&F;ATX0              | 16 | 2
+--proto auto --jitter 60 --sim delay=60                       | AT&F;ATX0              | 16 | 1

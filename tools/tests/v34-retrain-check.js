@@ -172,9 +172,14 @@ for (const who of ['o', 'a']) {
 // modem's TRN, MP and E at 3429 never reach the answer modem, which retrains on its
 // MP bound, and both come up at 3200 with text exact both ways. Either end may be
 // the one whose signal is lost; each case blanks one direction.
+// So does one whose Phase 3 at 3429 drew no J (a CX93010 twice, then a stall at
+// 3429), whichever end's Phase 3 is lost. The answer modem's own Phase 3 bound sends
+// INFOMARKSa (§11.3.2.2.1); our call modem's own bound retrains, answered from there. CONTROL: with
+// that failure not counted either way, the call never comes up at 3200.
 console.log('\n[a failed start-up steps down a symbol rate]');
-for (const deaf of ['answer', 'originate']) {
+for (const [deaf, phase, control] of [['answer', 4], ['originate', 4], ['answer', 3], ['originate', 3], ['answer', 3, true]]) {
   const o = new V34('originate'), a = new V34('answer');
+  if (control) for (const m of [o, a]) { Object.defineProperty(m, '_p3Failed', { get: () => false, set: () => {} }); m._p3Recover = () => false; }
   const ends = { o, a }, rx = { o: '', a: '' }, ready = { o: null, a: null };
   for (const k of ['o', 'a']) {
     ends[k].setV8Complete(true);
@@ -185,7 +190,7 @@ for (const deaf of ['answer', 'originate']) {
   // Which end's Phase 4 is lost: the one the deaf end listens to.
   const talker = deaf === 'answer' ? o : a;
   // What the talker is sending now, as its status line reads it: Phase 4.
-  const lost = () => { const d = talker.describe(); return talker.negotiatedSymbolRate === 3429 && !!d && d.phase === 4; };
+  const lost = () => { const d = talker.describe(); return talker.negotiatedSymbolRate === 3429 && !!d && d.phase === phase; };
   for (let b = 0; b < 40 * 50; b++) {
     const x = o.generateAudio(160), y = a.generateAudio(160);
     const silent = lost();
@@ -194,10 +199,61 @@ for (const deaf of ['answer', 'originate']) {
     if (ready.o && ready.a && rx.o && rx.a) break;
   }
   const fell = (m) => (m.symbolRateFallbacks || []).join(',');
-  ok(ready.o && ready.a && o.negotiatedSymbolRate === 3200 && a.negotiatedSymbolRate === 3200 &&
-     rx.o === 'A HELLO\r\n' && rx.a === 'O HELLO\r\n',
-     `the ${deaf === 'answer' ? 'answer' : 'call'} modem cannot hear Phase 4 at 3429: both came up at 3200 ` +
+  const up3200 = ready.o && ready.a && o.negotiatedSymbolRate === 3200 && a.negotiatedSymbolRate === 3200;
+  if (control) { ok(!up3200, `CONTROL: a Phase 3 failure not counted never reaches 3200 — ${o.negotiatedSymbolRate}/${a.negotiatedSymbolRate}, ${ready.o}/${ready.a}`); continue; }
+  ok(up3200 && rx.o === 'A HELLO\r\n' && rx.a === 'O HELLO\r\n',
+     `the ${deaf === 'answer' ? 'answer' : 'call'} modem cannot hear Phase ${phase} at 3429: both came up at 3200 ` +
      `(${o.negotiatedSymbolRate}/${a.negotiatedSymbolRate} baud, ${ready.o}/${ready.a} bps; stepped down from ${fell(o) || '-'} / ${fell(a) || '-'}), text exact — ${JSON.stringify(rx)}`);
+  if (phase === 3) {
+    ok(String(a.p3Recoveries) === 'S-to-S̄' && o.retrains === 1 && a.retrains === 1,
+       `the answer modem sent INFOMARKSa and answered the call modem's tone B from it — recoveries ${a.p3Recoveries}, retrains ${o.retrains || 0}/${a.retrains || 0}`);
+  }
+}
+
+// A call modem that missed our Phase 3 and then sends nothing, neither INFO1c nor tone B
+// (a CX93010, 85 s): INFOMARKSa ends in our retrain within 2.8 s + 2 RTD. CONTROL: unbounded.
+// §11.2.1.1.4 / §11.2.1.2.4: each end's round trip is the line's, whatever the block
+// size or which end hears first; reversals once read a block late against transmit.
+console.log('\n[the round trip Phase 2 measures]');
+// `prime`: the answer modem's receive starts that late, as behind a jitter buffer, so
+// its receive count trails its transmit count for the whole call.
+for (const [blk, rxFirst, prime] of [[160, false, 0], [160, true, 0], [37, false, 0], [37, true, 0], [160, false, 480]]) {
+  const o = new V34('originate'), a = new V34('answer');
+  for (const m of [o, a]) m.setV8Complete(true);
+  const D = 480, q = [new Float32Array(D), new Float32Array(D)];
+  const delay = (k, x) => { const all = Float32Array.from([...q[k], ...x]); q[k] = all.subarray(x.length); return all.subarray(0, x.length); };
+  let held = [];
+  const toA = (x) => { held.push(...x); if (held.length >= prime + x.length) { a.receiveAudio(Float32Array.from(held.slice(0, x.length))); held = held.slice(x.length); } };
+  for (let n = 0; n < 6 * SR && !(a._p2.rtd && o._p2.rtd); n += blk) {
+    if (rxFirst) { toA(delay(0, o.generateAudio(blk))); o.receiveAudio(delay(1, a.generateAudio(blk))); }
+    else { const x = o.generateAudio(blk), y = a.generateAudio(blk); toA(delay(0, x)); o.receiveAudio(delay(1, y)); }
+  }
+  const ms = (v) => (v / 8).toFixed(1), line = 2 * D + prime;
+  ok(Math.abs(a._p2.rtd - line) <= 32 && Math.abs(o._p2.rtd - line) <= 32,
+     `${blk}-sample blocks${rxFirst ? ', receive first' : ''}${prime ? `, receive ${prime / 8} ms behind` : ''}: answer ${ms(a._p2.rtd)} ms, call ${ms(o._p2.rtd)} ms, round trip ${ms(line)} ms`);
+}
+
+for (const unbounded of [false, true]) {
+  console.log(`\n[INFOMARKSa to a silent call modem${unbounded ? ': negative control, no bound' : ''}]`);
+  const o = new V34('originate'), a = new V34('answer');
+  for (const m of [o, a]) m.setV8Complete(true);
+  if (unbounded) { const st = a._startupTimeout.bind(a); a._startupTimeout = (w) => (w === 'INFO1c' ? false : st(w)); }
+  let marksAt = null, retrainAt = null, why = null;
+  a.on('retrain', (e) => { if (retrainAt === null) { retrainAt = b; why = e.why; } });
+  const L = [lineDirection({ noiseDb: 60, seed: 1 }), lineDirection({ noiseDb: 60, seed: 2 })];
+  let b = 0;
+  for (; b < 30 * 50; b++) {
+    const x = o.generateAudio(160), y = a.generateAudio(160);
+    const d = a.describe();
+    if (marksAt === null && d && d.signal === 'INFOMARKSa') marksAt = b;
+    a.receiveAudio(marksAt !== null ? new Float32Array(160) : L[0](x));
+    o.receiveAudio(d && d.phase === 3 ? new Float32Array(160) : L[1](y));
+    if (retrainAt !== null || (marksAt !== null && b - marksAt > 10 * 50)) break;
+  }
+  const rtd = a.rtdSamples / SR, after = retrainAt === null ? null : (retrainAt - marksAt) / 50;
+  if (unbounded) ok(marksAt !== null && retrainAt === null, `CONTROL: still sending INFOMARKSa 10 s on — ${a.describe() && a.describe().signal}`);
+  else ok(marksAt !== null && why === 'no INFO1c' && after >= 2.8 && after <= 2.8 + 2 * rtd + 0.1,
+          `retrained (${why}) ${after} s into INFOMARKSa, within 2.8 s + 2 × ${rtd.toFixed(3)} s`);
 }
 
 // A retrain from data at 3429 whose transmit ran under 3/4 of its receive steps down
@@ -250,8 +306,8 @@ function oldStep() {
   if (to < this._rxD.bitRate) { this._ownStepDown = true; this._beginReneg(true, to); this._renegTx(); }
   return false;
 }
-for (const old of [false, true]) {
-  console.log(`\n[the line worsens in two steps${old ? ': negative control, no margin' : ''}]`);
+for (const old of [false, true, 'responder']) {
+  console.log(`\n[the line worsens in two steps${old === true ? ': negative control, no margin' : old ? ': the call modem only responds' : ''}]`);
   const starts = [];
   let hooked = false, now = 0;
   const r = call(45, (t) => (t < 12 ? null : t < 25 ? 46 : 43), (t, ends) => {
@@ -259,13 +315,15 @@ for (const old of [false, true]) {
     if (hooked) return;
     hooked = true;
     for (const k of ['o', 'a']) {
-      if (old) ends[k]._stepDown = oldStep;
+      if (old === true) ends[k]._stepDown = oldStep;
+      // Its receiver steps down in the answer modem's renegotiation, with the same margin.
+      if (old === 'responder' && k === 'o') ends[k]._stepDown = () => false;
       ends[k].on('retrain', (e) => { if (/renegotiate/.test(e.why) && !starts.some((s) => Math.abs(s - now) < 1)) starts.push(now); });
     }
   });
   const err = Math.max(r.ends.o._rxErrSlow, r.ends.a._rxErrSlow);
   console.log(`  renegotiations at ${starts.join(', ')} s; rates ${JSON.stringify(r.bps)}; error at the end ${err.toFixed(3)}`);
-  if (!old) {
+  if (old !== true) {
     ok(starts.length === 1 && starts[0] < 25, 'one step down, none when the line worsened 3 dB more');
     ok(err <= 0.125, `still under the rate's bound at the end (${err.toFixed(3)} ≤ 0.125)`);
   } else ok(starts.length >= 2 && starts[1] >= 25, 'no margin: stepped down again when the line worsened');

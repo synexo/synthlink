@@ -388,6 +388,28 @@ const V22_USB1_MIN        = V22_USB1_LINE_AT_43;
 const V22_USB1_WINDOWS    = 8;      // 160 ms
 const V22_SCR_WINDOWS     = 14;     // 280 ms
 const V22_RX_HOLD_MAX     = 64;
+// Our own guard tone comes back off a 2-wire line in the anti-AA test's 1800 Hz
+// bin. That bin is taken on our own sample clock, where our echo holds still and a
+// far end's tone turns; the echo is learnt while no far carrier is heard (a caller
+// is silent 456 ms after our USB1, §6.3.1.2.1 b) and only the rest is the far end's.
+const GHOST_W = 2 * Math.PI * 1800 / SR;
+function ghostBlock(p, samples) {
+  let re = 0, im = 0, ph = p._ghostPh;
+  for (let i = 0; i < samples.length; i++, ph += GHOST_W) { re += samples[i] * Math.cos(ph); im -= samples[i] * Math.sin(ph); }
+  p._ghostPh = ph % (2 * Math.PI);
+  p._ghostRe = re / samples.length; p._ghostIm = im / samples.length;
+  p._ghostEnergy = (p._ghostEnergy || 0) * 0.8 + Math.hypot(p._ghostRe, p._ghostIm) * 0.2;
+}
+// Learnt only from a block whose carrier bin is near empty: the matched filter lags a
+// far carrier's onset, which splashes into the 1800 Hz bin, and our echo leaves 1200 Hz.
+const GHOST_QUIET_RATIO = 0.5;
+function farGhost(p, magOK) {
+  const e = p._echo;
+  const quiet = !magOK && p._carrierRaw <= GHOST_QUIET_RATIO * Math.hypot(p._ghostRe, p._ghostIm);
+  if (p._guardOn && quiet) { e.re += 0.2 * (p._ghostRe - e.re); e.im += 0.2 * (p._ghostIm - e.im); }
+  p._ghostFar = p._ghostFar * 0.8 + Math.hypot(p._ghostRe - e.re, p._ghostIm - e.im) * 0.2;
+  return p._ghostFar;
+}
 
 class V22 extends EventEmitter {
   constructor(role) {
@@ -405,6 +427,7 @@ class V22 extends EventEmitter {
       // caller's idle periods (a long CONNECT prompt) came out garbled.
       guardTone:     isAnswer,
     });
+    this._guardOn = false; this._ghostPh = 0; this._ghostRe = 0; this._ghostIm = 0; this._ghostFar = 0; this._carrierRaw = 0; this._echo = { re: 0, im: 0 };
     this.demodulator = new QAMDemodulator({
       carrier:       rxCarrier,
       bitsPerSymbol: 2,
@@ -554,10 +577,10 @@ class V22 extends EventEmitter {
     // 400 ms window covers those. After V.8 there is no AA to guard against
     // (setV8Complete), and the matched filter alone rejects 1800 Hz by ~36 dB.
     // v22MagOnlyDetect drops it always; SynthLink does not set it.
+    const magOK      = mag > V22_REMOTE_MAG_THRESHOLD;
     const spectralOK = this._v8Agreed || ncfg.v22MagOnlyDetect
       ? true
-      : (carrierEnergy > 3 * (ghostEnergy + V22_EPS));
-    const magOK      = mag > V22_REMOTE_MAG_THRESHOLD;
+      : (carrierEnergy > 3 * (farGhost(this, magOK) + V22_EPS));
 
     // Every 500 ms under V32_DEBUG: the spectral shape through AA and V.22.
     if (V32_DEBUG && !this._remoteDetected) {
@@ -615,20 +638,13 @@ class V22 extends EventEmitter {
     }
     const mag = Math.sqrt(s1*s1 + s2*s2 - c*s1*s2) / samples.length;
     // Smooth with running average
+    this._carrierRaw = mag;
     this._carrierEnergy = (this._carrierEnergy || 0) * 0.8 + mag * 0.2;
   }
 
   /** Single-block Goertzel at 1800 Hz (ghost tone band). */
   _goertzelGhost(samples) {
-    const k = 2 * Math.PI * 1800 / SR;
-    const c = 2 * Math.cos(k);
-    let s1 = 0, s2 = 0;
-    for (let i = 0; i < samples.length; i++) {
-      const nw = samples[i] + c * s1 - s2;
-      s2 = s1; s1 = nw;
-    }
-    const mag = Math.sqrt(s1*s1 + s2*s2 - c*s1*s2) / samples.length;
-    this._ghostEnergy = (this._ghostEnergy || 0) * 0.8 + mag * 0.2;
+    ghostBlock(this, samples);
   }
 
   write(data)           { this.modulator.write(data); }
@@ -644,6 +660,7 @@ class V22 extends EventEmitter {
     // §6.3.1.2.1 a)-b): the calling modem is silent until it has heard the
     // answerer and waited. The modulator runs on so its clocks stay continuous.
     if (this._phase === V22_HS_PHASE.CALL_SILENT || this._phase === V22_HS_PHASE.CALL_PAUSE) out.fill(0);
+    else this._guardOn = this.modulator._guardToneOn;
     return out;
   }
   receiveAudio(samples) {
@@ -835,6 +852,7 @@ class V22bis extends EventEmitter {
       // §2.2: the guard tone is the answerer's only (see V22).
       guardTone:     isAnswer,
     });
+    this._guardOn = false; this._ghostPh = 0; this._ghostRe = 0; this._ghostIm = 0; this._ghostFar = 0; this._carrierRaw = 0; this._echo = { re: 0, im: 0 };
 
     this.demodulator = new QAMDemodulator({
       carrier:       rxCarrier,
@@ -851,6 +869,14 @@ class V22bis extends EventEmitter {
       if (evt.bitRate === 2400 && (this._phase === HS_PHASE.U11 || this._phase === HS_PHASE.CALL_S11 ||
                                    (this._role !== 'answer' && this._phase === HS_PHASE.U0011))) {
         this._onS1Detected('demod');
+      }
+    });
+    // §6.3.1.1.2: a V.22 caller's 270 ms of scrambled ones is answered at once; waiting
+    // for this receiver's own sustain stage held our scrambled ones back about 1 s.
+    this.demodulator.on('v22-caller', () => {
+      if (this._phase === HS_PHASE.U11 && !this._s1Detected) {
+        this._negotiatedBps = 1200;
+        this._enterPhase(HS_PHASE.TIMED_S11);
       }
     });
     this.demodulator.on('training-done', evt => {
@@ -1076,6 +1102,7 @@ class V22bis extends EventEmitter {
         this.modulator.setBitsPerSymbol(this._negotiatedBps === 2400 ? 4 : 2);
         this.modulator.setMode('data');
         if (held) this.modulator._bitQueue = held;
+        if (this._negotiatedBps === 1200) this.demodulator.endSustain();
         if (this._rt) {
           this.retrains++;
           this._rtClear();
@@ -1198,10 +1225,10 @@ class V22bis extends EventEmitter {
     const fskEnergy     = this._fskMarkEnergy || 0;
 
     // Dropped after V.8 agreed the modulation, as in the V22 class.
+    const magOK      = mag > V22BIS_REMOTE_MAG_THRESHOLD;
     const spectralOK = this._v8Agreed || ncfg.v22MagOnlyDetect
       ? true
-      : (carrierEnergy > 3 * (ghostEnergy + V22_EPS));
-    const magOK      = mag > V22BIS_REMOTE_MAG_THRESHOLD;
+      : (carrierEnergy > 3 * (farGhost(this, magOK) + V22_EPS));
 
     // A Bell 103 caller's pure 1270 Hz mark leaks into the 1200 Hz bin enough to
     // pass the 3:1 test. V.22 has about equal energy at 1200 and 1270 (0.3-3.3 in
@@ -1235,19 +1262,12 @@ class V22bis extends EventEmitter {
       s2 = s1; s1 = nw;
     }
     const mag = Math.sqrt(s1*s1 + s2*s2 - c*s1*s2) / samples.length;
+    this._carrierRaw = mag;
     this._carrierEnergy = (this._carrierEnergy || 0) * 0.8 + mag * 0.2;
   }
 
   _goertzelGhost(samples) {
-    const k = 2 * Math.PI * 1800 / SR;
-    const c = 2 * Math.cos(k);
-    let s1 = 0, s2 = 0;
-    for (let i = 0; i < samples.length; i++) {
-      const nw = samples[i] + c * s1 - s2;
-      s2 = s1; s1 = nw;
-    }
-    const mag = Math.sqrt(s1*s1 + s2*s2 - c*s1*s2) / samples.length;
-    this._ghostEnergy = (this._ghostEnergy || 0) * 0.8 + mag * 0.2;
+    ghostBlock(this, samples);
   }
 
   /** Goertzel at 1270 Hz, Bell 103's mark, for _trackRxDetection's rejection. */
@@ -1344,6 +1364,7 @@ class V22bis extends EventEmitter {
       out.fill(0);
       return out;
     }
+    this._guardOn = this.modulator._guardToneOn;
     return this.modulator.generate(n);
   }
 
